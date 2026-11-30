@@ -37,7 +37,7 @@ interface Skill { name: string; description: string; content: string }
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 59_050, worker: 40_550 }
+const BUDGET: Record<Role, number> = { orchestrator: 59_200, worker: 40_550 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -403,6 +403,17 @@ it('keeps the routing rules in dispatch, which says the main Session may accept 
   expect(dispatch).toContain('you may accept the rest of the message as new work')
   expect(dispatch).toContain('decide those whose card already settles them in one orchestrator_route call')
   expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
+})
+
+it('asks for an acknowledgement on GitHub in its issue or PR\'s language, English by default, in both accept paths', () => {
+  const tools = toolsOf('orchestrator')
+  for (const name of ['orchestrator_route', 'orchestrator_eval_decide']) {
+    const descriptions: string[] = []
+    walk(tools.get(name)!.parameters, (node, property) => {
+      if (property === 'acknowledgement' && typeof node.description === 'string') descriptions.push(node.description)
+    })
+    expect(descriptions, name).toEqual([expect.stringContaining('on GitHub, its issue or PR\'s (English unless a person there asks otherwise)')])
+  }
 })
 
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
