@@ -396,7 +396,7 @@ describe('github source', () => {
       check('unit', 'completed', 'success'), check('docs', 'in_progress', null)], statuses: [] }
     const read = 'github/pulls/9/checks'
     expect(ciSummary(failing, 'PR #9',
-      read)).toBe('CI failed 2/4 on PR #9 at abc1234: lint, e2e; 1 still running\nRead github/pulls/9/checks for every check.')
+      read)).toBe('CI failed 2/4 on PR #9 at abc1234: lint, e2e; still running: docs\nRead github/pulls/9/checks for every check.')
     expect(ciSummary({ ...failing, checks: [check('docs', 'queued', null)] }, 'PR #9',
       read)).toMatch(/^CI running 1\/1 on PR #9 at abc1234: docs/)
     expect(ciSummary({ ...failing, checks: [check('unit', 'completed', 'success')] }, 'PR #9',
@@ -1730,7 +1730,7 @@ describe('observing the GitHub repository', () => {
     await pollRound(h)
     answers.branch = { sha: 'ccc3333', checks: [check('lint', 'success'), check('e2e', 'success')] }
     await pollRound(h)
-    expect(texts()).toEqual(['CI failed 1/2 on main at bbb2222: lint; 1 still running', 'CI passed 2/2 on main at ccc3333'])
+    expect(texts()).toEqual(['CI failed 1/2 on main at bbb2222: lint; still running: e2e', 'CI passed 2/2 on main at ccc3333'])
     expect(h.receive.mock.calls[0]![0]).toMatchObject({ human: false, actor: { id: '' }, threads: [{ source: 'github', id: 'ci:main' }],
       meta: { ci: true, branch: 'main', sha: 'bbb2222' }, url: 'https://github.com/acme/widgets/commit/bbb2222' })
     expect(h.receive.mock.calls[0]![0].text).toContain('Read github/commits/bbb2222/checks for every check.')
