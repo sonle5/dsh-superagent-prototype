@@ -12,6 +12,8 @@ export interface Tool<S extends z.ZodType = z.ZodType> {
 export type RegisterTool = <S extends z.ZodType>(name: string, description: string, schema: S, execute: Tool<S>['execute']) => void
 export const tool = <S extends z.ZodType>(definition: Tool<S>): Tool => definition as unknown as Tool
 
+/** The language an acknowledgement is written in; on GitHub it follows the issue or PR, not the sender. */
+export const ACKNOWLEDGEMENT_LANGUAGE = 'in the source\'s language; on GitHub, its issue or PR\'s (English unless a person there asks otherwise)'
 /** Human-facing acknowledgement text, constrained to `IM_WORDS` regardless of which channel it is posted to. */
 export const AcknowledgementSchema = z.string().trim().min(1)
   .refine(text => wordCount(text) <= IM_WORDS, `An acknowledgement has at most ${IM_WORDS} words (Chinese uses word segmentation); write one short sentence.`)
