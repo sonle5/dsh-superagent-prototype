@@ -128,6 +128,7 @@ export function ticketSummary(ticket: Ticket) {
     deliveryError: attribute(ticket.delivery?.error), sessionId: ticket.assignments.some(item => item.startedAt)
       ? workerSessionId(ticket.id) : '',
     directory: attribute(ticket.execution?.directory), summary: report?.summary ?? '', ...report?.failure ? { failure: report.failure } : {},
+    ...ticket.steered ? { steered: ticket.steered } : {},
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt }
 }

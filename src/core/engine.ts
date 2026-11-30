@@ -201,6 +201,13 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
   }
   /**
+   * The Executor's fact that a person typed a message into the ticket's worker Session at `at`: the ticket is steered (`Ticket.steered`).
+   * @throws UserError when the ticket is unknown.
+   */
+  steered(ticketId: string, at: string): void {
+    this.repo.atomic(() => { this.tickets.steer(ticketId, at) })
+  }
+  /**
    * A worker's request, through its Executor, to mark a Thread attached to its ticket unrelated, for `reason`: only that
    * ticket's Subscription drops, until a new Decision subscribes it again.
    * @throws UserError when the ticket is unknown, or for the Thread the ticket started on, one a Source bound it to (such as
@@ -270,4 +277,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'steered' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

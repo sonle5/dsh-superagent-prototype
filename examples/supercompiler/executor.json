@@ -1,0 +1,22 @@
+{
+  "model": { "provider": "claude-sonle161290", "model": "sonle161290/claude-opus-5-5" },
+  "maxWorkers": 1,
+  "directory": "/var/lib/dsh-superagent/people/sonle5/deployments/supercompiler/work",
+  "prepare": "",
+  "prepareRetries": 2,
+  "silenceMinutes": 0,
+  "blockedCommands": [
+    "docker",
+    "podman",
+    "nerdctl",
+    "crictl",
+    "helm",
+    "ssh",
+    "agent-sglang",
+    "agent-sglang-onenexus",
+    "agent-deepseek-harness",
+    "agent-dsh-superagent-prototype",
+    "agent-inference-rollout-loop",
+    "agent-inference-support-loop"
+  ]
+}

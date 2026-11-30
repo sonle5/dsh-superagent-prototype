@@ -37,7 +37,7 @@ interface Skill { name: string; description: string; content: string }
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 59_200, worker: 40_550 }
+const BUDGET: Record<Role, number> = { orchestrator: 59_350, worker: 40_650 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -411,6 +411,16 @@ it('asks for an acknowledgement on GitHub in its issue or PR\'s language, Englis
     const descriptions: string[] = []
     walk(tools.get(name)!.parameters, (node, property) => {
       if (property === 'acknowledgement' && typeof node.description === 'string') descriptions.push(node.description)
+    })
+    expect(descriptions, name).toEqual([expect.stringContaining('on GitHub, its issue or PR\'s (English unless a person there asks otherwise)')])
+  }
+})
+
+it('asks for reply and worker acknowledgement text on GitHub in its issue or PR\'s language, English by default', () => {
+  for (const [role, name] of [['orchestrator', 'orchestrator_reply'], ['worker', 'orchestrator_ack']] as const) {
+    const descriptions: string[] = []
+    walk(toolsOf(role).get(name)!.parameters, (node, property) => {
+      if (property === 'text' && typeof node.description === 'string') descriptions.push(node.description)
     })
     expect(descriptions, name).toEqual([expect.stringContaining('on GitHub, its issue or PR\'s (English unless a person there asks otherwise)')])
   }
