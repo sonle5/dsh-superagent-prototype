@@ -133,6 +133,98 @@ it('repairs an existing person without rerunning useradd', () => {
   ].join('\n')])
 })
 
+it('plans worker grants as the person, without following symbolic links, and none on the session store', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-onboard-worker-'))
+  const home = `${baseDir}/people/alice`
+  const state = `${home}/deployments/widgets`
+  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/dsh-home`, `${state}/work/ticket`, `${state}/worker-bin`])
+  execFileSync('touch', [`${home}/bin/agent-widgets`, `${home}/bin/other`, `${home}/.kube/nexus-compiler-agent`,
+    `${home}/dsh-home/session`, `${state}/work/ticket/file`, `${state}/worker-bin/gh`, `${state}/orchestrator.sqlite`])
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-onboard-outside-'))
+  execFileSync('touch', [`${outside}/shadow`])
+  execFileSync('ln', ['-s', `${outside}/shadow`, `${home}/.kube/config`])
+  execFileSync('ln', ['-s', outside, `${home}/worktrees`])
+  execFileSync('ln', ['-s', outside, `${state}/work/escape`])
+  const worker = await run({ operation: 'worker', login: 'alice', gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })
+  expect(worker).toMatchObject({ code: 0 })
+  const plan = JSON.parse(worker.stdout) as { commands: string[][] }
+  expect(plan).toMatchObject({
+    user: 'dsh-alice-w', home: `${baseDir}/workers/alice`, sudoers: '/etc/sudoers.d/dsh-superagent-worker-alice',
+    sudoersContent: 'dsh-alice ALL=(dsh-alice-w) NOPASSWD:SETENV: ALL\n',
+  })
+  for (const command of plan.commands) {
+    expect(command.slice(0, 4)).toEqual(['runuser', '-u', 'dsh-alice', '--'])
+    expect(command).toContain('-P')
+  }
+
+  // Run each command with setfacl replaced by echo, and without the owner filter, to list what it would change.
+  const touched = new Map<string, string>()
+  for (const command of plan.commands) {
+    const argv = command.slice(4).filter((arg, index, all) => arg !== '-user' && all[index - 1] !== '-user')
+      .map(arg => arg === 'setfacl' ? 'echo' : arg)
+    for (const line of execFileSync(argv[0]!, argv.slice(1), { encoding: 'utf8' }).trim().split('\n')) {
+      const [, , entries, ...paths] = line.split(' ')
+      for (const path of paths) touched.set(path, entries!)
+    }
+  }
+  expect(Object.fromEntries(touched)).toEqual({
+    [home]: 'u:dsh-alice-w:x',
+    [`${home}/bin/agent-widgets`]: 'u:dsh-alice-w:rX',
+    [`${home}/.kube`]: 'u:dsh-alice-w:rX,d:u:dsh-alice-w:rX',
+    [`${home}/.kube/nexus-compiler-agent`]: 'u:dsh-alice-w:rX',
+    [`${home}/deployments`]: 'u:dsh-alice-w:x',
+    [state]: 'u:dsh-alice-w:x',
+    [`${state}/work`]: 'u:dsh-alice-w:rwX,d:u:dsh-alice-w:rwX,d:u:dsh-alice:rwX',
+    [`${state}/work/ticket`]: 'u:dsh-alice-w:rwX,d:u:dsh-alice-w:rwX,d:u:dsh-alice:rwX',
+    [`${state}/work/ticket/file`]: 'u:dsh-alice-w:rwX',
+    [`${state}/worker-bin`]: 'u:dsh-alice-w:rX,d:u:dsh-alice-w:rX',
+    [`${state}/worker-bin/gh`]: 'u:dsh-alice-w:rX',
+  })
+
+  const long = await run({ operation: 'worker', login: 'a'.repeat(39), gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })
+  expect(JSON.parse(long.stdout).user).toMatch(/^dsh-w-[0-9a-f]{16}$/)
+})
+
+it('creates the worker user, grants and a visudo-checked sudoers rule', () => {
+  execFileSync('python3', ['-c', [
+    'import runpy, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['worker'].__globals__`,
+    'commands = []',
+    "module['subprocess'].run = lambda *args, **kwargs: types.SimpleNamespace(returncode=2)",
+    "module['run_checked'] = lambda command: commands.append(command)",
+    "module['shutil'].chown = lambda *args, **kwargs: None",
+    'with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as etc:',
+    "    original = module['worker_plan']",
+    "    def plan(login, root):",
+    "        user, person_user, person_home, home, result = original(login, root)",
+    "        return user, person_user, person_home, home, {**result, 'sudoers': f'{etc}/dsh-superagent-worker-alice'}",
+    "    module['worker_plan'] = plan",
+    "    result = module['worker']({'login': 'alice', 'gatewayUser': 'gateway', 'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': base}, False)",
+    "    names = [command[4] if command[0] == 'runuser' else command[0] for command in commands]",
+    "    assert names == ['useradd', 'useradd', 'setfacl', 'find', 'visudo'], names",
+    "    assert commands[1][-1] == 'dsh-alice-w'",
+    "    assert Path(result['sudoers']).read_text() == 'dsh-alice ALL=(dsh-alice-w) NOPASSWD:SETENV: ALL\\n'",
+    "    assert oct(Path(result['sudoers']).stat().st_mode & 0o777) == '0o440'",
+    "    assert oct(Path(result['home']).stat().st_mode & 0o777) == '0o700'",
+  ].join('\n')])
+})
+
+it('grants the worker the rewritten agent CLI again when credentials replace it', () => {
+  execFileSync('python3', ['-c', [
+    'import runpy, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['credentials'].__globals__`,
+    'commands = []',
+    "module['subprocess'].run = lambda *args, **kwargs: types.SimpleNamespace(returncode=0)",
+    "module['run_checked'] = lambda command: commands.append(command)",
+    "module['shutil'].chown = lambda *args, **kwargs: None",
+    'with tempfile.TemporaryDirectory() as base:',
+    "    result = module['credentials']({'operation': 'credentials', 'login': 'alice', 'id': 'widgets', 'githubToken': 'agent-github-token-1234', 'gatewayUser': 'gateway', 'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': base}, False)",
+    "    assert commands == [['runuser', '-u', 'dsh-alice', '--', 'setfacl', '-P', '-m', 'u:dsh-alice-w:rX', result['cli']]], commands",
+  ].join('\n')])
+})
+
 it('rejects invalid names instead of deriving unsafe paths', async () => {
   const invalid = await run({
     operation: 'deployment', login: 'alice;rm', id: 'widgets', repository: 'example-org/widgets',
