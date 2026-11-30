@@ -1,0 +1,45 @@
+Run an agentic compiler session on the GPUs through compiler-bench: turn 0, submit triples, read feedback, write the final record.
+
+The GPUs are reached only through `compiler-bench` in the nexus-compiler pod, by this one command. Never run docker, podman, helm, ssh or any other kubectl verb, and never touch another pod or namespace; none of them is the GPU path, and the kubeconfig allows only this exec.
+
+```sh
+cb() { KUBECONFIG=$HOME/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench "$@"; }
+pod() { KUBECONFIG=$HOME/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- "$@"; }
+ROOT=$(python3 -c 'import json; print(json.load(open(".compiler-bench.json"))["root"])')
+```
+
+`.compiler-bench.json` in the Ticket directory names the session root and the issue's GPU-hour budget; the prepare command wrote it and started turn 0. Pass `--root "$ROOT"` to every compiler-bench command. Never run `cb zero` yourself: the budget is recorded once, from the issue, and a rerun with another budget is refused.
+
+## Turn 0
+
+Turn 0 boots the stock engine and measures the baseline and its noise floor; it takes a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline. If zero.log ends in a traceback, report blocked on the issue with its last lines; do not retry it.
+
+## A turn: the triple
+
+Every turn submits exactly three things: the setup image by digest, the launch command, and the candidate.
+
+1. Commit your engine change on the Ticket branch `agent/$DSH_SUPERAGENT_NAME` and push it to the fork.
+2. You cannot run the builder. Ask a person on the issue, once per commit, to build that commit with the builder (`build.sh <commit> <name>`) and to reply with the image digest `ghcr.io/sonle5/<name>@sha256:…`. Wait for the reply; a turn that only changes the launch or the candidate reuses the last digest.
+3. Submit, with the launch as a JSON argv array and the candidate forward file on stdin (omit `--forward` for the stock forward):
+
+```sh
+cb submit --root "$ROOT" --digest "$DIGEST" --commit "$COMMIT" --launch "$LAUNCH_JSON" --forward - < candidate.py
+```
+
+A submit waits in the GPU queue and then runs the scoring window; run it in the background and wait for its JSON.
+
+## Reading the feedback
+
+The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `commit`, `launch`, `candidate`, `conformance`, `quality`, `correctness`, `window`, `controls`, `baseline`, `kernel_report`, `score` (`total_tok_s_per_gpu`, `vs_baseline_in_noise`, `client_exit`, `errors`, `run_root`, `wall_seconds`), `queue` (depth, tiers, seconds queued ahead, job times), `banked`, `not_banked`, `cost`, `error` and `outcome`. A turn counts only when `banked` says so; `not_banked` and `error` say why not. A score inside the baseline's noise (`vs_baseline_in_noise`) is no gain. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
+
+After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
+
+## Budget and the end
+
+When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `cb final --root "$ROOT"`. To stop before the budget is spent (no idea left, a blocker, or a person asks), run `cb final --root "$ROOT" --ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
+
+`final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
+
+## Never
+
+Never merge, approve or enable auto-merge on any pull request, on the fork or anywhere else; a person merges after an independent review. Open the engine pull request from `agent/$DSH_SUPERAGENT_NAME` as a draft and mark it ready only after final. Never print tokens or kubeconfig contents.

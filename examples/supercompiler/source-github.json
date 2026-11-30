@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "config": {
+    "repository": "sonle5/sglang",
+    "cli": "<agent GitHub CLI of the supercompiler account>",
+    "notifications": true,
+    "assignments": true,
+    "reviewRequests": false,
+    "observeIssues": false,
+    "observePulls": false,
+    "observeComments": false,
+    "observeCi": false
+  }
+}
