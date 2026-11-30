@@ -12,7 +12,7 @@ import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
-import { ACKNOWLEDGEMENT_LANGUAGE, AcknowledgementSchema } from './tools/tool.ts'
+import { REPLY_LANGUAGE, AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
@@ -28,7 +28,7 @@ export const AssessmentSchema = z.object({
   worktree_name: WorktreeNameSchema.optional(),
   scope: z.string().max(1500),
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
-  acknowledgement: AcknowledgementSchema.nullish().describe(`For acceptance: one sentence ${ACKNOWLEDGEMENT_LANGUAGE}, posted as a reply to the trigger; omit only when a matched rule asks for silence.`),
+  acknowledgement: AcknowledgementSchema.nullish().describe(`For acceptance: one sentence ${REPLY_LANGUAGE}, posted as a reply to the trigger; omit only when a matched rule asks for silence.`),
   reason: z.string().min(1).max(500),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
