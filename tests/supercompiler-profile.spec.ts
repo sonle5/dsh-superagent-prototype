@@ -32,14 +32,15 @@ it('keeps the default team sections, names no merge CLI and registers the compil
 })
 
 /** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body. */
-function runPrepare(body: string): { status: number; output: string; log: string; marker: string } {
+function runPrepare(body: string, { pushed = true } = {}): { status: number; output: string; log: string; marker: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
   writeFileSync(join(root, 'body'), body)
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
   stub('gh', `cat "${join(root, 'body')}"`)
-  stub('git', `case "$*" in *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
+  // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref.
+  stub('git', `case "$*" in *"refs/heads/agent/"*) ${pushed ? 'true' : 'exit 128'};; *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
   stub('kubectl', '')
   try {
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin`,
@@ -64,8 +65,17 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5 })
 })
 
+it('prepare resumes a Ticket on its pushed branch and starts a new one from the fork\'s default branch', { timeout: 30_000 }, () => {
+  const fetches = (log: string) => log.split('\n').filter(line => / fetch /.test(line))
+  const resumed = runPrepare(issue('2.5'))
+  expect(fetches(resumed.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:refs\/dsh-superagent\/t1$/)])
+  const fresh = runPrepare(issue('2.5'), { pushed: false })
+  expect(fresh.status).toBe(0)
+  expect(fetches(fresh.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:/), expect.stringMatching(/\+HEAD:refs\/dsh-superagent\/t1$/)])
+})
+
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
-  for (const [budget, message] of [['_No response_', 'has no GPU-hour budget'], ['two', 'is not a number'], ['0', 'must be above 0']]) {
+  for (const [budget, message] of [['_No response_', 'has no GPU-hour budget'], ['two', 'is not a number'], ['02.5', 'is not a number'], ['0', 'must be above 0']]) {
     const run = runPrepare(issue(budget!))
     expect(run.status).toBe(1)
     expect(run.output).toContain(message)

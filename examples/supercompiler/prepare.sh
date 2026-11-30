@@ -16,14 +16,16 @@ BUDGET=$(field 'GPU-hour budget')
 START=$(field 'Start root')
 ALLOC=$(field 'Template allocation')
 [ -n "$BUDGET" ] || fail "issue #$N has no GPU-hour budget; edit its \"GPU-hour budget\" field, then retry the Ticket"
-printf '%s' "$BUDGET" | grep -Eq '^[0-9]+([.][0-9]+)?$' || fail "issue #$N: the GPU-hour budget \"$BUDGET\" is not a number"
+printf '%s' "$BUDGET" | grep -Eq '^(0|[1-9][0-9]*)([.][0-9]+)?$' || fail "issue #$N: the GPU-hour budget \"$BUDGET\" is not a number"
 awk -v b="$BUDGET" 'BEGIN { exit !(b > 0) }' || fail "issue #$N: the GPU-hour budget must be above 0"
 [ -n "$START" ] || fail "issue #$N has no start root (the lock.json directory)"
 [ -n "$ALLOC" ] || fail "issue #$N has no template allocation (allocation.json)"
 case "$START$ALLOC" in *[!A-Za-z0-9._/-]*) fail "issue #$N: the start root and allocation must be plain paths" ;; esac
-# The Ticket worktree on the fork's default branch, on the branch the Ticket's pull request binds to.
-REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET
-git -C "$FORK" fetch --no-tags "https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git" "+HEAD:$REF"
+# The Ticket worktree on the branch the Ticket's pull request binds to: the fork's copy when a resumed Ticket pushed it,
+# the fork's default branch otherwise.
+REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET URL=https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git
+git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/agent/$DSH_SUPERAGENT_NAME:$REF" 2>/dev/null ||
+  git -C "$FORK" fetch --no-tags "$URL" "+HEAD:$REF"
 git -C "$FORK" worktree prune
 git -C "$FORK" worktree add -B "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "$REF"
 # Turn 0 boots the engine and outlives this command's ten minutes, so it runs detached in the pod; its log is zero.log.
