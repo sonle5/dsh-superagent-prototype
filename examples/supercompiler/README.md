@@ -1,6 +1,6 @@
 # onenexus-supercompiler profile
 
-This is the Superagent deployment profile for agentic compiler runs (nexus-compiler PROPOSAL Revision 7, build step 6). A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the GPU-hour budget, start root and template allocation from the issue. It then creates the Ticket worktree on the fork and starts `compiler-bench zero` in the nexus-compiler pod. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
+This is the Superagent deployment profile for agentic compiler runs (nexus-compiler PROPOSAL Revision 7, build step 6). A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the GPU-hour budget and start root from the issue. It then creates the Ticket worktree on the fork and starts `compiler-bench zero` in the nexus-compiler pod. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
 
 The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero|submit|final`, with the kubeconfig `$HOME/.kube/nexus-compiler-agent`. That kubeconfig grants `pods/exec` on `nexus-compiler` and nothing else. No profile file merges anything: the delivery section names no merge CLI, the policy rule forbids merges and auto-merge, and only a person merges on the fork's `main`.
 
@@ -20,12 +20,11 @@ The default rules are replaced by the single `agentic-compiler` rule. Every infe
 The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork. `prepare.sh` reads these issue-form headings, using the first non-empty line under each:
 
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
-- `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`;
-- `### Template allocation`: the session's `allocation.json`.
+- `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`.
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
-Turn 0 boots the engine and runs longer than prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare does not start a second turn 0.
+Turn 0 books the session's GPUs through the platform runner, boots the engine and runs longer than prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare does not start a second turn 0.
 
 ## Applying it on `dsh-superagent-cloud`
 
