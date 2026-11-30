@@ -214,6 +214,7 @@ it('signs in a GitHub organization member and forwards one deployment management
   const fetcher = gatewayFetch()
   const gateway = await serveGateway(state, fetcher)
 
+  expect(await gateway.call('GET', '/gateway/api/health')).toMatchObject({ status: 200, body: { gateway: true } })
   const device = await gateway.call('POST', '/gateway/api/device')
   expect(device).toMatchObject({ status: 200, body: { device_code: 'device-code', user_code: 'USER-1' } })
   const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })

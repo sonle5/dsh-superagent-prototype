@@ -53,7 +53,7 @@ function runPrepare(body: string, { pushed = true } = {}): { status: number; out
   }
 }
 const issue = (budget: string) => `### Launch command or task row\n\ndsv41flash-mi355x\n\n### GPU-hour budget\n\n${budget}\n\n### Start root\n\n`
-  + '/data/sc-run/start/dsv41flash-mi355x-vs-b300\n\n### Template allocation\n\n/data/sc-run/start/dsv41flash-mi355x-vs-b300/allocation.json\n'
+  + '/data/sc-run/start/dsv41flash-mi355x-vs-b300\n'
 
 // Each run starts a shell and its stubs, which a loaded test machine can take seconds for.
 it('prepare reads the budget from the issue, creates the Ticket worktree and starts turn 0 with it', { timeout: 30_000 }, () => {
@@ -61,7 +61,9 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.status).toBe(0)
   expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body --jq .body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
-  expect(run.log).toMatch(/kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300\/allocation.json \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5/s)
+  expect(run.log).toMatch(/kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5$/ms)
+  // The platform books the GPUs in turn 0 itself; the issue names no allocation.
+  expect(run.log).not.toContain('--allocation')
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5 })
 })
 

@@ -116,6 +116,7 @@ Across deployments, resolve and verify that state directories, workspaces and ef
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `gatewayUrl` | no | Control mode only. Cloud gateway address that **Settings → Fleet** offers for sign-in until a sign-in saves one in `gateway.json`. Use http(s) without a query or fragment. Empty, the default, leaves the field blank |
 | `modelProxySyncMinutes` | no | Gateway mode only. Minutes between syncs, default 5, that add connected model proxy upstreams and one provider per Anthropic account to every person's deployments without a Desktop client; 0 disables it |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.

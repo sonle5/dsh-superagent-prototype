@@ -128,7 +128,7 @@ const TEXT = {
   fleetIntro: ['每个仓库由独立的 DSH profile 和执行环境承载；这里汇总所有已登记部署的状态。', 'Each repository has its own DSH profile and execution environment; this page aggregates every registered deployment.'],
   gatewayTitle: ['云端 Fleet', 'Cloud fleet'],
   gatewayIntro: ['通过一个 HTTPS 网关连接云端部署；本地部署仍保留在本地登记文件中。', 'Connect cloud deployments through one HTTPS gateway; local deployments remain in the local registry.'],
-  gatewayNotConfigured: ['还没有配置云端网关地址。', 'No cloud gateway address is configured.'],
+  gatewayAddress: ['网关地址', 'Gateway address'],
   gatewaySignIn: ['登录 GitHub', 'Sign in with GitHub'],
   gatewaySignedOut: ['未登录', 'Signed out'],
   gatewaySignedIn: ['{login} · {organization}', '{login} · {organization}'],

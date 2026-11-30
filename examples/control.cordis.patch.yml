@@ -4,6 +4,8 @@
   config:
     mode: control
     stateDir: <absolute controller state directory, for example /home/me/.dsh/state/superagent-control>
+    # Optional: the cloud gateway address Settings → Fleet offers for sign-in, for example https://gateway.example.
+    # gatewayUrl: https://<gateway-address>
 - id: dsh-superagent-github
   disabled: true
 - id: dsh-superagent-feishu

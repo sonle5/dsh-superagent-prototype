@@ -88,6 +88,8 @@ const GatewayDevice = z.object({
   expires_in: z.number().int().positive(),
   interval: z.number().int().positive().default(5),
 })
+const GatewayHealth = z.object({ gateway: z.literal(true) })
+const GatewaySignInRequired = z.object({ error: z.literal('Gateway sign-in required') })
 const GatewaySession = z.object({
   login: z.string().min(1),
   organization: z.string().min(1),
@@ -488,6 +490,8 @@ export class Fleet {
   readonly gatewaySessionPath: string
   private readonly selectionPath: string
   private readonly busy = new Set<string>()
+  /** Gateway address of the device sign-in in progress, so its session goes to the gateway that issued the code. */
+  private pendingSignIn?: { url: string; deviceCode: string }
   private claude?: {
     server: Server
     port: number
@@ -496,7 +500,7 @@ export class Fleet {
     timer: ReturnType<typeof setTimeout>
   }
   constructor(readonly stateDir: string,
-    private readonly options: { claudeCallbackPort?: number; now?: () => number } = {}) {
+    private readonly options: { claudeCallbackPort?: number; now?: () => number; gatewayUrl?: string } = {}) {
     this.registryPath = join(stateDir, 'fleet.json')
     this.gatewaySessionPath = join(stateDir, 'gateway.json')
     this.selectionPath = join(stateDir, 'native-deployment.json')
@@ -686,7 +690,9 @@ export class Fleet {
 
   async gatewayStatus(): Promise<{ configured: boolean; url?: string; organization?: string; login?: string; person?: boolean; error?: string }> {
     const loaded = loadGatewaySession(this.gatewaySessionPath)
-    if (!loaded.value) return { configured: loaded.configured, ...loaded.error ? { error: loaded.error } : {} }
+    // A packaged controller may name a default address; an address saved by sign-in takes precedence.
+    const fallback = this.options.gatewayUrl ? { url: this.options.gatewayUrl } : {}
+    if (!loaded.value) return { configured: loaded.configured, ...fallback, ...loaded.error ? { error: loaded.error } : {} }
     if (loaded.value.token === undefined) return { configured: true, url: loaded.value.url }
     const remote = await this.remoteTargets()
     return {
@@ -697,12 +703,16 @@ export class Fleet {
     }
   }
 
-  async startGatewayDevice(): Promise<z.infer<typeof GatewayDevice>> {
-    const loaded = loadGatewaySession(this.gatewaySessionPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    if (!loaded.value) throw new FleetControlError(400, 'The gateway address is not configured')
+  /**
+   * Start the gateway's GitHub device sign-in.
+   * @param url Gateway address the person entered.
+   */
+  async startGatewayDevice(url: string): Promise<z.infer<typeof GatewayDevice>> {
+    const address = this.gatewayAddress(url)
+    await this.probeGateway(address)
+    let device: z.infer<typeof GatewayDevice>
     try {
-      return await requestJson(gatewayApi(loaded.value.url, 'device'), GatewayDevice, {
+      device = await requestJson(gatewayApi(address, 'device'), GatewayDevice, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: '{}',
@@ -710,15 +720,37 @@ export class Fleet {
     } catch (error) {
       throw new FleetControlError(502, `Gateway sign-in is unavailable: ${reason(error)}`)
     }
+    this.pendingSignIn = { url: address, deviceCode: device.device_code }
+    return device
   }
 
+  /** Refuse an address where no Superagent gateway answers, before a device code is requested from it. */
+  private async probeGateway(address: string): Promise<void> {
+    let response: Response
+    try {
+      response = await fetch(gatewayApi(address, 'health'), { headers: { accept: 'application/json' }, redirect: 'error',
+        signal: AbortSignal.timeout(10_000) })
+    } catch (error) {
+      throw new FleetControlError(400, `No Superagent gateway answers at ${address}: ${reason(error)}`)
+    }
+    const body = await response.json().catch(() => undefined) as unknown
+    if (response.ok && GatewayHealth.safeParse(body).success) return
+    // Gateways that predate the health route refuse it as an unauthenticated API request.
+    if (response.status === 401 && GatewaySignInRequired.safeParse(body).success) return
+    throw new FleetControlError(400, `No Superagent gateway answers at ${address}: ${response.status} from /gateway/api/health`)
+  }
+
+  /**
+   * Finish device sign-in at the gateway that issued the code, and write `gateway.json` with its address and session.
+   * @param deviceCode Device code from `startGatewayDevice`.
+   */
   async completeGatewaySession(deviceCode: string): Promise<{ login: string; organization: string; expiresAt: string }> {
-    const loaded = loadGatewaySession(this.gatewaySessionPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    if (!loaded.value) throw new FleetControlError(400, 'The gateway address is not configured')
+    const pending = this.pendingSignIn
+    if (pending?.deviceCode !== deviceCode) throw new FleetControlError(400, 'Start gateway sign-in again')
+    const address = pending.url
     let session: z.infer<typeof GatewaySession>
     try {
-      session = await requestJson(gatewayApi(loaded.value.url, 'session'), GatewaySession, {
+      session = await requestJson(gatewayApi(address, 'session'), GatewaySession, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: JSON.stringify({ device_code: deviceCode }),
@@ -727,9 +759,16 @@ export class Fleet {
       throw new FleetControlError(502, `Gateway sign-in failed: ${reason(error)}`)
     }
     const temporary = `${this.gatewaySessionPath}.${process.pid}.tmp`
-    writeFileSync(temporary, `${JSON.stringify({ version: 1, url: loaded.value.url, token: session.nativeToken })}\n`, { mode: 0o600 })
+    writeFileSync(temporary, `${JSON.stringify({ version: 1, url: address, token: session.nativeToken })}\n`, { mode: 0o600 })
     renameSync(temporary, this.gatewaySessionPath)
+    this.pendingSignIn = undefined
     return { login: session.login, organization: session.organization, expiresAt: session.expiresAt }
+  }
+
+  private gatewayAddress(url: string): string {
+    const address = gatewayAddress.safeParse(url.trim())
+    if (!address.success) throw new FleetControlError(400, 'The gateway address must be an http(s) URL without a query or fragment')
+    return address.data
   }
 
   private authenticatedGatewaySession(): { url: string; token: string } {
