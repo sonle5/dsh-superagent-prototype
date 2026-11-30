@@ -241,6 +241,10 @@ Protected model credentials were live-validated on 2026-11-13:
 - OpenAI `gpt-6.1-terra` and `gpt-6.1-sol` resolve through both deployments with the exact configured key, but generation is currently blocked by the OpenAI organization's `429 insufficient_quota` balance. A replay run must not be recorded as passed until the organization has API credit.
 - The full local gate passed after the compatibility changes: typecheck, 72 test files, 1,350 tests, and the production build.
 
+## Profile: agentic compiler runs
+
+[examples/supercompiler](../examples/supercompiler/) holds the settings of a deployment that runs nexus-compiler agentic compiler sessions from issues on a fork: the Executor, Policy, GitHub Source and prompt blocks, the Ticket prepare command, the `compiler-bench` skill, and the steps that apply it on this Droplet, with the steps only a person takes marked.
+
 ## Migration and upgrades
 
 - Stop the Mac-local deployment before starting its server copy; two running deployments polling one GitHub account duplicate work.
