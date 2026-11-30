@@ -1,0 +1,216 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it } from 'vitest'
+
+const meter = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-model-meter')
+const onboard = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
+const ticket = 'a'.repeat(32)
+
+// A fake CLIProxyAPI that answers chat completions with fixed usage, as JSON or as an OpenAI SSE stream, and records
+// each request so the test can see what the meter forwarded.
+const harness = `
+import http.client, json, runpy, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+state = Path(sys.argv[1])
+seen = []
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        seen.append({"auth": self.headers["Authorization"], "body": body})
+        if body.get("stream"):
+            chunks = [{"choices": [{"delta": {"content": "hi"}}]}]
+            if body.get("stream_options", {}).get("include_usage"):
+                chunks.append({"choices": [], "usage": {"prompt_tokens": 70, "completion_tokens": 30}})
+            data = b"".join(b"data: " + json.dumps(c).encode() + b"\\n\\n" for c in chunks) + b"data: [DONE]\\n\\n"
+            kind = "text/event-stream"
+        else:
+            data = json.dumps({"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 10}}).encode()
+            kind = "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+threading.Thread(target=upstream.serve_forever, daemon=True).start()
+(state / "meter.json").write_text(json.dumps({"port": 0, "upstreamPort": upstream.server_port,
+                                             "upstreamKey": "upstream-secret"}))
+module = runpy.run_path(sys.argv[2])
+
+def start():
+    server = module["make_server"](state)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+def call(server, key, body):
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    connection.request("POST", "/v1/chat/completions", body=json.dumps(body),
+                       headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    response = connection.getresponse()
+    text = response.read().decode()
+    connection.close()
+    return {"status": response.status, "text": text}
+`
+
+function prepare(limit: { inputTokens: number; outputTokens: number }, revoked = false): string {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-model-meter-'))
+  execFileSync('python3', ['-c', [
+    'import hashlib, json, sys',
+    'from pathlib import Path',
+    'entry = {"keyHash": hashlib.sha256(b"ticket-key").hexdigest(), "limit": json.loads(sys.argv[2])}',
+    `entry["revoked"] = ${revoked ? 'True' : 'False'}`,
+    `Path(sys.argv[1], "tickets.json").write_text(json.dumps({"${ticket}": entry}))`,
+  ].join('\n'), state, JSON.stringify(limit)])
+  return state
+}
+
+function python(state: string, body: string): unknown {
+  return JSON.parse(execFileSync('python3', ['-c', harness + body, state, meter], { encoding: 'utf8' }))
+}
+
+it('meters a Ticket key, forwards with its own key, and refuses once the limit is spent', () => {
+  const state = prepare({ inputTokens: 100, outputTokens: 1000 })
+  const result = python(state, `
+server = start()
+calls = [call(server, "ticket-key", {"model": "m", "messages": []}) for _ in range(4)]
+print(json.dumps({"calls": calls, "auth": [item["auth"] for item in seen]}))
+`) as { calls: { status: number; text: string }[]; auth: string[] }
+
+  expect(result.calls.map(item => item.status)).toEqual([200, 200, 200, 403])
+  expect(JSON.parse(result.calls[3]?.text ?? "")).toEqual({ error: {
+    type: 'permission_error', code: 'insufficient_quota',
+    message: 'Ticket token limit spent: input 120/100, output 30/1000 tokens. '
+      + 'The model proxy refuses further model calls for this Ticket.',
+  } })
+  // The refused call never reached the provider, and the Ticket key itself was never forwarded.
+  expect(result.auth).toEqual(Array(3).fill('Bearer upstream-secret'))
+})
+
+it('asks a stream for usage and records it from the final chunk', () => {
+  const state = prepare({ inputTokens: 1000, outputTokens: 1000 })
+  const result = python(state, `
+server = start()
+reply = call(server, "ticket-key", {"model": "m", "messages": [], "stream": True})
+print(json.dumps({"reply": reply, "forwarded": seen[0]["body"]}))
+`) as { reply: { status: number; text: string }; forwarded: Record<string, unknown> }
+
+  expect(result.reply.status).toBe(200)
+  expect(result.reply.text).toContain('"prompt_tokens": 70')
+  expect(result.forwarded.stream_options).toEqual({ include_usage: true })
+  const records = readFileSync(join(state, 'usage.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(records).toMatchObject([{ ticket, path: '/v1/chat/completions', model: 'm', status: 200,
+    inputTokens: 70, outputTokens: 30 }])
+  expect(statSync(join(state, 'usage.jsonl')).mode & 0o777).toBe(0o600)
+})
+
+it('keeps the spend across a restart and reports it read-only', () => {
+  const state = prepare({ inputTokens: 50, outputTokens: 1000 })
+  python(state, `
+server = start()
+call(server, "ticket-key", {"model": "m", "messages": []})
+server.shutdown()
+print("{}")
+`)
+  const result = python(state, `
+server = start()
+print(json.dumps(call(server, "ticket-key", {"model": "m", "messages": []})))
+`) as { status: number }
+  expect(result.status).toBe(200)
+
+  const after = python(state, `
+server = start()
+print(json.dumps({"refused": call(server, "ticket-key", {"model": "m", "messages": []})["status"],
+                  "upstream": len(seen)}))
+`)
+  expect(after).toEqual({ refused: 403, upstream: 0 })
+
+  const usage = JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', state, '--ticket', ticket],
+    { encoding: 'utf8' }))
+  expect(usage).toEqual({ ticket, state: 'active', inputTokens: 80, outputTokens: 20, requests: 2,
+    limit: { inputTokens: 50, outputTokens: 1000 } })
+})
+
+it('refuses unknown and revoked keys without forwarding', () => {
+  const state = prepare({ inputTokens: 1000, outputTokens: 1000 }, true)
+  const result = python(state, `
+server = start()
+print(json.dumps({"revoked": call(server, "ticket-key", {})["status"],
+                  "unknown": call(server, "other-key", {})["status"], "upstream": len(seen)}))
+`)
+  expect(result).toEqual({ revoked: 401, unknown: 401, upstream: 0 })
+  const usage = JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', state, '--ticket', ticket],
+    { encoding: 'utf8' }))
+  expect(usage).toMatchObject({ state: 'revoked', inputTokens: 0, limit: { inputTokens: 1000 } })
+})
+
+it('mints a Ticket key with a limit, revokes it, and keeps the limit for the reader', () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-model-meter-helper-'))
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    'from pathlib import Path',
+    'module = runpy.run_path(sys.argv[1])',
+    'for name in ("ticket_key_create", "ticket_key_revoke", "update_tickets"):',
+    '    module[name].__globals__["write"] = lambda path, content, **_: Path(path).write_text(content)',
+    'state = Path(sys.argv[2], "model-proxies", "alice")',
+    'state.mkdir(parents=True)',
+    'request = {"login": "alice", "ticket": sys.argv[3], "gatewayUser": "gateway", "gatewayGroup": "gateway",',
+    '           "checkout": "/opt/dsh-superagent", "baseDir": sys.argv[2]}',
+    'try:',
+    '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
+    'except module["OnboardingError"] as error:',
+    '    unset = str(error)',
+    '(state / "meter.json").write_text("{}")',
+    'created = module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
+    'stored = json.loads((state / "tickets.json").read_text())[sys.argv[3]]',
+    'try:',
+    '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
+    'except module["OnboardingError"] as error:',
+    '    twice = str(error)',
+    'revoked = module["ticket_key_revoke"](request, False)',
+    'usage = module["ticket_usage"](request, False)',
+    'print(json.dumps({"unset": unset, "prefix": created["value"].startswith("dsh-t-" + sys.argv[3] + "-"),',
+    '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "twice": twice,',
+    '    "revoked": revoked, "usage": usage}))',
+  ].join('\n'), onboard, baseDir, ticket], { encoding: 'utf8' }))
+
+  expect(result).toEqual({
+    unset: 'Ticket meter is not set up; run meter-ensure first',
+    prefix: true, plain: false, limit: { inputTokens: 5, outputTokens: 6 },
+    twice: 'Ticket already has a key',
+    revoked: { ticket, revoked: true },
+    usage: { ticket, state: 'revoked', inputTokens: 0, outputTokens: 0, requests: 0,
+      limit: { inputTokens: 5, outputTokens: 6 } },
+  })
+})
+
+it('plans the meter unit and validates Ticket requests in dry runs', () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-model-meter-plan-'))
+  const common = { operation: 'model-proxy', login: 'alice', gatewayUser: 'gateway', gatewayGroup: 'gateway',
+    checkout: '/opt/dsh-superagent', baseDir,
+    modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } } }
+  const dry = (request: object) => execFileSync(onboard, ['--dry-run'],
+    { input: JSON.stringify({ ...common, ...request }), encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] })
+
+  const plan = JSON.parse(dry({ action: 'meter-ensure' })) as Record<string, string>
+  expect(plan.unit).toBe('dsh-superagent-person-alice-model-meter.service')
+  expect(plan.ticketBaseURL).toBe(`http://127.0.0.1:${plan.port}/v1`)
+  expect(plan.unitContent).toContain('User=dsh-alice-models')
+  expect(plan.unitContent).toContain(`ExecStart=/usr/bin/python3 -I /opt/dsh-superagent/scripts/dsh-superagent-model-meter serve --state-dir ${baseDir}/model-proxies/alice`)
+  expect(plan.unitContent).toContain(`ReadWritePaths=${baseDir}/model-proxies/alice`)
+  expect(plan.unitContent).toContain('ProtectSystem=strict')
+
+  expect(JSON.parse(dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 1, outputTokens: 2 } })))
+    .toEqual({ ticket, value: 'dsh-t-dry-run', limit: { inputTokens: 1, outputTokens: 2 } })
+  expect(() => dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 0, outputTokens: 2 } }))
+    .toThrow(/limit.inputTokens must be a positive integer/)
+  expect(() => dry({ action: 'ticket-usage', ticket: '../x' })).toThrow(/invalid ticket/)
+})
