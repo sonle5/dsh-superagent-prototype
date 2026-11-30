@@ -57,7 +57,7 @@ export interface Api {
     person?: boolean
     error?: string
   } }
-  'POST gateway/device': { response: {
+  'POST gateway/device': { body: { url: string }; response: {
     device_code: string
     user_code: string
     verification_uri: string

@@ -68,7 +68,7 @@ Desktop stores no Superagent state for server deployments. It loads a snapshot a
 - **A separate protected user owns model-provider credentials.** For each person, the helper runs the compatible model proxy as `dsh-<login>-models`, or a short derived name when GitHub's login is long. Its state is under `/var/lib/dsh-superagent/model-proxies/<login>` with mode `0700`; configuration and authentication files are mode `0600`. The repository worker cannot read that directory. The proxy management secret is mode `0600` and readable only by root, while the management API remains bound to a stable per-person loopback port allocated from the configured `portRange`. The helper serializes allocation so protected people on one Droplet receive distinct ports.
 - **Loopback is shared by every Linux user on the server.** Each deployment's management API admits the signed DSH panel session or its own native capability. The deployment creates `native-proxy-token`; the controller and service script only read it, and native Session routing uses the same credential. This closes the path where one local worker could call another person's deployment by sending only the request marker.
 - **Deployment tokens stay on the server.** Desktop holds only its gateway session.
-- **The controller's gateway state is local to the controller profile.** Before sign-in, `<control stateDir>/gateway.json` contains only the gateway URL. After sign-in it also contains the gateway's opaque session token; it never contains the GitHub access token.
+- **The controller's gateway state is local to the controller profile.** Sign-in writes `<control stateDir>/gateway.json` with the gateway URL entered in Fleet and the gateway's opaque session token; sign-out keeps only the URL. It never contains the GitHub access token.
 - **The gateway is unprivileged.** Creating Linux users and services belongs to a separate privileged helper that offers a fixed set of operations.
 - **Remote controls are deployment-scoped.** The gateway derives the systemd unit from the authenticated GitHub login and deployment id, serializes lifecycle actions per deployment, and writes attempt/result records to a `0600` audit log. It does not grant Desktop root or generic `systemctl` access.
 - **Remote logs are bounded.** Log responses contain at most 80 journal lines and 64 KiB, and both the gateway and controller redact token-like values and authorization headers.
@@ -84,16 +84,19 @@ This needs one OAuth app with device flow enabled. It requests read access to or
 
 ### Controller state
 
-The Fleet controller's `<stateDir>/gateway.json` is different from the gateway's server-local registry:
+The Fleet controller's `<stateDir>/gateway.json` is different from the gateway's server-local registry. On a Mac, nobody writes it by hand. **Settings → Fleet** shows a **Gateway address** field next to **Sign in with GitHub** until someone signs in. The field is prefilled with the address saved in `gateway.json`, or else with the controller's optional `gatewayUrl` configuration, or else left empty.
+
+`POST /orchestrator/api/gateway/device` with `{ url }` first checks that `GET <url>/gateway/api/health` answers `{ "gateway": true }`. A gateway older than that route answers 401 there, and that is accepted too. Any other answer is refused with 400. The controller then starts that gateway's device flow and remembers the address with the device code. After the person finishes the flow at GitHub, `POST /orchestrator/api/gateway/session` with `{ device_code }` completes sign-in at the remembered gateway. It writes `gateway.json` with that address and the gateway token:
 
 ```json
 {
   "version": 1,
-  "url": "https://<gateway-address>"
+  "url": "https://<gateway-address>",
+  "token": "<gateway session>"
 }
 ```
 
-`POST /orchestrator/api/gateway/device` starts the gateway's device flow. After the person finishes it at GitHub, `POST /orchestrator/api/gateway/session` stores the gateway token locally. The controller then reads `/gateway/api/fleet` and merges those deployments with its local `fleet.json`. Management requests use `<gateway>/gateway/api/deployment/<id>/<route>` and native Session requests use `<gateway>/gateway/native/<id>/…`; the deployment native tokens stay on the server.
+The controller then reads `/gateway/api/fleet` and merges those deployments with its local `fleet.json`. Management requests use `<gateway>/gateway/api/deployment/<id>/<route>` and native Session requests use `<gateway>/gateway/native/<id>/…`; the deployment native tokens stay on the server.
 
 The controller checks `gateway.json` about once a second. When a sign-in or sign-out changes it, the controller closes Desktop's Session connections with code 1012. Desktop reconnects, and the merged Session list then includes the gateway's deployments for the current sign-in, with no app restart.
 

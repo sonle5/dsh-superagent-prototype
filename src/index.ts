@@ -14,7 +14,7 @@ export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
   if (config.mode === 'control') {
     ctx.effect(() => {
-      const disposeHttp = registerControlHttp(ctx, config.stateDir)
+      const disposeHttp = registerControlHttp(ctx, config.stateDir, config.gatewayUrl)
       const disposeNative = registerNativeTransport(ctx, config.stateDir, 'control')
       return () => {
         disposeNative()
