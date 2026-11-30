@@ -58,6 +58,7 @@ GRACEFUL_STOP_SECONDS = 300
 SYSTEMD_STOP_TIMEOUT_SECONDS = 330
 SYSTEMCTL_STOP_TIMEOUT_SECONDS = 340
 MODEL_PROXY_KEY = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
+TICKET = re.compile(r"^[0-9a-f]{32}$")
 AUTH_FILE = re.compile(r"^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,250}\.json$")
 
 
@@ -201,6 +202,11 @@ def allocate_model_proxy_port(login, state, start, end):
                 continue
             port = configured_model_proxy_port(candidate.parent)
             if port is not None:
+                occupied.add(port)
+        # A stopped or restarting meter does not hold its port, so its recorded port counts as taken.
+        for candidate in root.glob("*/meter.json"):
+            port = (read_json_file(candidate) or {}).get("port")
+            if isinstance(port, int):
                 occupied.add(port)
     count = end - start + 1
     offset = int(hashlib.sha256(login.lower().encode()).hexdigest()[:8], 16) % count
@@ -359,8 +365,14 @@ WantedBy=multi-user.target
 
 
 def model_proxy_unit_content(user, binary, state_dir, port):
+    return hardened_proxy_unit(user, f"Per-person protected model proxy for {user}",
+                               f"Environment=DSH_MODEL_PROXY_PORT={port}\n",
+                               f"{binary} -config {state_dir}/config.yaml", state_dir)
+
+
+def hardened_proxy_unit(user, description, environment, exec_start, state_dir):
     return f"""[Unit]
-Description=Per-person protected model proxy for {user}
+Description={description}
 After=network-online.target
 Wants=network-online.target
 
@@ -370,9 +382,8 @@ User={user}
 Group={user}
 WorkingDirectory={state_dir}
 Environment=HOME={state_dir}
-Environment=DSH_MODEL_PROXY_PORT={port}
-UMask=0077
-ExecStart={binary} -config {state_dir}/config.yaml
+{environment}UMask=0077
+ExecStart={exec_start}
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true
@@ -951,6 +962,174 @@ def deployment_key_prune(request, dry):
     return {"id": deployment_id, "pruned": True}
 
 
+def meter_unit_name(login):
+    return f"dsh-superagent-person-{login}-model-meter.service"
+
+
+def meter_unit_content(user, checkout, state_dir):
+    return hardened_proxy_unit(
+        user, f"Per-Ticket token meter for {user}", "",
+        f"/usr/bin/python3 -I {checkout}/scripts/dsh-superagent-model-meter serve --state-dir {state_dir}", state_dir)
+
+
+def allocate_meter_port(login, state, start, end):
+    """Give the meter a stable port in the proxy range that no proxy or other meter uses."""
+    current = (read_json_file(state / "meter.json") or {}).get("port")
+    if isinstance(current, int) and start <= current <= end:
+        return current
+    occupied = set()
+    root = state.parent
+    if root.exists():
+        for candidate in root.iterdir():
+            port = configured_model_proxy_port(candidate)
+            if port is not None:
+                occupied.add(port)
+            if candidate != state:
+                other = (read_json_file(candidate / "meter.json") or {}).get("port")
+                if isinstance(other, int):
+                    occupied.add(other)
+    count = end - start + 1
+    offset = int(hashlib.sha256(f"meter:{login.lower()}".encode()).hexdigest()[:8], 16) % count
+    for index in range(count):
+        port = start + ((offset + index) % count)
+        if port not in occupied and port_is_available(port):
+            return port
+    raise OnboardingError("no Ticket meter port is available")
+
+
+def read_json_file(path):
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def meter_ensure(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    _gateway_user, _gateway_group, checkout, base = config(request)
+    _binary, start, end = model_proxy_config(request)
+    user, state, _legacy, _plan = model_proxy_plan(login, base)
+    unit = meter_unit_name(login)
+    lock = None if dry else model_proxy_lock(base)
+    with nullcontext() if lock is None else lock:
+        port = allocate_meter_port(login, state, start, end)
+        result = {"unit": unit, "port": port, "ticketBaseURL": f"http://127.0.0.1:{port}/v1",
+                  "ledger": str(state / "usage.jsonl")}
+        if dry:
+            return {**result, "unitContent": meter_unit_content(user, checkout, state)}
+        upstream_port = configured_model_proxy_port(state)
+        if upstream_port is None:
+            raise OnboardingError("model proxy config has no valid port")
+        settings = read_json_file(state / "meter.json") or {}
+        upstream_key = settings.get("upstreamKey")
+        keys = management_request(state, "GET", "/config/access/api-keys")
+        if not isinstance(keys, list) or any(not isinstance(item, str) for item in keys):
+            raise OnboardingError("model proxy returned an invalid client-key list")
+        if not isinstance(upstream_key, str) or upstream_key not in keys:
+            # "dsh_" cannot match a deployment's "dsh-<id>-" prefix, so deployment-key-prune never removes it.
+            upstream_key = f"dsh_meter_{secrets.token_urlsafe(24)}"
+            management_request(state, "PATCH", "/config/access/api-keys",
+                               [item for item in keys if not item.startswith("dsh_meter_")] + [upstream_key])
+        write(state / "meter.json", json.dumps({"port": port, "upstreamPort": upstream_port,
+                                                "upstreamKey": upstream_key}), user=user, group=user)
+        if not (state / "tickets.json").exists():
+            write(state / "tickets.json", "{}", user=user, group=user)
+        write(Path("/etc/systemd/system") / unit, meter_unit_content(user, checkout, state), mode=0o644)
+        run_checked(["systemctl", "daemon-reload"])
+        run_checked(["systemctl", "enable", unit])
+        run_checked(["systemctl", "restart", unit])
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2):
+                    break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.25)
+        else:
+            raise OnboardingError("Ticket meter did not become healthy in time")
+        return {**result, "status": "ready"}
+
+
+def ticket_limit(value):
+    if not isinstance(value, dict):
+        raise OnboardingError("limit must have inputTokens and outputTokens")
+    limit = {}
+    for name in ("inputTokens", "outputTokens"):
+        count = value.get(name)
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10**12:
+            raise OnboardingError(f"limit.{name} must be a positive integer")
+        limit[name] = count
+    return limit
+
+
+def update_tickets(state, user, change):
+    path = state / "tickets.json"
+    if not (state / "meter.json").exists():
+        raise OnboardingError("Ticket meter is not set up; run meter-ensure first")
+    tickets = read_json_file(path) or {}
+    result = change(tickets)
+    write(path, json.dumps(tickets), user=user, group=user)
+    return result
+
+
+def ticket_key_create(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    ticket = require(request.get("ticket"), TICKET, "ticket")
+    limit = ticket_limit(request.get("limit"))
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    user, state, _legacy, _plan = model_proxy_plan(login, base)
+    if dry:
+        return {"ticket": ticket, "value": "dsh-t-dry-run", "limit": limit}
+    value = f"dsh-t-{ticket}-{secrets.token_urlsafe(24)}"
+
+    def change(tickets):
+        if ticket in tickets:
+            raise OnboardingError("Ticket already has a key")
+        tickets[ticket] = {"keyHash": hashlib.sha256(value.encode()).hexdigest(), "limit": limit,
+                           "createdAt": auth_time_text(datetime.now(timezone.utc))}
+
+    with model_proxy_lock(base):
+        update_tickets(state, user, change)
+    return {"ticket": ticket, "value": value, "limit": limit}
+
+
+def ticket_key_revoke(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    ticket = require(request.get("ticket"), TICKET, "ticket")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    user, state, _legacy, _plan = model_proxy_plan(login, base)
+    if dry:
+        return {"ticket": ticket, "revoked": True}
+
+    def change(tickets):
+        # The entry stays, without its key, so the spend reader still reports the limit.
+        if ticket in tickets:
+            tickets[ticket] = {**tickets[ticket], "keyHash": "", "revoked": True,
+                               "revokedAt": auth_time_text(datetime.now(timezone.utc))}
+
+    with model_proxy_lock(base):
+        update_tickets(state, user, change)
+    return {"ticket": ticket, "revoked": True}
+
+
+def ticket_usage(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    ticket = require(request.get("ticket"), TICKET, "ticket")
+    _gateway_user, _gateway_group, checkout, base = config(request)
+    user, state, _legacy, _plan = model_proxy_plan(login, base)
+    if dry:
+        return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
+                "limit": None}
+    # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
+    result = subprocess.run(
+        ["runuser", "-u", user, "--", "/usr/bin/python3", "-I",
+         str(checkout / "scripts" / "dsh-superagent-model-meter"), "usage", "--state-dir", str(state),
+         "--ticket", ticket],
+        check=True, capture_output=True, text=True, timeout=60)
+    return json.loads(result.stdout)
+
+
 def provider_key_set(request, dry):
     login = require(request.get("login"), LOGIN, "login")
     provider = request.get("provider")
@@ -1018,6 +1197,10 @@ def model_proxy(request, dry):
         "deployment-key-revoke": deployment_key_revoke,
         "deployment-key-prune": deployment_key_prune,
         "provider-key-set": provider_key_set,
+        "meter-ensure": meter_ensure,
+        "ticket-key-create": ticket_key_create,
+        "ticket-key-revoke": ticket_key_revoke,
+        "ticket-usage": ticket_usage,
     }
     handler = handlers.get(action)
     if handler is None:
