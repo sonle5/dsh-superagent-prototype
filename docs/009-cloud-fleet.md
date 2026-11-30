@@ -101,7 +101,7 @@ The controller checks `gateway.json` about once a second. When a sign-in or sign
 
 - `Create my cloud account` creates the person's Linux user and registry entry.
 - Adding a deployment creates its profile and service and starts it.
-- Each person may have one deployment per repository, and several people may each deploy their own Superagent on a shared repository, as human collaborators do. Each deployment on a shared repository needs its own agent GitHub account, so a mention, review request or assignment addresses exactly one Superagent. Turn on the GitHub Source's repository-wide **Receive …** switches on at most one deployment per repository; with them off, a deployment works only on what addresses its own agent account.
+- A person may run several deployments on one repository, such as a reviewer and a compiler, and several people may each deploy their own Superagent on a shared repository, as human collaborators do. Fleet, the deployment selector and Access name deployments that share a repository `owner/repository · id`. Each deployment on a shared repository needs its own agent GitHub account, so a mention, review request or assignment addresses exactly one Superagent. Turn on the GitHub Source's repository-wide **Receive …** switches on at most one deployment per repository; with them off, a deployment works only on what addresses its own agent account.
 
 ### Credentials
 

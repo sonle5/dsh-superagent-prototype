@@ -1,5 +1,5 @@
 /** Cloud identity, protected model gateway, deployment credentials, and effective role routes. */
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { usePoll, type SettingsView } from './api.ts'
 import { Button, Icon, Input, Tag } from './controls.tsx'
@@ -13,6 +13,8 @@ type ModelProxy = ApiResponse<'GET gateway/model-proxy'>
 type AgentDevice = ApiResponse<'POST gateway/deployment/:id/agent-device'>
 /** GitHub device-flow statuses that mean the agent account has not entered the code yet. */
 const AGENT_PENDING = new Set(['authorization_pending', 'slow_down'])
+/** GitHub raises the required device-flow polling interval by 5 s on every `slow_down`. */
+const SLOW_DOWN_MS = 5_000
 type ProxyProvider = ModelProxy['providers'][number]
 type WritableProvider = Extract<ProxyProvider['id'], 'one-nexus' | 'openai'>
 
@@ -54,10 +56,17 @@ export function AccessSettings() {
   const [pasting, setPasting] = useState(false)
   const [agentDevice, setAgentDevice] = useState<AgentDevice>()
   const [agentLogin, setAgentLogin] = useState<string>()
+  // Delay added to GitHub's interval for the current device code; changing usePoll's interval would poll at once.
+  const agentSlowDown = useRef(0)
   const agentSession = usePoll(
-    () => deployment && agentDevice
-      ? call('POST gateway/deployment/:id/agent-session', { id: deployment.id, body: { device_code: agentDevice.device_code } })
-      : Promise.resolve(undefined),
+    async () => {
+      if (!deployment || !agentDevice) return undefined
+      if (agentSlowDown.current) await new Promise(resolve => setTimeout(resolve, agentSlowDown.current))
+      const result = await call('POST gateway/deployment/:id/agent-session',
+        { id: deployment.id, body: { device_code: agentDevice.device_code } })
+      if ('pending' in result && result.pending === 'slow_down') agentSlowDown.current += SLOW_DOWN_MS
+      return result
+    },
     [call, deployment?.id, agentDevice?.device_code],
     (agentDevice?.interval ?? 5) * 1000,
   )
@@ -105,7 +114,9 @@ export function AccessSettings() {
   useEffect(() => { setAgentDevice(undefined); setAgentLogin(undefined) }, [deployment?.id])
   const connectAgent = useAction(async () => {
     if (!deployment) return
-    setAgentDevice(await call('POST gateway/deployment/:id/agent-device', { id: deployment.id }))
+    const device = await call('POST gateway/deployment/:id/agent-device', { id: deployment.id })
+    agentSlowDown.current = 0
+    setAgentDevice(device)
   })
   const saveAgent = useAction(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -180,7 +191,7 @@ export function AccessSettings() {
         {t('accessAgentPaste')}</Button>
         : <form className="dt-form" onSubmit={event => { void saveAgent.run(event) }}>
           <Fields disabled={saveAgent.busy || !deployment}>
-            <Field label={t('gatewayAgentToken')} hint={deployment?.repository}>
+            <Field label={t('gatewayAgentToken')} hint={deployment?.name}>
               <Input type="password" autoComplete="new-password" value={agentToken} onChange={event => setAgentToken(event.target.value)} />
             </Field>
           </Fields>

@@ -578,6 +578,12 @@ export class Fleet {
         item.capabilities.has('logs'),
       ).then(view => item.agentLogin === undefined ? view : { ...view, agentLogin: item.agentLogin })),
     ])
+    // Several deployments on one repository, such as a reviewer and a compiler agent, are told apart by id.
+    const shared = new Set(deployments.filter((deployment, index) => deployments
+      .some((other, at) => at !== index && other.name === deployment.name)).map(deployment => deployment.name))
+    for (const deployment of deployments) {
+      if (shared.has(deployment.name)) deployment.name = `${deployment.name} · ${deployment.id}`
+    }
     const selected = this.selectedId()
     const gatewayError = remote.error ?? gatewaySession.error ?? (duplicates.length ? `Remote deployment id already exists locally: ${duplicates.map(item => item.id).join(', ')}` : undefined)
     return {

@@ -134,10 +134,12 @@ with open(${JSON.stringify(requestsPath)}, 'a') as record:
 if request['operation'] == 'person':
     print(json.dumps({'user': 'dsh-member', 'home': '/var/lib/dsh-superagent/people/member'}))
 elif request['operation'] == 'deployment':
+    deployment_id = request['id'] if request['id'].startswith('widgets') else 'widgets'
     print(json.dumps({
-        'id': 'widgets', 'profile': 'superagent-widgets', 'repository': 'example-org/widgets',
-        'url': ${JSON.stringify(deploymentUrl)}, 'stateDir': '/var/lib/dsh-superagent/people/member/deployments/widgets',
-        'workspace': '/var/lib/dsh-superagent/people/member/worktrees/widgets',
+        'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': 'example-org/widgets',
+        'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts'])),
+        'stateDir': '/var/lib/dsh-superagent/people/member/deployments/' + deployment_id,
+        'workspace': '/var/lib/dsh-superagent/people/member/worktrees/' + deployment_id,
         'tokenDir': ${JSON.stringify(join(state, 'gateway-tokens'))},
     }))
 elif request['operation'] == 'credentials':
@@ -648,8 +650,6 @@ it('lets each person deploy on a shared repository with a separate agent account
   const cookie = session.setCookie!.split(';', 1)[0]!
   expect(await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie }))
     .toMatchObject({ status: 201, body: { deployment: { id: 'widgets', repository: 'example-org/widgets' } } })
-  expect(await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets-2', repository: 'example-org/widgets' }, { cookie }))
-    .toMatchObject({ status: 409, body: { error: 'You already have a deployment for example-org/widgets' } })
 
   const save = (githubToken: string) => gateway.call('POST', '/gateway/api/deployment/widgets/credentials', { githubToken }, { cookie })
   expect(await save('own-account-token-0000000')).toMatchObject({ status: 400,
@@ -737,4 +737,36 @@ it('connects an agent account through a repo-scoped device flow, accepting its i
   expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie })).toMatchObject({
     status: 200, body: { deployments: [{ id: 'widgets', agentLogin: 'widgets-agent' }] },
   })
+})
+
+it('lets one person run several deployments on a repository, each with its own agent account', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-several-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch(true, 'member', {
+    'own-account-token-0000000': { login: 'member', push: true },
+    'reviewer-agent-token-0000': { login: 'reviewer-agent', push: true },
+    'compiler-agent-token-0000': { login: 'compiler-agent', push: true },
+  }))
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  for (const id of ['widgets', 'widgets-compiler']) {
+    expect(await gateway.call('POST', '/gateway/api/deployment', { id, repository: 'example-org/widgets' }, { cookie }))
+      .toMatchObject({ status: 201, body: { deployment: { id, repository: 'example-org/widgets' } } })
+  }
+  const save = (id: string, githubToken: string) => gateway.call('POST', `/gateway/api/deployment/${id}/credentials`,
+    { githubToken }, { cookie })
+  // A verified account is recorded before the deployment's own settings are written; no deployment runs here.
+  await save('widgets', 'reviewer-agent-token-0000')
+  expect(await save('widgets-compiler', 'reviewer-agent-token-0000')).toMatchObject({ status: 400,
+    body: { error: 'reviewer-agent is already the agent of deployment widgets on example-org/widgets; use a separate agent GitHub account' } })
+  expect(await save('widgets-compiler', 'own-account-token-0000000')).toMatchObject({ status: 400,
+    body: { error: 'The token signs in to your own account member, and example-org/widgets is shared; use a separate agent GitHub account' } })
+  await save('widgets-compiler', 'compiler-agent-token-0000')
+  expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')).people[0].deployments
+    .map((deployment: { id: string; agentLogin?: string }) => [deployment.id, deployment.agentLogin]))
+    .toEqual([['widgets', 'reviewer-agent'], ['widgets-compiler', 'compiler-agent']])
 })

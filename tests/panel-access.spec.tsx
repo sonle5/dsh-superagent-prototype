@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { all, click, field, find, mount, text, type, usePanel } from './fixtures/panel.tsx'
+import { all, click, field, find, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -78,6 +79,31 @@ it('connects the agent account through the GitHub device flow and shows its logi
   await vi.waitFor(() => expect(text()).toContain('@widgets-agent'), { timeout: 5_000 })
   expect(text()).toContain(zh.accessAgentReconnect)
   expect(text()).not.toContain('AGNT-CODE')
+})
+
+it('waits five more seconds between agent-session polls after each slow_down', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  onTestFinished(() => { vi.useRealTimers() })
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  server.agentSession = { pending: 'slow_down' }
+  accessPage()
+  await mount()
+  const polls = () => server.requests.filter(request => request.path === 'gateway/deployment/inference-support-loop/agent-session').length
+  const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }); await settle() }
+  await click(zh.accessAgentConnect)
+  await vi.waitFor(() => expect(polls()).toBe(1))
+  // GitHub's interval is 1 s; after one slow_down the next poll comes 1 s + 5 s later.
+  await advance(5_500)
+  expect(polls()).toBe(1)
+  await advance(1_000)
+  expect(polls()).toBe(2)
+  // A second slow_down adds another 5 s.
+  await advance(10_000)
+  expect(polls()).toBe(2)
+  await advance(1_000)
+  expect(polls()).toBe(3)
 })
 
 it('warns about direct-key providers without a manual protect step, and signs out only the local cloud session', async () => {

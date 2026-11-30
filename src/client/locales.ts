@@ -145,7 +145,6 @@ const TEXT = {
   gatewayCredentialsDeployment: ['云端部署', 'Cloud deployment'],
   gatewayAgentToken: ['智能体 GitHub token', 'Agent GitHub token'],
   gatewayConfigureCredentials: ['写入智能体凭据', 'Configure agent credentials'],
-  gatewayCredentialsSaved: ['智能体 GitHub 凭据已写入；部署正在按需重启。', 'Agent GitHub credentials saved; the deployment is restarting as needed.'],
   accessTitle: ['访问与凭据', 'Access and credentials'],
   accessIntro: ['Mac 只保存临时网关会话；云端持有模型与智能体凭据。', 'The Mac stores only a temporary gateway session; the cloud owns model and agent credentials.'],
   accessHumanTitle: ['人类访问', 'Human access'],
