@@ -303,10 +303,13 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
   return {
     'GET fleet': () => fleet.view(),
     'GET gateway/status': () => fleet.gatewayStatus(),
-    'POST gateway/device': () => gateway(() => fleet.startGatewayDevice()),
+    'POST gateway/device': async ({ body }) => gateway(async () => {
+      const request = z.object({ url: z.string().min(1) }).parse(await body())
+      return fleet.startGatewayDevice(request.url)
+    }),
     'POST gateway/session': async ({ body }) => gateway(async () => {
-      const request = z.object({ device_code: z.string().min(1) }).parse(await body())
-      return fleet.completeGatewaySession(request.device_code)
+      const request = z.object({ url: z.string().min(1), device_code: z.string().min(1) }).parse(await body())
+      return fleet.completeGatewaySession(request.url, request.device_code)
     }),
     'DELETE gateway/session': () => gateway(() => fleet.signOutGateway()),
     'GET gateway/model-proxy': () => gateway(() => fleet.modelProxyStatus()),

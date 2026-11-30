@@ -38,14 +38,19 @@ function Controls({ deployment, run, busy }: { deployment: Deployment; run: (id:
 function CloudGateway({ reload }: { reload: () => Promise<void> }) {
   const { t, call, notify } = usePanel()
   const gateway = usePoll(() => call('GET gateway/status'), [], 15_000)
-  const [device, setDevice] = useState<DeviceView>()
+  const [device, setDevice] = useState<DeviceView & { url: string }>()
+  const [address, setAddress] = useState<string>()
   const [id, setId] = useState('')
   const [repository, setRepository] = useState('')
-  const start = useAction(async () => setDevice(await call('POST gateway/device')))
+  const url = (address ?? gateway.data?.url ?? '').trim()
+  const start = useAction(async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setDevice({ ...await call('POST gateway/device', { body: { url } }), url })
+  })
   const complete = useAction(async () => {
     const current = device
     if (current === undefined) return
-    await call('POST gateway/session', { body: { device_code: current.device_code } })
+    await call('POST gateway/session', { body: { url: current.url, device_code: current.device_code } })
     setDevice(undefined)
     await reload()
     await gateway.reload()
@@ -78,11 +83,15 @@ function CloudGateway({ reload }: { reload: () => Promise<void> }) {
     </div>
     <p className="dt-fleet-detail">{t('gatewayIntro')}</p>
     {status?.error && <p className="dt-error">{status.error}</p>}
-    {!status?.configured && <Hint>{t('gatewayNotConfigured')}</Hint>}
-    {status?.configured && !status.login && <div className="dt-row-buttons">
-      <Button variant="outline" size="sm" icon={<Icon name="play" size={14} />} disabled={start.busy}
-        onClick={() => { void start.run() }}>{t('gatewaySignIn')}</Button>
-    </div>}
+    {status && !status.login && <form className="dt-form dt-block" onSubmit={event => { void start.run(event) }}>
+      <div className="dt-field">
+        <span className="dt-field-head">{t('gatewayAddress')}</span>
+        <span className="dt-input"><input type="url" aria-label={t('gatewayAddress')} value={address ?? status.url ?? ''} placeholder="https://"
+          onChange={event => setAddress(event.target.value)} required /></span>
+      </div>
+      <Button type="submit" variant="outline" size="sm" icon={<Icon name="play" size={14} />} disabled={start.busy || !url}>
+        {t('gatewaySignIn')}</Button>
+    </form>}
     {device && <div className="dt-fleet-detail-grid">
       <section>
         <h3>{t('gatewayUserCode')}</h3>

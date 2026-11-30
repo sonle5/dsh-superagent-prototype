@@ -170,16 +170,9 @@ journalctl -u dsh-superagent-gateway.service -f
 
 ## 7. Connect Desktop
 
-On the operator's Mac, create the controller profile from [examples/control.cordis.patch.yml](../examples/control.cordis.patch.yml), and write only the gateway address into its `<stateDir>/gateway.json`:
+On the operator's Mac, create the controller profile from [examples/control.cordis.patch.yml](../examples/control.cordis.patch.yml). Start Desktop, open **Settings → Fleet**, enter `https://<gateway-address>` as the **Gateway address**, choose **Sign in with GitHub**, and complete GitHub device sign-in. Sign-in writes the controller's `<stateDir>/gateway.json` with the address and the resulting gateway session token. Desktop never stores the GitHub OAuth token or a deployment native token.
 
-```json
-{
-  "version": 1,
-  "url": "https://<gateway-address>"
-}
-```
-
-Start Desktop, use the Superagent Fleet controller, and complete GitHub device sign-in. Desktop stores only the resulting gateway session token locally. It never stores the GitHub OAuth token or a deployment native token.
+Every Mac joins the same way. A second Mac signed in as the same person reads the same deployments and Access state from the gateway; nothing is copied from the first Mac.
 
 The acceptance test is:
 

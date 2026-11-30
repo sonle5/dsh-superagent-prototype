@@ -57,14 +57,14 @@ export interface Api {
     person?: boolean
     error?: string
   } }
-  'POST gateway/device': { response: {
+  'POST gateway/device': { body: { url: string }; response: {
     device_code: string
     user_code: string
     verification_uri: string
     expires_in: number
     interval: number
   } }
-  'POST gateway/session': { body: { device_code: string }; response: { login: string; organization: string; expiresAt: string } }
+  'POST gateway/session': { body: { url: string; device_code: string }; response: { login: string; organization: string; expiresAt: string } }
   'POST gateway/person': { response: {
     login: string
     user?: string

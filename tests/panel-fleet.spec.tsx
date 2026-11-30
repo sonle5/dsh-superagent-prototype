@@ -57,6 +57,35 @@ it('renders the fleet in English', async () => {
   expect(all('.dt-fleet-grid .dt-tag').map(tag => tag.textContent)).toEqual(['Ready', 'Stopped'])
 })
 
+it('signs in to a gateway address typed into Fleet when none is configured', async () => {
+  await mount(en)
+  await click(tab(en['tab.fleet']))
+  const address = field<HTMLInputElement>(en.gatewayAddress)
+  expect(address.value).toBe('')
+  expect((find(en.gatewaySignIn) as HTMLButtonElement).disabled).toBe(true)
+
+  await type(address, ' https://gateway.example ')
+  await click(en.gatewaySignIn)
+  expect(server.requests).toContainEqual({ path: 'gateway/device', method: 'POST', body: { url: 'https://gateway.example' } })
+  expect(text()).toContain('FIX-CODE')
+
+  await click(en.gatewayCompleteSignIn)
+  expect(server.requests).toContainEqual({ path: 'gateway/session', method: 'POST',
+    body: { url: 'https://gateway.example', device_code: 'fixture-device-code' } })
+  expect(text()).toContain('fixture-user · fixture-org')
+  expect(text()).toContain('https://gateway.example')
+  expect(all('input').some(input => input.getAttribute('aria-label') === en.gatewayAddress)).toBe(false)
+})
+
+it('offers the configured gateway address for sign-in after signing out', async () => {
+  server.gatewayStatus = { configured: true, url: 'https://superagent.example' }
+  await mount(en)
+  await click(tab(en['tab.fleet']))
+  expect(field<HTMLInputElement>(en.gatewayAddress).value).toBe('https://superagent.example')
+  await click(en.gatewaySignIn)
+  expect(server.requests).toContainEqual({ path: 'gateway/device', method: 'POST', body: { url: 'https://superagent.example' } })
+})
+
 it('removes account creation after the signed-in person account exists', async () => {
   server.gatewayStatus = {
     configured: true,

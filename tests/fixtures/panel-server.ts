@@ -388,13 +388,14 @@ const providerControl = (id: string) => {
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET fleet': { answer: async () => { await server.fleetLoading; return server.fleet } },
   'GET gateway/status': { answer: () => server.gatewayStatus },
-  'POST gateway/device': { answer: () => ({
+  'POST gateway/device': { body: true, answer: () => ({
     device_code: 'fixture-device-code', user_code: 'FIX-CODE', verification_uri: 'https://github.com/login/device',
     expires_in: 900, interval: 5,
   }) },
-  'POST gateway/session': { body: true, answer: () => ({
-    login: 'fixture-user', organization: 'fixture-org', expiresAt: '2099-01-01T00:00:00Z',
-  }) },
+  'POST gateway/session': { body: true, answer: ({ body }) => {
+    server.gatewayStatus = { configured: true, url: body.url, organization: 'fixture-org', login: 'fixture-user', person: true }
+    return { login: 'fixture-user', organization: 'fixture-org', expiresAt: '2099-01-01T00:00:00Z' }
+  } },
   'DELETE gateway/session': { answer: () => {
     server.gatewayStatus = { ...server.gatewayStatus, login: undefined, organization: undefined, person: undefined }
     return { signedOut: true }

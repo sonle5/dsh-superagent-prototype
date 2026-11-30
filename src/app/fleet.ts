@@ -691,12 +691,14 @@ export class Fleet {
     }
   }
 
-  async startGatewayDevice(): Promise<z.infer<typeof GatewayDevice>> {
-    const loaded = loadGatewaySession(this.gatewaySessionPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    if (!loaded.value) throw new FleetControlError(400, 'The gateway address is not configured')
+  /**
+   * Start the gateway's GitHub device sign-in.
+   * @param url Gateway address the person entered.
+   */
+  async startGatewayDevice(url: string): Promise<z.infer<typeof GatewayDevice>> {
+    const address = this.gatewayAddress(url)
     try {
-      return await requestJson(gatewayApi(loaded.value.url, 'device'), GatewayDevice, {
+      return await requestJson(gatewayApi(address, 'device'), GatewayDevice, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: '{}',
@@ -706,13 +708,16 @@ export class Fleet {
     }
   }
 
-  async completeGatewaySession(deviceCode: string): Promise<{ login: string; organization: string; expiresAt: string }> {
-    const loaded = loadGatewaySession(this.gatewaySessionPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    if (!loaded.value) throw new FleetControlError(400, 'The gateway address is not configured')
+  /**
+   * Finish device sign-in and write `gateway.json` with the gateway address and its session.
+   * @param url Gateway address that started the device sign-in.
+   * @param deviceCode Device code that gateway issued.
+   */
+  async completeGatewaySession(url: string, deviceCode: string): Promise<{ login: string; organization: string; expiresAt: string }> {
+    const address = this.gatewayAddress(url)
     let session: z.infer<typeof GatewaySession>
     try {
-      session = await requestJson(gatewayApi(loaded.value.url, 'session'), GatewaySession, {
+      session = await requestJson(gatewayApi(address, 'session'), GatewaySession, {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         body: JSON.stringify({ device_code: deviceCode }),
@@ -721,9 +726,15 @@ export class Fleet {
       throw new FleetControlError(502, `Gateway sign-in failed: ${reason(error)}`)
     }
     const temporary = `${this.gatewaySessionPath}.${process.pid}.tmp`
-    writeFileSync(temporary, `${JSON.stringify({ version: 1, url: loaded.value.url, token: session.nativeToken })}\n`, { mode: 0o600 })
+    writeFileSync(temporary, `${JSON.stringify({ version: 1, url: address, token: session.nativeToken })}\n`, { mode: 0o600 })
     renameSync(temporary, this.gatewaySessionPath)
     return { login: session.login, organization: session.organization, expiresAt: session.expiresAt }
+  }
+
+  private gatewayAddress(url: string): string {
+    const address = gatewayAddress.safeParse(url.trim())
+    if (!address.success) throw new FleetControlError(400, 'The gateway address must be an http(s) URL without a query or fragment')
+    return address.data
   }
 
   private authenticatedGatewaySession(): { url: string; token: string } {

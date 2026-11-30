@@ -8,7 +8,7 @@ import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 import { tmpdir } from 'node:os'
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import { nativeToken } from '../src/app/native-auth.ts'
@@ -379,18 +379,19 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
     version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'stale-session',
   }), { mode: 0o600 })
   const call = serveControl(state)
+  const url = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`
 
   expect(await call('GET', 'gateway/status')).toMatchObject({ status: 200, body: {
     configured: true, error: 'Gateway fleet is unavailable: Unexpected gateway path: /gateway/api/fleet',
   } })
-  expect(await call('POST', 'gateway/device')).toEqual({ status: 200, body: {
+  expect(await call('POST', 'gateway/device', { url })).toEqual({ status: 200, body: {
     device_code: 'device-code', user_code: 'USER-CODE', verification_uri: 'https://github.com/login/device',
     expires_in: 900, interval: 5,
   } })
-  expect(await call('POST', 'gateway/session', { device_code: 'wrong' })).toEqual({ status: 502, body: {
+  expect(await call('POST', 'gateway/session', { url, device_code: 'wrong' })).toEqual({ status: 502, body: {
     error: 'Gateway sign-in failed: authorization_pending',
   } })
-  expect(await call('POST', 'gateway/session', { device_code: 'device-code' })).toEqual({ status: 200, body: {
+  expect(await call('POST', 'gateway/session', { url, device_code: 'device-code' })).toEqual({ status: 200, body: {
     login: 'example-user', organization: 'example-org', expiresAt: '2099-01-01T00:00:00Z',
   } })
   expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8'))).toEqual({
@@ -420,4 +421,52 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
     { 'x-dsh-superagent-native': nativeToken(state)! }))
     .toEqual({ status: 200, body: { saved: true, revision: 8, restarting: true } })
   expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('agent-github-token-1234')
+})
+
+it('signs a fresh controller in to the gateway address it is given and writes gateway.json itself', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-fresh-'))
+  cleanup.push(() => { rmSync(state, { recursive: true, force: true }) })
+  const gateway: Server = createServer((request, response) => {
+    request.resume()
+    if (request.url === '/gateway/api/device' && request.method === 'POST') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        device_code: 'device-code', user_code: 'USER-CODE', verification_uri: 'https://github.com/login/device', expires_in: 900,
+      }))
+      return
+    }
+    if (request.url === '/gateway/api/session' && request.method === 'POST') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        login: 'example-user', organization: 'example-org', expiresAt: '2099-01-01T00:00:00Z', nativeToken: 'gateway-session',
+      }))
+      return
+    }
+    if (request.url === '/gateway/api/fleet' && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        organization: 'example-org', login: 'example-user', person: true, deployments: [],
+      }))
+      return
+    }
+    response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
+  })
+  await new Promise<void>((resolve, reject) => {
+    gateway.once('error', reject)
+    gateway.listen(0, '127.0.0.1', resolve)
+  })
+  cleanup.push(() => { gateway.close() })
+  const url = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`
+  const call = serveControl(state)
+
+  expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: { configured: false } })
+  expect(await call('POST', 'gateway/device', { url: 'ftp://gateway.example' })).toEqual({ status: 400, body: {
+    error: 'The gateway address must be an http(s) URL without a query or fragment',
+  } })
+  expect(await call('POST', 'gateway/device', { url })).toMatchObject({ status: 200, body: { user_code: 'USER-CODE' } })
+  expect(existsSync(join(state, 'gateway.json'))).toBe(false)
+  expect(await call('POST', 'gateway/session', { url, device_code: 'device-code' })).toMatchObject({ status: 200,
+    body: { login: 'example-user' } })
+  expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8'))).toEqual({ version: 1, url, token: 'gateway-session' })
+  expect(statSync(join(state, 'gateway.json')).mode & 0o777).toBe(0o600)
+  expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: {
+    configured: true, url, organization: 'example-org', login: 'example-user', person: true,
+  } })
 })
