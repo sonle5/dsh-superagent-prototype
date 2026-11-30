@@ -131,6 +131,11 @@ it('follows the Ticket\'s stage: a blocked Ticket a person answered since is wor
   expect(answered).toMatchObject({ stage: 'working', actions: { retry: false } })
   expect(answered).not.toHaveProperty('note')
   expect(ticketDetail(host, 't1')!.assignments[0]).not.toHaveProperty('turnEndedAt')
+  // A steered Ticket keeps its mark in the store, and its summary and detail show it.
+  expect(answered).not.toHaveProperty('steered')
+  store.tickets.save({ ...ticket, steered: { at: '2026-09-22T00:02:00Z', thread: true } })
+  expect(ticketSummary(store.tickets.get('t1')!)).toMatchObject({ steered: { at: '2026-09-22T00:02:00Z', thread: true } })
+  expect(ticketDetail(host, 't1')).toMatchObject({ steered: { thread: true } })
 })
 
 it('keeps provider-neutral failure diagnostics with a failed Ticket', () => {

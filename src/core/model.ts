@@ -329,7 +329,15 @@ export interface Ticket {
   execution?: Execution
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
+  /**
+   * A person steered its work: when first, and by which path, a message on one of its Threads (`thread`, not one followed for
+   * context only) or a message typed into its worker's Session (`session`). Set once and kept, for records that tell a run no
+   * person spoke into from one a person steered.
+   */
+  steered?: Steered
 }
+/** How a person steered a ticket's work; see `Ticket.steered`. */
+export interface Steered { at: string; thread?: true; session?: true }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
  * closed. `followsDone` holds once no Thread of its own is open, or, when the ticket has no `own` Thread, once every followed
