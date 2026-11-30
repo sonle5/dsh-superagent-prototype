@@ -29,7 +29,7 @@ export function ciSummary(snapshot: CiSnapshot, where: string, read: string): st
   const running = results.filter(result => result.running).map(result => result.name)
   const names = (list: string[]) => list.slice(0, 5).join(', ') + (list.length > 5 ? `, and ${list.length - 5} more` : '')
   const at = `on ${where} at ${snapshot.head.slice(0, 7)}`
-  const still = running.length ? `; ${running.length} still running` : ''
+  const still = running.length ? `; still running: ${names(running)}` : ''
   const line = failed.length ? `CI failed ${failed.length}/${results.length} ${at}: ${names(failed)}${still}`
     : running.length ? `CI running ${running.length}/${results.length} ${at}: ${names(running)}`
       : `CI passed ${results.length}/${results.length} ${at}`
