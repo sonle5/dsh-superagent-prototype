@@ -25,7 +25,18 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         seen.append({"auth": self.headers["Authorization"], "body": body})
-        if body.get("stream"):
+        if self.path == "/v1/messages":
+            # Anthropic reports cached prompt tokens apart from input_tokens.
+            usage = {"input_tokens": 12, "cache_read_input_tokens": 180, "cache_creation_input_tokens": 8}
+            if body.get("stream"):
+                chunks = [{"type": "message_start", "message": {"usage": {**usage, "output_tokens": 1}}},
+                          {"type": "message_delta", "usage": {"output_tokens": 40}}]
+                data = b"".join(b"event: x\\ndata: " + json.dumps(c).encode() + b"\\n\\n" for c in chunks)
+                kind = "text/event-stream"
+            else:
+                data = json.dumps({"usage": {**usage, "output_tokens": 40}}).encode()
+                kind = "application/json"
+        elif body.get("stream"):
             chunks = [{"choices": [{"delta": {"content": "hi"}}]}]
             if body.get("stream_options", {}).get("include_usage"):
                 chunks.append({"choices": [], "usage": {"prompt_tokens": 70, "completion_tokens": 30}})
@@ -51,9 +62,9 @@ def start():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
-def call(server, key, body):
+def call(server, key, body, path="/v1/chat/completions"):
     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
-    connection.request("POST", "/v1/chat/completions", body=json.dumps(body),
+    connection.request("POST", path, body=json.dumps(body),
                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     response = connection.getresponse()
     text = response.read().decode()
@@ -112,6 +123,23 @@ print(json.dumps({"reply": reply, "forwarded": seen[0]["body"]}))
   expect(statSync(join(state, 'usage.jsonl')).mode & 0o777).toBe(0o600)
 })
 
+it('counts Anthropic cached prompt tokens on /v1/messages against the input limit', () => {
+  const state = prepare({ inputTokens: 300, outputTokens: 1000 })
+  const result = python(state, `
+server = start()
+calls = [call(server, "ticket-key", {"model": "m", "messages": [], "stream": stream}, "/v1/messages")["status"]
+         for stream in (False, True, False)]
+print(json.dumps(calls))
+`)
+  // 12 uncached + 180 cache read + 8 cache creation = 200 input tokens per call, so the second call spends the limit.
+  expect(result).toEqual([200, 200, 403])
+  const records = readFileSync(join(state, 'usage.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(records).toMatchObject([
+    { path: '/v1/messages', inputTokens: 200, outputTokens: 40 },
+    { path: '/v1/messages', inputTokens: 200, outputTokens: 40 },
+  ])
+})
+
 it('keeps the spend across a restart and reports it read-only', () => {
   const state = prepare({ inputTokens: 50, outputTokens: 1000 })
   python(state, `
@@ -160,6 +188,14 @@ it('mints a Ticket key with a limit, revokes it, and keeps the limit for the rea
     'module = runpy.run_path(sys.argv[1])',
     'for name in ("ticket_key_create", "ticket_key_revoke", "update_tickets"):',
     '    module[name].__globals__["write"] = lambda path, content, **_: Path(path).write_text(content)',
+    'commands = []',
+    'real_run = module["subprocess"].run',
+    'def run(command, **kwargs):',
+    '    # Run the reader without runuser here, but record that the helper asked for it.',
+    '    commands.append(command)',
+    '    assert command[:4] == ["runuser", "-u", "dsh-alice-models", "--"]',
+    '    return real_run([sys.executable, command[5], sys.argv[4], *command[7:]], **kwargs)',
+    'module["subprocess"].run = run',
     'state = Path(sys.argv[2], "model-proxies", "alice")',
     'state.mkdir(parents=True)',
     'request = {"login": "alice", "ticket": sys.argv[3], "gatewayUser": "gateway", "gatewayGroup": "gateway",',
@@ -179,8 +215,8 @@ it('mints a Ticket key with a limit, revokes it, and keeps the limit for the rea
     'usage = module["ticket_usage"](request, False)',
     'print(json.dumps({"unset": unset, "prefix": created["value"].startswith("dsh-t-" + sys.argv[3] + "-"),',
     '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "twice": twice,',
-    '    "revoked": revoked, "usage": usage}))',
-  ].join('\n'), onboard, baseDir, ticket], { encoding: 'utf8' }))
+    '    "revoked": revoked, "usage": usage, "reader": commands[0][4:7]}))',
+  ].join('\n'), onboard, baseDir, ticket, meter], { encoding: 'utf8' }))
 
   expect(result).toEqual({
     unset: 'Ticket meter is not set up; run meter-ensure first',
@@ -189,7 +225,29 @@ it('mints a Ticket key with a limit, revokes it, and keeps the limit for the rea
     revoked: { ticket, revoked: true },
     usage: { ticket, state: 'revoked', inputTokens: 0, outputTokens: 0, requests: 0,
       limit: { inputTokens: 5, outputTokens: 6 } },
+    // The root helper never loads the checkout's meter; the models user runs it in an isolated interpreter.
+    reader: ['/usr/bin/python3', '-I', '/opt/dsh-superagent/scripts/dsh-superagent-model-meter'],
   })
+})
+
+it('keeps a stopped meter\'s port away from a new model proxy', () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-model-meter-port-'))
+  const result = execFileSync('python3', ['-c', [
+    'import json, runpy, socket, sys',
+    'from pathlib import Path',
+    'module = runpy.run_path(sys.argv[1])',
+    'with socket.socket() as probe:',
+    '    probe.bind(("127.0.0.1", 0))',
+    '    port = probe.getsockname()[1]',
+    'root = Path(sys.argv[2], "model-proxies")',
+    '(root / "bob").mkdir(parents=True)',
+    '(root / "bob" / "meter.json").write_text(json.dumps({"port": port}))',
+    'try:',
+    '    print(module["allocate_model_proxy_port"]("alice", root / "alice", port, port))',
+    'except module["OnboardingError"] as error:',
+    '    print(error)',
+  ].join('\n'), onboard, baseDir], { encoding: 'utf8' }).trim()
+  expect(result).toBe('no protected model-proxy port is available')
 })
 
 it('plans the meter unit and validates Ticket requests in dry runs', () => {

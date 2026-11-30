@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import secrets
 import shlex
 import shutil
@@ -203,6 +202,11 @@ def allocate_model_proxy_port(login, state, start, end):
                 continue
             port = configured_model_proxy_port(candidate.parent)
             if port is not None:
+                occupied.add(port)
+        # A stopped or restarting meter does not hold its port, so its recorded port counts as taken.
+        for candidate in root.glob("*/meter.json"):
+            port = (read_json_file(candidate) or {}).get("port")
+            if isinstance(port, int):
                 occupied.add(port)
     count = end - start + 1
     offset = int(hashlib.sha256(login.lower().encode()).hexdigest()[:8], 16) % count
@@ -1112,13 +1116,18 @@ def ticket_key_revoke(request, dry):
 def ticket_usage(request, dry):
     login = require(request.get("login"), LOGIN, "login")
     ticket = require(request.get("ticket"), TICKET, "ticket")
-    _gateway_user, _gateway_group, _checkout, base = config(request)
-    _user, state, _legacy, _plan = model_proxy_plan(login, base)
+    _gateway_user, _gateway_group, checkout, base = config(request)
+    user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
         return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
                 "limit": None}
-    meter = runpy.run_path(str(Path(__file__).resolve().with_name("dsh-superagent-model-meter")))
-    return meter["ticket_usage"](state, ticket)
+    # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
+    result = subprocess.run(
+        ["runuser", "-u", user, "--", "/usr/bin/python3", "-I",
+         str(checkout / "scripts" / "dsh-superagent-model-meter"), "usage", "--state-dir", str(state),
+         "--ticket", ticket],
+        check=True, capture_output=True, text=True, timeout=60)
+    return json.loads(result.stdout)
 
 
 def provider_key_set(request, dry):

@@ -111,12 +111,20 @@ def usage_of(event, seen):
     for usage in candidates:
         if not isinstance(usage, dict):
             continue
-        for field, names in (("inputTokens", ("prompt_tokens", "input_tokens")),
-                             ("outputTokens", ("completion_tokens", "output_tokens"))):
-            for name in names:
-                value = usage.get(name)
-                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                    seen[field] = max(seen.get(field, 0), value)
+        # Anthropic's input_tokens excludes cached prompt tokens, which it reports in the two cache fields; OpenAI's
+        # prompt_tokens and input_tokens already include cached tokens and use no such fields.
+        for field, names, extra in (
+                ("inputTokens", ("prompt_tokens", "input_tokens"),
+                 ("cache_read_input_tokens", "cache_creation_input_tokens")),
+                ("outputTokens", ("completion_tokens", "output_tokens"), ())):
+            counts = [usage.get(name) for name in names]
+            counts = [value for value in counts if isinstance(value, int) and not isinstance(value, bool) and value >= 0]
+            if not counts:
+                continue
+            cached = [usage.get(name) for name in extra]
+            total = max(counts) + sum(value for value in cached
+                                      if isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+            seen[field] = max(seen.get(field, 0), total)
 
 
 def ticket_usage(state_dir, ticket):
