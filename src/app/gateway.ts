@@ -743,6 +743,11 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       if (origin !== undefined && origin !== `${ctx.webServer.protocol}//${req.headers.host}`) {
         throw new GatewayError(403, 'Same-origin gateway request required')
       }
+      // Lets a Fleet controller confirm an entered address is a gateway before it starts sign-in there.
+      if (url.pathname === `${PREFIX}/health` && req.method === 'GET') {
+        json(res, 200, { gateway: true })
+        return
+      }
       if (url.pathname === `${PREFIX}/device` && req.method === 'POST') {
         const value = DeviceCode.parse(await githubJson(fetcher, GITHUB_DEVICE_URL, DeviceCode, {
           method: 'POST',

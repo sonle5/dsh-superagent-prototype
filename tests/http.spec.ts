@@ -41,13 +41,13 @@ function serve(
   }
 }
 function serveControl(stateDir: string, host = '127.0.0.1',
-  requestRejection: (() => number | undefined) | null = () => undefined) {
+  requestRejection: (() => number | undefined) | null = () => undefined, gatewayUrl?: string) {
   let handler: Handler = async () => {}
   const ctx = {
     webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } },
     connection: requestRejection === null ? {} : { requestRejection },
   }
-  registerControlHttp(ctx as never, stateDir)
+  registerControlHttp(ctx as never, stateDir, gatewayUrl)
   return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
@@ -311,7 +311,7 @@ it('lets the signed-in controller call protected model-proxy routes and forwards
 it('signs the Fleet controller in to a gateway and stores only the gateway session', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-controller-'))
   cleanup.push(() => { rmSync(state, { recursive: true, force: true }) })
-  let personCreated = false
+  let personCreated = false, authorized = false
   const gateway: Server = createServer(async (request, response) => {
     const body = await new Promise<string>(resolve => {
       const chunks: Buffer[] = []
@@ -325,8 +325,12 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
       }))
       return
     }
+    if (request.url === '/gateway/api/health' && request.method === 'GET') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ gateway: true }))
+      return
+    }
     if (request.url === '/gateway/api/session' && request.method === 'POST') {
-      if (JSON.parse(body).device_code !== 'device-code') {
+      if (!authorized || JSON.parse(body).device_code !== 'device-code') {
         response.writeHead(202).end(JSON.stringify({ status: 'authorization_pending' }))
         return
       }
@@ -388,10 +392,14 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
     device_code: 'device-code', user_code: 'USER-CODE', verification_uri: 'https://github.com/login/device',
     expires_in: 900, interval: 5,
   } })
-  expect(await call('POST', 'gateway/session', { url, device_code: 'wrong' })).toEqual({ status: 502, body: {
+  expect(await call('POST', 'gateway/session', { device_code: 'wrong' })).toEqual({ status: 400, body: {
+    error: 'Start gateway sign-in again',
+  } })
+  expect(await call('POST', 'gateway/session', { device_code: 'device-code' })).toEqual({ status: 502, body: {
     error: 'Gateway sign-in failed: authorization_pending',
   } })
-  expect(await call('POST', 'gateway/session', { url, device_code: 'device-code' })).toEqual({ status: 200, body: {
+  authorized = true
+  expect(await call('POST', 'gateway/session', { device_code: 'device-code' })).toEqual({ status: 200, body: {
     login: 'example-user', organization: 'example-org', expiresAt: '2099-01-01T00:00:00Z',
   } })
   expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8'))).toEqual({
@@ -428,6 +436,10 @@ it('signs a fresh controller in to the gateway address it is given and writes ga
   cleanup.push(() => { rmSync(state, { recursive: true, force: true }) })
   const gateway: Server = createServer((request, response) => {
     request.resume()
+    if (request.url === '/gateway/api/health' && request.method === 'GET') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ gateway: true }))
+      return
+    }
     if (request.url === '/gateway/api/device' && request.method === 'POST') {
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
         device_code: 'device-code', user_code: 'USER-CODE', verification_uri: 'https://github.com/login/device', expires_in: 900,
@@ -448,25 +460,61 @@ it('signs a fresh controller in to the gateway address it is given and writes ga
     }
     response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
   })
-  await new Promise<void>((resolve, reject) => {
-    gateway.once('error', reject)
-    gateway.listen(0, '127.0.0.1', resolve)
+  // Some other web server, and a gateway that predates the health route.
+  const other: Server = createServer((request, response) => {
+    request.resume()
+    response.writeHead(404, { 'content-type': 'text/html' }).end('<h1>Not Found</h1>')
   })
-  cleanup.push(() => { gateway.close() })
-  const url = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`
+  const older: Server = createServer((request, response) => {
+    request.resume()
+    if (request.url === '/gateway/api/device' && request.method === 'POST') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        device_code: 'older-code', user_code: 'OLDER', verification_uri: 'https://github.com/login/device', expires_in: 900,
+      }))
+      return
+    }
+    response.writeHead(401, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Gateway sign-in required' }))
+  })
+  for (const server of [gateway, other, older]) {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    cleanup.push(() => { server.close() })
+  }
+  const address = (server: Server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const url = address(gateway)
   const call = serveControl(state)
 
   expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: { configured: false } })
+  expect(await call('POST', 'gateway/device', { url: address(other) })).toEqual({ status: 400, body: {
+    error: `No Superagent gateway answers at ${address(other)}: 404 from /gateway/api/health`,
+  } })
+  expect(await call('POST', 'gateway/device', { url: address(older) })).toMatchObject({ status: 200, body: { user_code: 'OLDER' } })
   expect(await call('POST', 'gateway/device', { url: 'ftp://gateway.example' })).toEqual({ status: 400, body: {
     error: 'The gateway address must be an http(s) URL without a query or fragment',
   } })
   expect(await call('POST', 'gateway/device', { url })).toMatchObject({ status: 200, body: { user_code: 'USER-CODE' } })
   expect(existsSync(join(state, 'gateway.json'))).toBe(false)
-  expect(await call('POST', 'gateway/session', { url, device_code: 'device-code' })).toMatchObject({ status: 200,
+  // The session goes to the gateway of the latest device code, whatever address the panel shows.
+  expect(await call('POST', 'gateway/session', { device_code: 'older-code' })).toEqual({ status: 400, body: {
+    error: 'Start gateway sign-in again',
+  } })
+  expect(await call('POST', 'gateway/session', { device_code: 'device-code' })).toMatchObject({ status: 200,
     body: { login: 'example-user' } })
   expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8'))).toEqual({ version: 1, url, token: 'gateway-session' })
   expect(statSync(join(state, 'gateway.json')).mode & 0o777).toBe(0o600)
   expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: {
     configured: true, url, organization: 'example-org', login: 'example-user', person: true,
   } })
+})
+
+it('offers the configured gateway address until a sign-in saves one', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-default-'))
+  cleanup.push(() => { rmSync(state, { recursive: true, force: true }) })
+  const call = serveControl(state, undefined, undefined, 'https://gateway.example')
+
+  expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: { configured: false, url: 'https://gateway.example' } })
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({ version: 1, url: 'https://saved.example' }), { mode: 0o600 })
+  expect(await call('GET', 'gateway/status')).toEqual({ status: 200, body: { configured: true, url: 'https://saved.example' } })
 })

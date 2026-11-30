@@ -114,6 +114,8 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   fleet: FleetView
   gatewayStatus: ApiResponse<'GET gateway/status'>
+  /** Gateway address of the device sign-in in progress, as the controller remembers it. */
+  gatewaySignIn?: string
   modelProxy: ModelProxyView
   claudeLogin: ApiResponse<'GET gateway/model-proxy/claude/status'>
   /** Redacted provider-control views keyed by deployment id. */
@@ -388,12 +390,13 @@ const providerControl = (id: string) => {
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET fleet': { answer: async () => { await server.fleetLoading; return server.fleet } },
   'GET gateway/status': { answer: () => server.gatewayStatus },
-  'POST gateway/device': { body: true, answer: () => ({
-    device_code: 'fixture-device-code', user_code: 'FIX-CODE', verification_uri: 'https://github.com/login/device',
-    expires_in: 900, interval: 5,
-  }) },
-  'POST gateway/session': { body: true, answer: ({ body }) => {
-    server.gatewayStatus = { configured: true, url: body.url, organization: 'fixture-org', login: 'fixture-user', person: true }
+  'POST gateway/device': { body: true, answer: ({ body }) => {
+    server.gatewaySignIn = body.url
+    return { device_code: 'fixture-device-code', user_code: 'FIX-CODE', verification_uri: 'https://github.com/login/device',
+      expires_in: 900, interval: 5 }
+  } },
+  'POST gateway/session': { body: true, answer: () => {
+    server.gatewayStatus = { configured: true, url: server.gatewaySignIn, organization: 'fixture-org', login: 'fixture-user', person: true }
     return { login: 'fixture-user', organization: 'fixture-org', expiresAt: '2099-01-01T00:00:00Z' }
   } },
   'DELETE gateway/session': { answer: () => {

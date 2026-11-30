@@ -70,15 +70,17 @@ it('signs in to a gateway address typed into Fleet when none is configured', asy
   expect(text()).toContain('FIX-CODE')
 
   await click(en.gatewayCompleteSignIn)
-  expect(server.requests).toContainEqual({ path: 'gateway/session', method: 'POST',
-    body: { url: 'https://gateway.example', device_code: 'fixture-device-code' } })
+  expect(server.requests).toContainEqual({ path: 'gateway/session', method: 'POST', body: { device_code: 'fixture-device-code' } })
   expect(text()).toContain('fixture-user · fixture-org')
   expect(text()).toContain('https://gateway.example')
   expect(all('input').some(input => input.getAttribute('aria-label') === en.gatewayAddress)).toBe(false)
 })
 
-it('offers the configured gateway address for sign-in after signing out', async () => {
-  server.gatewayStatus = { configured: true, url: 'https://superagent.example' }
+it.each([
+  ['saved after a sign-out', true],
+  ['configured as the default', false],
+])('offers the gateway address %s for sign-in', async (_, configured) => {
+  server.gatewayStatus = { configured, url: 'https://superagent.example' }
   await mount(en)
   await click(tab(en['tab.fleet']))
   expect(field<HTMLInputElement>(en.gatewayAddress).value).toBe('https://superagent.example')

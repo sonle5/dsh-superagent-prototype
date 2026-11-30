@@ -38,19 +38,19 @@ function Controls({ deployment, run, busy }: { deployment: Deployment; run: (id:
 function CloudGateway({ reload }: { reload: () => Promise<void> }) {
   const { t, call, notify } = usePanel()
   const gateway = usePoll(() => call('GET gateway/status'), [], 15_000)
-  const [device, setDevice] = useState<DeviceView & { url: string }>()
+  const [device, setDevice] = useState<DeviceView>()
   const [address, setAddress] = useState<string>()
   const [id, setId] = useState('')
   const [repository, setRepository] = useState('')
   const url = (address ?? gateway.data?.url ?? '').trim()
   const start = useAction(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    setDevice({ ...await call('POST gateway/device', { body: { url } }), url })
+    setDevice(await call('POST gateway/device', { body: { url } }))
   })
   const complete = useAction(async () => {
     const current = device
     if (current === undefined) return
-    await call('POST gateway/session', { body: { url: current.url, device_code: current.device_code } })
+    await call('POST gateway/session', { body: { device_code: current.device_code } })
     setDevice(undefined)
     await reload()
     await gateway.reload()

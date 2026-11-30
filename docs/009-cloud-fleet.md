@@ -84,9 +84,9 @@ This needs one OAuth app with device flow enabled. It requests read access to or
 
 ### Controller state
 
-The Fleet controller's `<stateDir>/gateway.json` is different from the gateway's server-local registry. Nobody writes it by hand: on a Mac without it, **Settings → Fleet** shows a **Gateway address** field next to **Sign in with GitHub**, prefilled with the stored address after a sign-out.
+The Fleet controller's `<stateDir>/gateway.json` is different from the gateway's server-local registry. On a Mac, nobody writes it by hand. **Settings → Fleet** shows a **Gateway address** field next to **Sign in with GitHub** until someone signs in. The field is prefilled with the address saved in `gateway.json`, or else with the controller's optional `gatewayUrl` configuration, or else left empty.
 
-`POST /orchestrator/api/gateway/device` with `{ url }` starts the device flow of the gateway at that address. After the person finishes it at GitHub, `POST /orchestrator/api/gateway/session` with the same `url` and the `device_code` writes `gateway.json` with that address and the gateway token:
+`POST /orchestrator/api/gateway/device` with `{ url }` first checks that `GET <url>/gateway/api/health` answers `{ "gateway": true }`. A gateway older than that route answers 401 there, and that is accepted too. Any other answer is refused with 400. The controller then starts that gateway's device flow and remembers the address with the device code. After the person finishes the flow at GitHub, `POST /orchestrator/api/gateway/session` with `{ device_code }` completes sign-in at the remembered gateway. It writes `gateway.json` with that address and the gateway token:
 
 ```json
 {

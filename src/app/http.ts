@@ -308,8 +308,8 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
       return fleet.startGatewayDevice(request.url)
     }),
     'POST gateway/session': async ({ body }) => gateway(async () => {
-      const request = z.object({ url: z.string().min(1), device_code: z.string().min(1) }).parse(await body())
-      return fleet.completeGatewaySession(request.url, request.device_code)
+      const request = z.object({ device_code: z.string().min(1) }).parse(await body())
+      return fleet.completeGatewaySession(request.device_code)
     }),
     'DELETE gateway/session': () => gateway(() => fleet.signOutGateway()),
     'GET gateway/model-proxy': () => gateway(() => fleet.modelProxyStatus()),
@@ -380,10 +380,10 @@ function match(table: RouteTable, method: string, segments: string[]) {
   }
   return undefined
 }
-function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost): () => void {
+function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, gatewayUrl?: string): () => void {
   const requiredHost = runtime ? 'Orchestrator management' : 'Fleet control'
   if (ctx.webServer.host !== '127.0.0.1') throw new Error(`${requiredHost} requires a loopback Web server`)
-  const fleet = new Fleet(stateDir)
+  const fleet = new Fleet(stateDir, { gatewayUrl })
   const table: RouteTable = runtime ? routes(runtime, fleet) : controllerRoutes(fleet)
   const deploymentPath = /^\/orchestrator\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/(.+)$/
   const forward = async (req: IncomingMessage, url: URL, id: string, suffix: string) => {
@@ -457,9 +457,12 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost):
     fleet.dispose()
   }
 }
-/** Register only Fleet lifecycle and the fixed deployment-management proxy. No repository runtime is created. */
-export function registerControlHttp(ctx: Context, stateDir: string): () => void {
-  return registerManagement(ctx, stateDir)
+/**
+ * Register only Fleet lifecycle and the fixed deployment-management proxy. No repository runtime is created.
+ * @param gatewayUrl - Configured gateway address Fleet offers until `gateway.json` holds one; empty for none.
+ */
+export function registerControlHttp(ctx: Context, stateDir: string, gatewayUrl = ''): () => void {
+  return registerManagement(ctx, stateDir, undefined, gatewayUrl)
 }
 /** Register the repository management API together with Fleet lifecycle and its fixed deployment-management proxy. */
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
