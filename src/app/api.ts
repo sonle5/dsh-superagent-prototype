@@ -86,7 +86,22 @@ export interface Api {
     saved: boolean
     revision: number
     restarting: boolean
+    agentLogin: string
   } }
+  'POST gateway/deployment/:id/agent-device': { response: {
+    device_code: string
+    user_code: string
+    verification_uri: string
+    expires_in: number
+    interval: number
+  } }
+  /** `pending` carries GitHub's device-flow status while the agent account has not entered the code yet. */
+  'POST gateway/deployment/:id/agent-session': { body: { device_code: string }; response: {
+    saved: boolean
+    revision: number
+    restarting: boolean
+    agentLogin: string
+  } | { pending: string } }
   'DELETE gateway/session': { response: { signedOut: true } }
   'GET gateway/model-proxy': { response: ModelProxyView }
   'POST gateway/model-proxy/claude/connect': { response: { url: string; expiresAt: string } }
@@ -158,6 +173,8 @@ export const FLEET_ROUTES = [
   'POST gateway/person',
   'POST gateway/deployment',
   'POST gateway/deployment/:id/credentials',
+  'POST gateway/deployment/:id/agent-device',
+  'POST gateway/deployment/:id/agent-session',
   'DELETE gateway/session',
   'GET gateway/model-proxy',
   'POST gateway/model-proxy/claude/connect',

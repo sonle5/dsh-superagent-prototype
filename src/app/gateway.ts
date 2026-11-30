@@ -103,6 +103,8 @@ const OnboardingDeployment = Deployment.extend({
   tokenDir: z.string().refine(isAbsolute, 'Absolute path'),
 })
 const RepositoryPermissions = z.object({ permissions: z.object({ push: z.boolean() }).optional() })
+const RepositoryInvitations = z.array(z.object({ id: z.number().int(), repository: z.object({ full_name: z.string() }) }))
+const AgentToken = z.string().regex(/^[A-Za-z0-9_-]{20,255}$/, 'GitHub token')
 const OnboardingCredentials = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase deployment id'),
   cli: z.string().refine(isAbsolute, 'Absolute path'),
@@ -379,12 +381,14 @@ async function githubJson<T extends z.ZodType>(fetcher: FetchLike, url: string, 
  * @param login Person who owns `deployment`.
  * @param deployment Deployment that will use the token.
  * @param token Agent GitHub token; it is sent only to GitHub.
+ * @param acceptInvitation Whether to accept the account's pending invitation to the repository before checking push access.
  * @returns The agent account login.
  * @throws GatewayError 400 when the token signs in to the owner on a repository that another deployment shares, to another
  *   deployment's agent on the same repository, or to an account without push access to the repository.
  */
 async function verifyAgentAccount(
   fetcher: FetchLike, registry: RegistryConfig, login: string, deployment: DeploymentConfig, token: string,
+  acceptInvitation: boolean,
 ): Promise<string> {
   const headers = { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` }
   const agent = (await githubJson(fetcher, GITHUB_USER_URL, GithubUser, { headers })).login
@@ -397,6 +401,7 @@ async function verifyAgentAccount(
   if (shared !== undefined) {
     throw new GatewayError(400, `${agent} is already the agent of deployment ${shared.id} on ${deployment.repository}; use a separate agent GitHub account`)
   }
+  if (acceptInvitation) await acceptRepositoryInvitation(fetcher, deployment.repository, token)
   const repository = await fetcher(`https://api.github.com/repos/${deployment.repository}`, { headers })
   const access = repository.ok ? RepositoryPermissions.safeParse(await repository.json().catch(() => undefined)) : undefined
   if (access?.success !== true || access.data.permissions?.push !== true) {
@@ -404,6 +409,78 @@ async function verifyAgentAccount(
     throw new GatewayError(400, `${agent} cannot push to ${deployment.repository}; invite ${agent} as a collaborator with write access and accept the invitation as ${agent}`)
   }
   return agent
+}
+
+/**
+ * Accept the agent account's pending collaborator invitation to `repository`, when it has one.
+ * A failed acceptance leaves the push-access check to report the missing access.
+ * @param fetcher GitHub HTTP client.
+ * @param repository `owner/name` of the deployment's repository.
+ * @param token Agent GitHub token with the `repo` scope; it is sent only to GitHub.
+ */
+async function acceptRepositoryInvitation(fetcher: FetchLike, repository: string, token: string): Promise<void> {
+  const headers = { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` }
+  const invitations = await githubJson(fetcher, 'https://api.github.com/user/repository_invitations', RepositoryInvitations, { headers })
+  const invitation = invitations.find(item => item.repository.full_name.toLowerCase() === repository.toLowerCase())
+  if (invitation === undefined) return
+  const accepted = await fetcher(`https://api.github.com/user/repository_invitations/${invitation.id}`, { method: 'PATCH', headers })
+  await accepted.body?.cancel()
+}
+
+/**
+ * Verify an agent GitHub token, write it into the deployment's gh wrapper, and point the deployment's GitHub Source at it.
+ * @param fetcher GitHub HTTP client.
+ * @param registry Gateway registry; `deployment.agentLogin` is saved into it.
+ * @param stateDir Gateway state directory that holds the registry.
+ * @param login Person who owns `deployment`.
+ * @param deployment Deployment that will use the token.
+ * @param token Agent GitHub token; it is sent only to GitHub and the onboarding helper.
+ * @param acceptInvitation Whether the token may accept the account's pending invitation to the repository.
+ * @returns The GitHub Source save result and the connected agent account login.
+ * @throws GatewayError when {@link verifyAgentAccount} refuses the account, or the helper or deployment fails.
+ */
+async function saveAgentCredentials(
+  fetcher: FetchLike, registry: RegistryConfig, stateDir: string, login: string, deployment: DeploymentConfig, token: string,
+  acceptInvitation: boolean,
+): Promise<{ saved: boolean; revision: number; restarting: boolean; agentLogin: string }> {
+  const agentLogin = await verifyAgentAccount(fetcher, registry, login, deployment, token, acceptInvitation)
+  const created = OnboardingCredentials.parse(await runOnboarding(registry.onboarding, {
+    operation: 'credentials', login, id: deployment.id, githubToken: token,
+    ...registry.onboarding,
+  }))
+  if (created.id !== deployment.id) {
+    throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+  }
+  deployment.agentLogin = agentLogin
+  saveRegistry(stateDir, registry)
+  const settings = SettingsSources.parse(await deploymentJson(deployment, 'settings'))
+  const github = settings.sources.find(source => source.id === 'github')
+  if (github === undefined) throw new GatewayError(502, 'Deployment has no GitHub Source')
+  // A deployment without allowed senders can never turn a request into a Ticket, so its owner may originate work first.
+  const policy = settings.blocks?.policy
+  if (policy !== undefined && !Object.values(policy.value.sources).some(part => part.allowed.length > 0)) {
+    await deploymentJson(deployment, 'settings/policy', { method: 'PUT', body: JSON.stringify({
+      revision: policy.revision,
+      value: { ...policy.value, sources: { ...policy.value.sources,
+        github: { ...policy.value.sources.github, allowed: [{ id: login }] } } },
+    }) })
+  }
+  const saved = SettingsSave.parse(await deploymentJson(deployment, 'settings/source:github', {
+    method: 'PUT',
+    body: JSON.stringify({
+      revision: github.revision,
+      value: {
+        ...github.value,
+        enabled: true,
+        config: {
+          ...github.value.config,
+          repository: deployment.repository,
+          cli: created.cli,
+        },
+      },
+    }),
+  }))
+  return { saved: saved.saved, revision: saved.revision, restarting: saved.restarting, agentLogin }
 }
 
 async function deploymentJson(
@@ -722,6 +799,8 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const logsPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/logs$/
   const statusPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/status$/
   const credentialPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/credentials$/
+  const agentDevicePath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/agent-device$/
+  const agentSessionPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/agent-session$/
   const nativePath = /^\/gateway\/native\/([a-z0-9][a-z0-9-]*)\/api(?:\/.*)?$/
   type NativeRoute = { dispose: () => void; close: () => void }
   const nativeRoutes: NativeRoute[] = []
@@ -1062,47 +1141,38 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       if (credentials && req.method === 'POST') {
         const deployment = findDeployment(registry, login, credentials[1]!)
         if (!deployment) throw new GatewayError(404, `Deployment not found: ${credentials[1]}`)
-        const request = z.object({
-          githubToken: z.string().regex(/^[A-Za-z0-9_-]{20,255}$/, 'GitHub token'),
-        }).parse(await jsonBody(req))
-        const agentLogin = await verifyAgentAccount(fetcher, registry, login, deployment, request.githubToken)
-        const created = OnboardingCredentials.parse(await runOnboarding(registry.onboarding, {
-          operation: 'credentials', login, id: deployment.id, githubToken: request.githubToken,
-          ...registry.onboarding,
-        }))
-        if (created.id !== deployment.id) {
-          throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+        const request = z.object({ githubToken: AgentToken }).parse(await jsonBody(req))
+        json(res, 200, await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, request.githubToken, false))
+        return
+      }
+      const agentDevice = agentDevicePath.exec(url.pathname)
+      if (agentDevice && req.method === 'POST') {
+        if (!findDeployment(registry, login, agentDevice[1]!)) throw new GatewayError(404, `Deployment not found: ${agentDevice[1]}`)
+        // `repo` lets the agent account push, and accept its collaborator invitation, through the deployment's gh wrapper.
+        json(res, 200, DeviceCode.parse(await githubJson(fetcher, GITHUB_DEVICE_URL, DeviceCode, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ client_id: registry.githubClientId, scope: 'repo' }),
+        })))
+        return
+      }
+      const agentSession = agentSessionPath.exec(url.pathname)
+      if (agentSession && req.method === 'POST') {
+        const deployment = findDeployment(registry, login, agentSession[1]!)
+        if (!deployment) throw new GatewayError(404, `Deployment not found: ${agentSession[1]}`)
+        const deviceCode = z.string().min(1).parse((await jsonBody(req)).device_code)
+        const token = await githubJson(fetcher, GITHUB_TOKEN_URL, DeviceToken, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ client_id: registry.githubClientId, device_code: deviceCode,
+            grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }),
+        })
+        if ('error' in token) {
+          json(res, token.error === 'slow_down' ? 429 : 202, { status: token.error })
+          return
         }
-        deployment.agentLogin = agentLogin
-        saveRegistry(stateDir, registry)
-        const settings = SettingsSources.parse(await deploymentJson(deployment, 'settings'))
-        const github = settings.sources.find(source => source.id === 'github')
-        if (github === undefined) throw new GatewayError(502, 'Deployment has no GitHub Source')
-        // A deployment without allowed senders can never turn a request into a Ticket, so its owner may originate work first.
-        const policy = settings.blocks?.policy
-        if (policy !== undefined && !Object.values(policy.value.sources).some(part => part.allowed.length > 0)) {
-          await deploymentJson(deployment, 'settings/policy', { method: 'PUT', body: JSON.stringify({
-            revision: policy.revision,
-            value: { ...policy.value, sources: { ...policy.value.sources,
-              github: { ...policy.value.sources.github, allowed: [{ id: login }] } } },
-          }) })
-        }
-        const saved = SettingsSave.parse(await deploymentJson(deployment, 'settings/source:github', {
-          method: 'PUT',
-          body: JSON.stringify({
-            revision: github.revision,
-            value: {
-              ...github.value,
-              enabled: true,
-              config: {
-                ...github.value.config,
-                repository: deployment.repository,
-                cli: created.cli,
-              },
-            },
-          }),
-        }))
-        json(res, 200, { saved: saved.saved, revision: saved.revision, restarting: saved.restarting })
+        const githubToken = AgentToken.parse(token.access_token)
+        json(res, 200, await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, githubToken, true))
         return
       }
       if (url.pathname === `${PREFIX}/fleet` && req.method === 'GET') {
@@ -1112,6 +1182,7 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
             id: deployment.id,
             profile: deployment.profile,
             repository: deployment.repository,
+            ...deployment.agentLogin === undefined ? {} : { agentLogin: deployment.agentLogin },
             capabilities: deploymentCapabilities(registry, deployment),
           })) })
         return

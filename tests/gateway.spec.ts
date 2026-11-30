@@ -30,12 +30,23 @@ Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }
 }
 
-function gatewayFetch(member = true, login = 'member', agents: Record<string, { login: string; push: boolean }> = {},
-  pushable: string[] = []) {
+type AgentAccount = { login: string; push: boolean; invitation?: string }
+
+/** Fake GitHub; `deviceTokens` maps a device code to its token response, and accepting an invitation grants push. */
+function gatewayFetch(member = true, login = 'member', agents: Record<string, AgentAccount> = {},
+  pushable: string[] = [], deviceTokens: Record<string, object> = {}) {
   const orgUrl = `https://api.github.com/orgs/example-org/members/${login}`
   return vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const agent = agents[String((init?.headers as Record<string, string> | undefined)?.authorization).replace(/^Bearer /, '')]
     if (agent && url === USER_URL) return Response.json({ login: agent.login })
+    if (agent && url === `${USER_URL}/repository_invitations`) {
+      return Response.json(agent.invitation ? [{ id: 41, repository: { full_name: agent.invitation } }] : [])
+    }
+    if (agent && url === `${USER_URL}/repository_invitations/41` && init?.method === 'PATCH') {
+      agent.invitation = undefined
+      agent.push = true
+      return new Response(null, { status: 204 })
+    }
     if (agent && url.startsWith('https://api.github.com/repos/')) {
       return agent.push ? Response.json({ permissions: { push: true } }) : Response.json({ message: 'Not Found' }, { status: 404 })
     }
@@ -43,7 +54,10 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, { 
       return Response.json({ permissions: { push: pushable.includes(url.slice('https://api.github.com/repos/'.length)) } })
     }
     if (url === DEVICE_URL) return Response.json({ device_code: 'device-code', user_code: 'USER-1', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 5 })
-    if (url === TOKEN_URL) return Response.json({ access_token: 'github-token' })
+    if (url === TOKEN_URL) {
+      const deviceCode = (JSON.parse(String(init?.body)) as { device_code: string }).device_code
+      return Response.json(deviceTokens[deviceCode] ?? { access_token: 'github-token' })
+    }
     if (url === USER_URL) return Response.json({ login })
     if (url === orgUrl) return new Response(null, { status: member ? 204 : 404 })
     throw new Error(`Unexpected URL: ${url}`)
@@ -647,6 +661,83 @@ it('lets each person deploy on a shared repository with a separate agent account
     body: { error: 'widgets-agent cannot push to example-org/widgets; invite widgets-agent as a collaborator with write access and accept the invitation as widgets-agent' } })
   const requests = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { operation: string })
   expect(requests.map(request => request.operation)).not.toContain('credentials')
+})
+
+it('connects an agent account through a repo-scoped device flow, accepting its invitation after the identity refusals', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-agent-device-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const body = request.method === 'GET' && request.url === '/orchestrator/api/settings'
+        ? { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }],
+            blocks: { policy: { revision: 1, value: { rules: [], sources: {} } } } }
+        : { saved: true, revision: 2, restarting: true }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20),
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent' },
+    people: [{ login: 'other-owner', deployments: [{ id: 'other-widgets', profile: 'superagent-other-widgets',
+      repository: 'example-org/widgets', url: 'http://127.0.0.1:9', stateDir: join(state, 'other-state'),
+      workspace: '/srv/work/other', agentLogin: 'other-agent' }] }],
+  }))
+  const agents: Record<string, AgentAccount> = {
+    'own-account-token-0000000': { login: 'Member', push: true, invitation: 'example-org/widgets' },
+    'other-agent-token-00000000': { login: 'other-agent', push: false, invitation: 'example-org/widgets' },
+    'read-only-token-0000000000': { login: 'unrelated-agent', push: false },
+    'invited-agent-token-000000': { login: 'widgets-agent', push: false, invitation: 'Example-Org/Widgets' },
+  }
+  const fetcher = gatewayFetch(true, 'member', agents, [], {
+    pending: { error: 'authorization_pending' },
+    slow: { error: 'slow_down' },
+    own: { access_token: 'own-account-token-0000000' },
+    other: { access_token: 'other-agent-token-00000000' },
+    'read-only': { access_token: 'read-only-token-0000000000' },
+    invited: { access_token: 'invited-agent-token-000000' },
+  })
+  const gateway = await serveGateway(state, fetcher)
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+
+  expect(await gateway.call('POST', '/gateway/api/deployment/missing/agent-device', undefined, { cookie }))
+    .toMatchObject({ status: 404 })
+  expect(await gateway.call('POST', '/gateway/api/deployment/widgets/agent-device', undefined, { cookie }))
+    .toMatchObject({ status: 200, body: { device_code: 'device-code', user_code: 'USER-1' } })
+  const deviceRequests = fetcher.mock.calls.filter(([url]) => url === DEVICE_URL).map(([, init]) => JSON.parse(String(init?.body)))
+  expect(deviceRequests.at(-1)).toEqual({ client_id: 'a'.repeat(20), scope: 'repo' })
+
+  const poll = (deviceCode: string) => gateway.call('POST', '/gateway/api/deployment/widgets/agent-session', { device_code: deviceCode }, { cookie })
+  expect(await poll('pending')).toMatchObject({ status: 202, body: { status: 'authorization_pending' } })
+  expect(await poll('slow')).toMatchObject({ status: 429, body: { status: 'slow_down' } })
+  expect(await poll('own')).toMatchObject({ status: 400,
+    body: { error: 'The token signs in to your own account Member, and example-org/widgets is shared; use a separate agent GitHub account' } })
+  expect(await poll('other')).toMatchObject({ status: 400,
+    body: { error: 'other-agent is already the agent of deployment other-widgets on example-org/widgets; use a separate agent GitHub account' } })
+  expect(await poll('read-only')).toMatchObject({ status: 400,
+    body: { error: 'unrelated-agent cannot push to example-org/widgets; invite unrelated-agent as a collaborator with write access and accept the invitation as unrelated-agent' } })
+  // Refused accounts keep their invitations.
+  expect(agents['own-account-token-0000000']!.invitation).toBe('example-org/widgets')
+  expect(agents['other-agent-token-00000000']!.invitation).toBe('example-org/widgets')
+  const before = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { operation: string })
+  expect(before.map(request => request.operation)).not.toContain('credentials')
+
+  const linked = await poll('invited')
+  expect(linked).toMatchObject({ status: 200, body: { saved: true, agentLogin: 'widgets-agent' } })
+  expect(JSON.stringify(linked.body)).not.toContain('invited-agent-token')
+  expect(agents['invited-agent-token-000000']).toMatchObject({ push: true, invitation: undefined })
+  const helperRequests = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; githubToken?: string })
+  expect(helperRequests.at(-1)).toMatchObject({ operation: 'credentials', id: 'widgets', githubToken: 'invited-agent-token-000000' })
+  expect(JSON.stringify(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')))).not.toContain('invited-agent-token')
+  expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie })).toMatchObject({
+    status: 200, body: { deployments: [{ id: 'widgets', agentLogin: 'widgets-agent' }] },
+  })
 })
 
 it('lets one person run several deployments on a repository, each with its own agent account', async () => {

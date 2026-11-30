@@ -25,6 +25,8 @@ export interface DeploymentChoice {
   id: string
   name: string
   repository: string
+  /** GitHub account connected as the deployment's agent, when the gateway reports one. */
+  agentLogin?: string
 }
 export interface PanelData {
   state: StateView | undefined
@@ -103,8 +105,8 @@ export function PanelProvider({ t, interval = 5000, navigate = stay, back = stay
   const [deploymentId, setDeploymentId] = useState(rememberedDeployment)
   const call = useMemo(() => caller(() => messages(copy.current), deploymentId), [deploymentId])
   const { data: fleet, error: fleetError } = usePoll(() => localCall('GET fleet'), [localCall], 30_000)
-  const deployments = useMemo(() => fleet?.deployments.map(({ id, name, repository }) => ({
-    id, name, repository,
+  const deployments = useMemo(() => fleet?.deployments.map(({ id, name, repository, agentLogin }) => ({
+    id, name, repository, ...agentLogin === undefined ? {} : { agentLogin },
   })) ?? [], [fleet])
   const deployment = deployments.find(item => item.id === deploymentId)
   const initiallyResolved = useRef(false)
