@@ -45,6 +45,7 @@ it('writes agent and model credentials without redisplaying them', async () => {
   }
   accessPage()
   await mount()
+  await click(zh.accessAgentPaste)
   await type(field<HTMLInputElement>(zh.gatewayAgentToken), 'agent-token-value')
   await click(zh.accessAgentSave)
   expect(server.requests.find(request => request.path === 'gateway/deployment/inference-support-loop/credentials'))
@@ -57,6 +58,26 @@ it('writes agent and model credentials without redisplaying them', async () => {
   expect(server.requests.some(request => request.path.includes('/model-proxy/providers/'))).toBe(false)
   expect(text()).not.toContain('agent-token-value')
   expect(text()).not.toContain('sk-one-nexus-private')
+})
+
+it('connects the agent account through the GitHub device flow and shows its login', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  accessPage()
+  await mount()
+  expect(text()).toContain(zh.accessAgentNotConnected)
+  await click(zh.accessAgentConnect)
+  await vi.waitFor(() => expect(text()).toContain('AGNT-CODE'))
+  expect(text()).toContain(zh.accessAgentWaiting)
+  await vi.waitFor(() => expect(server.requests.some(request =>
+    request.path === 'gateway/deployment/inference-support-loop/agent-session')).toBe(true))
+  expect(server.requests.find(request => request.path === 'gateway/deployment/inference-support-loop/agent-session'))
+    .toMatchObject({ method: 'POST', body: { device_code: 'fixture-agent-device-code' } })
+  server.agentSession = { saved: true, revision: 2, restarting: true, agentLogin: 'widgets-agent' }
+  await vi.waitFor(() => expect(text()).toContain('@widgets-agent'), { timeout: 5_000 })
+  expect(text()).toContain(zh.accessAgentReconnect)
+  expect(text()).not.toContain('AGNT-CODE')
 })
 
 it('warns about direct-key providers without a manual protect step, and signs out only the local cloud session', async () => {

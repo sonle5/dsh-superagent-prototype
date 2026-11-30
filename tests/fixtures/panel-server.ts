@@ -114,6 +114,8 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   fleet: FleetView
   gatewayStatus: ApiResponse<'GET gateway/status'>
+  /** Answer to the next agent-account device poll. */
+  agentSession: ApiResponse<'POST gateway/deployment/:id/agent-session'>
   modelProxy: ModelProxyView
   claudeLogin: ApiResponse<'GET gateway/model-proxy/claude/status'>
   /** Redacted provider-control views keyed by deployment id. */
@@ -320,6 +322,7 @@ function initial(): PanelServer {
     },
     providerControls: { 'inference-support-loop': providerControl(), sglang: providerControl() },
     gatewayStatus: { configured: false },
+    agentSession: { pending: 'authorization_pending' },
     modelProxy: {
       status: 'ready',
       baseURL: 'http://127.0.0.1:8317/v1',
@@ -436,8 +439,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     },
   }) },
   'POST gateway/deployment/:id/credentials': { body: true, answer: () => ({
-    saved: true, revision: 1, restarting: true,
+    saved: true, revision: 1, restarting: true, agentLogin: 'fixture-agent',
   }) },
+  'POST gateway/deployment/:id/agent-device': { answer: () => ({
+    device_code: 'fixture-agent-device-code', user_code: 'AGNT-CODE', verification_uri: 'https://github.com/login/device',
+    expires_in: 900, interval: 1,
+  }) },
+  'POST gateway/deployment/:id/agent-session': { body: true, answer: () => server.agentSession },
   'POST deployments/:id/select': { answer: ({ params }) => {
     if (!server.fleet.deployments.some(deployment => deployment.id === params.id)) {
       return refuse(404, `Deployment not found: ${params.id}`)

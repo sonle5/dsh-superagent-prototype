@@ -10,6 +10,9 @@ import { errorText, when } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
 
 type ModelProxy = ApiResponse<'GET gateway/model-proxy'>
+type AgentDevice = ApiResponse<'POST gateway/deployment/:id/agent-device'>
+/** GitHub device-flow statuses that mean the agent account has not entered the code yet. */
+const AGENT_PENDING = new Set(['authorization_pending', 'slow_down'])
 type ProxyProvider = ModelProxy['providers'][number]
 type WritableProvider = Extract<ProxyProvider['id'], 'one-nexus' | 'openai'>
 
@@ -48,6 +51,16 @@ export function AccessSettings() {
     [call, deployment?.id],
   )
   const [agentToken, setAgentToken] = useState('')
+  const [pasting, setPasting] = useState(false)
+  const [agentDevice, setAgentDevice] = useState<AgentDevice>()
+  const [agentLogin, setAgentLogin] = useState<string>()
+  const agentSession = usePoll(
+    () => deployment && agentDevice
+      ? call('POST gateway/deployment/:id/agent-session', { id: deployment.id, body: { device_code: agentDevice.device_code } })
+      : Promise.resolve(undefined),
+    [call, deployment?.id, agentDevice?.device_code],
+    (agentDevice?.interval ?? 5) * 1000,
+  )
   const [provider, setProvider] = useState<WritableProvider>('one-nexus')
   const [providerKey, setProviderKey] = useState('')
   const [claudeWaiting, setClaudeWaiting] = useState(false)
@@ -73,12 +86,35 @@ export function AccessSettings() {
     // Only a status change refreshes; `refreshModels` is recreated on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [access, claude.data, notify, t])
+  useEffect(() => {
+    const result = agentSession.data
+    if (agentDevice === undefined) return
+    if (agentSession.error) {
+      setAgentDevice(undefined)
+      notify(errorText(agentSession.error))
+    } else if (result && 'agentLogin' in result) {
+      setAgentDevice(undefined)
+      setAgentLogin(result.agentLogin)
+      notify(t('accessAgentLinked', { login: result.agentLogin }))
+    } else if (result && !AGENT_PENDING.has(result.pending)) {
+      setAgentDevice(undefined)
+      notify(t('accessAgentDeviceEnded', { status: result.pending }))
+    }
+  }, [agentDevice, agentSession.data, agentSession.error, notify, t])
+  // A different deployment has its own agent account.
+  useEffect(() => { setAgentDevice(undefined); setAgentLogin(undefined) }, [deployment?.id])
+  const connectAgent = useAction(async () => {
+    if (!deployment) return
+    setAgentDevice(await call('POST gateway/deployment/:id/agent-device', { id: deployment.id }))
+  })
   const saveAgent = useAction(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!deployment || !agentToken) return
-    await call('POST gateway/deployment/:id/credentials', { id: deployment.id, body: { githubToken: agentToken } })
+    const saved = await call('POST gateway/deployment/:id/credentials', { id: deployment.id, body: { githubToken: agentToken } })
     setAgentToken('')
-    notify(t('gatewayCredentialsSaved'))
+    setPasting(false)
+    setAgentLogin(saved.agentLogin)
+    notify(t('accessAgentLinked', { login: saved.agentLogin }))
   })
   const saveProvider = useAction(async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -107,6 +143,7 @@ export function AccessSettings() {
   if (!access.data) return <LoadState error={access.error} loading />
   const gateway = access.data.gateway
   const proxy = access.data.proxy
+  const connectedAgent = agentLogin ?? deployment?.agentLogin
   const unprotected = proxy ? control.data?.providers.filter(item => item.baseURL && item.baseURL !== proxy.baseURL) ?? [] : []
   return <div className="dt-form dt-access">
     {access.error && <p className="dt-error" role="status">{access.error.message}</p>}
@@ -123,15 +160,33 @@ export function AccessSettings() {
     </Section>
     <Section title={t('accessAgentTitle')}>
       <Hint>{t('accessAgentHint')}</Hint>
-      <form className="dt-form" onSubmit={event => { void saveAgent.run(event) }}>
-        <Fields disabled={saveAgent.busy || !deployment}>
-          <Field label={t('gatewayAgentToken')} hint={deployment?.repository}>
-            <Input type="password" autoComplete="new-password" value={agentToken} onChange={event => setAgentToken(event.target.value)} />
-          </Field>
-        </Fields>
-        <Button type="submit" variant="primary" disabled={saveAgent.busy || !agentToken || !deployment}>
-          {t('accessAgentSave')}</Button>
-      </form>
+      <div className="dt-access-row">
+        <div>
+          <strong>{connectedAgent ? t('accessAgentConnected', { login: connectedAgent }) : t('accessAgentNotConnected')}</strong>
+          {deployment && <p className="dt-hint dt-mono">{deployment.repository}</p>}
+        </div>
+        {agentDevice ? <Button variant="ghost" size="sm" onClick={() => setAgentDevice(undefined)}>{t('accessAgentCancel')}</Button>
+          : <Button variant={connectedAgent ? 'outline' : 'primary'} size="sm" icon={<Icon name="shield" size={14} />}
+            disabled={connectAgent.busy || !deployment} onClick={() => { void connectAgent.run() }}>
+            {connectedAgent ? t('accessAgentReconnect') : t('accessAgentConnect')}</Button>}
+      </div>
+      {agentDevice && <>
+        <p className="dt-hint" role="status">{t('accessAgentDevice', { url: agentDevice.verification_uri, code: agentDevice.user_code })}</p>
+        <a className="dt-inline-link" href={agentDevice.verification_uri} target="_blank" rel="noopener noreferrer">
+          {agentDevice.verification_uri}</a>
+        <Hint>{t('accessAgentWaiting')}</Hint>
+      </>}
+      {!pasting ? <Button variant="ghost" size="sm" disabled={!deployment} onClick={() => setPasting(true)}>
+        {t('accessAgentPaste')}</Button>
+        : <form className="dt-form" onSubmit={event => { void saveAgent.run(event) }}>
+          <Fields disabled={saveAgent.busy || !deployment}>
+            <Field label={t('gatewayAgentToken')} hint={deployment?.repository}>
+              <Input type="password" autoComplete="new-password" value={agentToken} onChange={event => setAgentToken(event.target.value)} />
+            </Field>
+          </Fields>
+          <Button type="submit" variant="primary" disabled={saveAgent.busy || !agentToken || !deployment}>
+            {t('accessAgentSave')}</Button>
+        </form>}
     </Section>
     <Section title={t('accessModelsTitle')}>
       <Hint>{t('accessModelsHint')}</Hint>

@@ -164,6 +164,7 @@ type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gate
   | 'DELETE gateway/model-proxy/claude/session' | 'DELETE gateway/model-proxy/claude/accounts/:id'
   | 'PUT gateway/model-proxy/provider/:provider'
   | 'POST gateway/person' | 'POST gateway/deployment' | 'POST gateway/deployment/:id/credentials'
+  | 'POST gateway/deployment/:id/agent-device' | 'POST gateway/deployment/:id/agent-session'
 type FleetRouteKey = 'GET fleet' | 'POST deployments/:id/select' | 'POST fleet/:id/start' | 'POST fleet/:id/stop'
   | 'POST fleet/:id/restart' | 'POST fleet/:id/model-proxy/providers/:provider'
 type ControllerRouteKey = GatewayRouteKey | FleetRouteKey
@@ -343,6 +344,11 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
       const request = z.object({ githubToken: z.string().regex(/^[A-Za-z0-9_-]{20,255}$/, 'GitHub token') })
         .parse(await body())
       return fleet.configureGatewayDeploymentCredentials(params.id, request.githubToken)
+    }),
+    'POST gateway/deployment/:id/agent-device': async ({ params }) => gateway(() => fleet.startAgentDevice(params.id)),
+    'POST gateway/deployment/:id/agent-session': async ({ params, body }) => gateway(async () => {
+      const request = z.object({ device_code: z.string().min(1) }).parse(await body())
+      return fleet.completeAgentDevice(params.id, request.device_code)
     }),
     'POST deployments/:id/select': ({ params }) => select(params.id),
     'POST fleet/:id/start': ({ params }) => control(params.id, 'start'),

@@ -365,7 +365,7 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
       && request.headers['x-dsh-superagent-native'] === 'gateway-session'
       && JSON.parse(body).githubToken === 'agent-github-token-1234') {
       response.writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ saved: true, revision: 8, restarting: true }))
+        .end(JSON.stringify({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' }))
       return
     }
     response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
@@ -418,6 +418,6 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
     } })
   expect(await call('POST', 'gateway/deployment/widgets/credentials', { githubToken: 'agent-github-token-1234' },
     { 'x-dsh-superagent-native': nativeToken(state)! }))
-    .toEqual({ status: 200, body: { saved: true, revision: 8, restarting: true } })
+    .toEqual({ status: 200, body: { saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' } })
   expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('agent-github-token-1234')
 })

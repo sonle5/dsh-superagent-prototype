@@ -77,6 +77,7 @@ const GatewayFleet = z.object({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase deployment id'),
     profile,
     repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/repository'),
+    agentLogin: z.string().min(1).optional(),
     capabilities: z.array(z.enum(['lifecycle', 'logs'])).default([]),
   })),
 })
@@ -114,7 +115,9 @@ const GatewayCredentials = z.object({
   saved: z.boolean(),
   revision: z.number().int().nonnegative(),
   restarting: z.boolean(),
+  agentLogin: z.string().min(1),
 })
+const GatewayAgentPending = z.object({ status: z.string().min(1) })
 const RemoteLifecycle = z.object({
   id: z.string().min(1),
   action: z.enum(['start', 'stop', 'restart']),
@@ -224,6 +227,8 @@ export interface FleetDeploymentView {
   triggers: { pending: number; evaluating: number; recent: FleetTriggerView[] }
   log?: { path: string; tail: string }
   canControl: boolean
+  /** GitHub account the gateway connected as this deployment's agent; only gateway deployments report it. */
+  agentLogin?: string
 }
 export interface FleetView {
   configured: boolean
@@ -561,6 +566,7 @@ export class Fleet {
         .map(deployment => ({
           target: this.remoteTarget({ url: session.url, token }, deployment),
           capabilities: new Set(deployment.capabilities),
+          agentLogin: deployment.agentLogin,
         }))
       : []
     const deployments = await Promise.all([
@@ -570,7 +576,7 @@ export class Fleet {
         undefined,
         item.capabilities.has('lifecycle'),
         item.capabilities.has('logs'),
-      )),
+      ).then(view => item.agentLogin === undefined ? view : { ...view, agentLogin: item.agentLogin })),
     ])
     const selected = this.selectedId()
     const gatewayError = remote.error ?? gatewaySession.error ?? (duplicates.length ? `Remote deployment id already exists locally: ${duplicates.map(item => item.id).join(', ')}` : undefined)
@@ -765,6 +771,46 @@ export class Fleet {
       })
     } catch (error) {
       throw new FleetControlError(502, `Gateway credential setup failed: ${reason(error)}`)
+    }
+  }
+
+  /**
+   * Start the GitHub device flow that connects an agent account to a gateway deployment.
+   * @param id Gateway deployment id.
+   * @returns The device code the agent account enters at the verification address.
+   */
+  async startAgentDevice(id: string): Promise<z.infer<typeof GatewayDevice>> {
+    const session = this.authenticatedGatewaySession()
+    try {
+      return await requestJson(gatewayApi(session.url, `deployment/${id}/agent-device`), GatewayDevice, {
+        method: 'POST',
+        headers: { accept: 'application/json', 'x-orchestrator-request': '1', 'x-dsh-superagent-native': session.token },
+      })
+    } catch (error) {
+      throw new FleetControlError(502, `Agent account connection is unavailable: ${reason(error)}`)
+    }
+  }
+
+  /**
+   * Finish the agent device flow once the agent account has entered the code.
+   * @param id Gateway deployment id.
+   * @param deviceCode Device code from {@link startAgentDevice}.
+   * @returns The saved credentials, or the GitHub device-flow status while the code is not yet entered.
+   */
+  async completeAgentDevice(id: string, deviceCode: string): Promise<z.infer<typeof GatewayCredentials> | { pending: string }> {
+    const session = this.authenticatedGatewaySession()
+    try {
+      const value = await requestJson(gatewayApi(session.url, `deployment/${id}/agent-session`),
+        z.union([GatewayCredentials, GatewayAgentPending]), {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json',
+            'x-orchestrator-request': '1', 'x-dsh-superagent-native': session.token },
+          body: JSON.stringify({ device_code: deviceCode }),
+        }, [202])
+      return 'status' in value ? { pending: value.status } : value
+    } catch (error) {
+      if (error instanceof JsonRequestError && error.status === 429) return { pending: 'slow_down' }
+      throw new FleetControlError(502, `Agent account connection failed: ${reason(error)}`)
     }
   }
 

@@ -213,7 +213,7 @@ it('merges gateway deployments with the local fleet and routes native traffic th
     if (request.url === '/gateway/api/deployment/sglang/credentials'
       && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
       response.writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ saved: true, revision: 8, restarting: true }))
+        .end(JSON.stringify({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' }))
       return
     }
     if (request.url === '/gateway/api/deployment/sglang/state'
@@ -255,7 +255,7 @@ it('merges gateway deployments with the local fleet and routes native traffic th
     id: 'sglang', action: 'restart', code: 0, output: 'Remote restarted',
   })
   await expect(fleet.configureGatewayDeploymentCredentials('sglang', 'agent-github-token-1234'))
-    .resolves.toEqual({ saved: true, revision: 8, restarting: true })
+    .resolves.toEqual({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' })
   expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('agent-github-token')
   await expect(fleet.select('sglang')).resolves.toEqual({ selected: 'sglang' })
   expect(await fleet.nativeTarget()).toMatchObject({
