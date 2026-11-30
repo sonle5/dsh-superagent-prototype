@@ -464,6 +464,16 @@ describe('a worker whose work runs in the background', () => {
   it('frees the slot of a worker that asks a person a question with a progress report', async () => {
     await handsOff({ state: 'progress', summary: 'The server runs.', human_action: 'Does the button look right?' })
   })
+  it('marks the ticket steered by a person\'s message typed into its worker\'s Session, and not by its own messages', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const agent = h.agents.get(one.sessionId)!
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'own', role: 'user', content: [], source: { kind: 'dsh-superagent' } }, turn: 2 } as never)
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.steered).toBeUndefined()
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 3 } as never)
+    await vi.waitFor(() => expect(h.runtime.store.tickets.get(one.ticket.id)!.steered).toMatchObject({ session: true }))
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.steered!.thread).toBeUndefined()
+  })
   it('leaves the background work of a turn a person started in the worker\'s Session after a hand-off to that turn', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!

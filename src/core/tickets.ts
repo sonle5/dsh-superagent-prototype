@@ -10,6 +10,10 @@ import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
+/** Marks `ticket` steered by `via` at `at`, keeping when it was first steered. */
+function markSteered(ticket: Ticket, via: 'thread' | 'session', at: string): void {
+  ticket.steered = { ...ticket.steered, at: ticket.steered?.at ?? at, [via]: true }
+}
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
 /**
@@ -234,6 +238,7 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
+    if (input.kind === 'trigger' && input.human && !input.context) markSteered(ticket, 'thread', input.at)
     // Hold back automated inputs while the worker is waiting on a person.
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
     if (!held) ticket.undelivered.push(input.id)
@@ -397,6 +402,16 @@ export class Tickets extends EnginePart {
   private endAssignment(ticket: Ticket, assignment: Assignment, reason: string): void {
     assignment.state = 'ended'; assignment.endedAt = this.now(); assignment.endedReason = reason
     this.emit('assignment.ended', { ticketId: ticket.id, assignmentId: assignment.id, reason })
+  }
+  /**
+   * Record that a person typed a message into the ticket's worker Session, which reaches no Thread.
+   * @throws UserError when the ticket is unknown.
+   */
+  steer(ticketId: string, at: string): void {
+    const ticket = this.require(ticketId)
+    if (ticket.steered?.session) return
+    markSteered(ticket, 'session', at); ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
   }
   /**
    * Give an open ticket's Executor a fact as a note Input, such as what another ticket found; it grants nothing (see `TicketInput`).

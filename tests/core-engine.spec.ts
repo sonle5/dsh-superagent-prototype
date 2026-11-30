@@ -1734,3 +1734,41 @@ describe('ignores from the card', () => {
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
   })
 })
+
+describe('steered mark', () => {
+  it('leaves a ticket started from a person\'s message and fed only by bots unsteered', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.receive(trigger('2', { human: false })); h.settle()
+    expect(h.repo.tickets.get(ticketId)!.inputs).toHaveLength(1)
+    expect(h.repo.tickets.get(ticketId)!.steered).toBeUndefined()
+  })
+  it('marks a ticket steered by a person\'s later message on its Thread, keeping the first time', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.receive(trigger('2')); h.settle()
+    h.engine.receive(trigger('3')); h.settle()
+    expect(h.repo.tickets.get(ticketId)!.steered).toEqual({ at: '2026-09-23T00:00:00.000Z', thread: true })
+  })
+  it('does not count a person\'s message on a Thread followed only for context', () => {
+    const h = harness()
+    const owner = accepted(h).ticketId!
+    const follower = accepted(h, '2', 'other').ticketId!
+    h.engine.followForContext(follower, { source: 'chat', id: 't1' })
+    h.engine.receive(trigger('3', { actor: guest })); h.pump()
+    expect(h.repo.tickets.get(follower)!.steered).toBeUndefined()
+    expect(h.repo.tickets.get(owner)!.steered).toMatchObject({ thread: true })
+  })
+  it('records a message typed into the worker\'s Session once, beside a Thread message, and keeps it after the ticket ends', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.steered(ticketId, '2026-09-23T01:00:00.000Z')
+    h.engine.steered(ticketId, '2026-09-23T02:00:00.000Z')
+    expect(h.repo.tickets.get(ticketId)!.steered).toEqual({ at: '2026-09-23T01:00:00.000Z', session: true })
+    h.engine.receive(trigger('2')); h.settle()
+    expect(h.repo.tickets.get(ticketId)!.steered).toEqual({ at: '2026-09-23T01:00:00.000Z', session: true, thread: true })
+    h.engine.stopTicket(ticketId, 'done')
+    expect(h.repo.tickets.get(ticketId)!.steered).toMatchObject({ session: true, thread: true })
+    expect(() => h.engine.steered('missing', '2026-09-23T03:00:00.000Z')).toThrow(new UserError('unknownTicket'))
+  })
+})
