@@ -75,6 +75,13 @@ it('removes account creation after the signed-in person account exists', async (
   expect(server.requests).toContainEqual({ path: 'gateway/person', method: 'POST' })
 })
 
+it('tells deployments on one repository apart in the deployment selector', async () => {
+  server.fleet.deployments[1]!.name = 'onenexus-team/sglang · sglang'
+  await mount()
+  expect([...field<HTMLSelectElement>(zh.deploymentContext).options].map(option => option.textContent))
+    .toContain('onenexus-team/sglang · sglang')
+})
+
 it('switches every management view to the selected deployment and remembers the selection', async () => {
   await mount()
   const selector = field<HTMLSelectElement>(zh.deploymentContext)

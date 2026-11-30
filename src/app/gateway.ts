@@ -78,14 +78,6 @@ const Registry = z.object({
       seen.add(deployment[field])
     }
   }
-  const owned = [
-    ...value.deployments.map(deployment => `${deployment.ownerLogin ?? ''} ${deployment.repository}`),
-    ...value.people.flatMap(person => person.deployments.map(deployment => `${person.login} ${deployment.repository}`)),
-  ]
-  if (new Set(owned).size !== owned.length) {
-    context.addIssue({ code: 'custom', path: ['deployments'],
-      message: 'Each person may have only one deployment per repository' })
-  }
   const logins = new Set(value.people.map(person => person.login))
   if (logins.size !== value.people.length) {
     context.addIssue({ code: 'custom', path: ['people'], message: 'Duplicate person login' })
@@ -959,9 +951,6 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
           const known = allDeployments(registry)
           if (known.some(deployment => deployment.id === request.id)) {
             throw new GatewayError(409, `Deployment id already exists: ${request.id}`)
-          }
-          if (personDeployments(registry, login).some(deployment => deployment.repository === request.repository)) {
-            throw new GatewayError(409, `You already have a deployment for ${request.repository}`)
           }
           let person = registry.people.find(item => item.login === login)
           if (person === undefined) {

@@ -127,7 +127,7 @@ function Header() {
         value={deployment?.id ?? ''} disabled={!deployments.length} onChange={event => selectDeployment(event.target.value)}>
         {!deployment && <option value="">{fleetError ? t('fleetUnavailable') : fleetReady && !deployments.length
           ? t('deploymentNone') : t('loading')}</option>}
-        {deployments.map(item => <option key={item.id} value={item.id}>{item.repository || item.name}</option>)}
+        {deployments.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
     </div>
     <div className="dt-toolbar">

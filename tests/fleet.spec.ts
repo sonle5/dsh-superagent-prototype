@@ -119,6 +119,18 @@ it('distinguishes an intentionally stopped deployment from an unreachable one', 
   expect((await new Fleet(state).view()).deployments[0]).toMatchObject({ status: 'stopped', detail: 'Stopped intentionally' })
 })
 
+it('names deployments that share a repository by their ids', async () => {
+  const state = workspace()
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1, controlScript: '/usr/bin/true', logDir: join(state, '.artifacts'),
+    deployments: [['sglang', 'onenexus-team/sglang'], ['sglang-compiler', 'onenexus-team/sglang'], ['widgets', 'acme/widgets']]
+      .map(([id, repository], index) => ({ id, profile: `superagent-${id}`, repository, url: `http://127.0.0.1:${9 + index}`,
+        stateDir: join(state, id!), workspace: `/srv/${id}` })),
+  }))
+  expect((await new Fleet(state).view()).deployments.map(deployment => deployment.name)).toEqual([
+    'onenexus-team/sglang · sglang', 'onenexus-team/sglang · sglang-compiler', 'acme/widgets'])
+})
+
 it('reports an invalid registry without inventing a deployment', async () => {
   const state = workspace()
   writeFileSync(join(state, 'fleet.json'), '{"version":1,"deployments":[{"id":"../escape"}]}')

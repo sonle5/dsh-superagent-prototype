@@ -125,7 +125,7 @@ export function AccessSettings() {
       <Hint>{t('accessAgentHint')}</Hint>
       <form className="dt-form" onSubmit={event => { void saveAgent.run(event) }}>
         <Fields disabled={saveAgent.busy || !deployment}>
-          <Field label={t('gatewayAgentToken')} hint={deployment?.repository}>
+          <Field label={t('gatewayAgentToken')} hint={deployment?.name}>
             <Input type="password" autoComplete="new-password" value={agentToken} onChange={event => setAgentToken(event.target.value)} />
           </Field>
         </Fields>
