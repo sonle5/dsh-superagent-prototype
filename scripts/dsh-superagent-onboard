@@ -143,16 +143,41 @@ def worker_sudoers(person_user, user):
 
 
 def worker_grants(user, person_user, person_home):
-    """setfacl arguments that let the worker traverse the person's home, edit worktrees, and read the agent CLIs and
-    kubeconfigs. dsh-home (the DSH session store) and deployments/ get no entry, so they stay the person's only."""
-    worktrees = person_home / "worktrees"
-    shared = f"u:{user}:rwX,d:u:{user}:rwX,d:u:{person_user}:rwX,d:m:rwX"
-    grants = [["-m", f"u:{user}:x", str(person_home)], ["-R", "-m", shared, str(worktrees)]]
-    for directory, pattern in [(person_home / "bin", "agent-*"), (person_home / ".kube", "*")]:
-        if directory.is_dir():
-            grants.append(["-m", f"u:{user}:x", str(directory)])
-            grants += [["-m", f"u:{user}:rX", str(path)] for path in sorted(directory.glob(pattern)) if path.is_file()]
-    return grants
+    """Commands that let the worker traverse the person's home, edit worktrees and ticket directories, run the agent CLIs
+    and worker shims, and read kubeconfigs. They run as the person, so they can change only files that user owns, and
+    find -P and setfacl -P never follow a symbolic link. Default entries carry the grants to files written later.
+    dsh-home (the DSH session store) gets no entry."""
+    as_person = ["runuser", "-u", person_user, "--"]
+    edit = (f"u:{user}:rwX,d:u:{user}:rwX,d:u:{person_user}:rwX", f"u:{user}:rwX")
+    read = (f"u:{user}:rX,d:u:{user}:rX", f"u:{user}:rX")
+
+    def tree(root, grant, *match):
+        directories, files = grant
+        return [*as_person, "find", "-P", str(root), *match, "-user", person_user, "(",
+                "(", "-type", "d", "-exec", "setfacl", "-P", "-m", directories, "{}", "+", ")", "-o",
+                "(", "-type", "f", "-exec", "setfacl", "-P", "-m", files, "{}", "+", ")", ")"]
+
+    def real(path):
+        return path.is_dir() and not path.is_symlink()
+
+    traverse = lambda path: [*as_person, "setfacl", "-P", "-m", f"u:{user}:x", str(path)]
+    commands = [traverse(person_home), tree(person_home / "worktrees", edit)]
+    if real(person_home / "bin"):
+        commands.append(tree(person_home / "bin", read, "-maxdepth", "1", "-name", "agent-*"))
+    if real(person_home / ".kube"):
+        commands.append(tree(person_home / ".kube", read))
+    deployments = person_home / "deployments"
+    states = [state for state in sorted(deployments.iterdir()) if real(state)] if real(deployments) else []
+    if states:
+        commands.append(traverse(deployments))
+    for state in states:
+        # The ticket directories (the default execution root), the worker's PATH shims, and worker-gitconfig, which is 0644.
+        commands.append(traverse(state))
+        if real(state / "work"):
+            commands.append(tree(state / "work", edit))
+        if real(state / "worker-bin"):
+            commands.append(tree(state / "worker-bin", read))
+    return commands
 
 
 def model_proxy_config(request):
@@ -1134,7 +1159,7 @@ def worker(request, dry):
     user, person_user, person_home, home, result = worker_plan(login, base)
     if dry:
         return {**result, "sudoersContent": worker_sudoers(person_user, user),
-                "grants": worker_grants(user, person_user, person_home)}
+                "commands": worker_grants(user, person_user, person_home)}
     create_person(login, base, False)
     if subprocess.run(["getent", "passwd", user], capture_output=True).returncode != 0:
         run_checked(["useradd", "--system", "--user-group", "--home-dir", str(home), "--no-create-home",
@@ -1142,8 +1167,8 @@ def worker(request, dry):
     home.mkdir(parents=True, exist_ok=True)
     shutil.chown(home, user=user, group=user)
     os.chmod(home, 0o700)
-    for grant in worker_grants(user, person_user, person_home):
-        run_checked(["setfacl", *grant])
+    for command in worker_grants(user, person_user, person_home):
+        run_checked(command)
     sudoers = Path(result["sudoers"])
     temporary = sudoers.with_name(f".{sudoers.name}.tmp")
     temporary.write_text(worker_sudoers(person_user, user))
@@ -1168,6 +1193,10 @@ def credentials(request, dry):
         return {"id": deployment_id, "cli": str(path)}
     create_person(login, base, False)
     write(path, content, mode=0o700, user=person_user, group=person_user)
+    worker_user = worker_plan(login, base)[0]
+    if subprocess.run(["getent", "passwd", worker_user], capture_output=True).returncode == 0:
+        # The rewritten file is a new inode, without the worker's entry.
+        run_checked(["runuser", "-u", person_user, "--", "setfacl", "-P", "-m", f"u:{worker_user}:rX", str(path)])
     return {"id": deployment_id, "cli": str(path)}
 
 
