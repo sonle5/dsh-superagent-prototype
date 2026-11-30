@@ -10,11 +10,11 @@ import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
-/** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 /** Marks `ticket` steered by `via` at `at`, keeping when it was first steered. */
 function markSteered(ticket: Ticket, via: 'thread' | 'session', at: string): void {
   ticket.steered = { ...ticket.steered, at: ticket.steered?.at ?? at, [via]: true }
 }
+/** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
