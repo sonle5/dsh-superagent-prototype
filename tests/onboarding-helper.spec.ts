@@ -133,6 +133,57 @@ it('repairs an existing person without rerunning useradd', () => {
   ].join('\n')])
 })
 
+it('plans a worker user that can edit worktrees and read the agent CLIs but not the session store', async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'dsh-onboard-worker-'))
+  const home = `${baseDir}/people/alice`
+  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/worktrees`])
+  execFileSync('touch', [`${home}/bin/agent-widgets`, `${home}/bin/other`, `${home}/.kube/nexus-compiler-agent`])
+  const worker = await run({ operation: 'worker', login: 'alice', gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })
+  expect(worker).toMatchObject({ code: 0 })
+  const plan = JSON.parse(worker.stdout) as { grants: string[][] }
+  expect(plan).toMatchObject({
+    user: 'dsh-alice-w', home: `${baseDir}/workers/alice`, sudoers: '/etc/sudoers.d/dsh-superagent-worker-alice',
+    sudoersContent: 'dsh-alice ALL=(dsh-alice-w) NOPASSWD:SETENV: ALL\n',
+  })
+  expect(plan.grants).toEqual([
+    ['-m', 'u:dsh-alice-w:x', home],
+    ['-R', '-m', 'u:dsh-alice-w:rwX,d:u:dsh-alice-w:rwX,d:u:dsh-alice:rwX,d:m:rwX', `${home}/worktrees`],
+    ['-m', 'u:dsh-alice-w:x', `${home}/bin`],
+    ['-m', 'u:dsh-alice-w:rX', `${home}/bin/agent-widgets`],
+    ['-m', 'u:dsh-alice-w:x', `${home}/.kube`],
+    ['-m', 'u:dsh-alice-w:rX', `${home}/.kube/nexus-compiler-agent`],
+  ])
+  expect(plan.grants.flat().some(arg => arg.includes('dsh-home') || arg.includes('deployments'))).toBe(false)
+
+  const long = await run({ operation: 'worker', login: 'a'.repeat(39), gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })
+  expect(JSON.parse(long.stdout).user).toMatch(/^dsh-w-[0-9a-f]{16}$/)
+})
+
+it('creates the worker user, grants and a visudo-checked sudoers rule', () => {
+  execFileSync('python3', ['-c', [
+    'import runpy, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['worker'].__globals__`,
+    'commands = []',
+    "module['subprocess'].run = lambda *args, **kwargs: types.SimpleNamespace(returncode=2)",
+    "module['run_checked'] = lambda command: commands.append(command)",
+    "module['shutil'].chown = lambda *args, **kwargs: None",
+    'with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as etc:',
+    "    original = module['worker_plan']",
+    "    def plan(login, root):",
+    "        user, person_user, person_home, home, result = original(login, root)",
+    "        return user, person_user, person_home, home, {**result, 'sudoers': f'{etc}/dsh-superagent-worker-alice'}",
+    "    module['worker_plan'] = plan",
+    "    result = module['worker']({'login': 'alice', 'gatewayUser': 'gateway', 'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': base}, False)",
+    "    names = [command[0] for command in commands]",
+    "    assert names == ['useradd', 'useradd', 'setfacl', 'setfacl', 'visudo'], names",
+    "    assert commands[1][-1] == 'dsh-alice-w'",
+    "    assert Path(result['sudoers']).read_text() == 'dsh-alice ALL=(dsh-alice-w) NOPASSWD:SETENV: ALL\\n'",
+    "    assert oct(Path(result['sudoers']).stat().st_mode & 0o777) == '0o440'",
+    "    assert oct(Path(result['home']).stat().st_mode & 0o777) == '0o700'",
+  ].join('\n')])
+})
+
 it('rejects invalid names instead of deriving unsafe paths', async () => {
   const invalid = await run({
     operation: 'deployment', login: 'alice;rm', id: 'widgets', repository: 'example-org/widgets',

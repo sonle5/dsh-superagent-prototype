@@ -124,6 +124,37 @@ def model_proxy_plan(login, base):
     }
 
 
+def worker_plan(login, base):
+    safe = login.lower()
+    candidate = f"dsh-{safe}-w"
+    user = candidate if len(candidate) <= 32 else f"dsh-w-{hashlib.sha256(safe.encode()).hexdigest()[:16]}"
+    person_user, person_home, _person_result = person_plan(login, base)
+    home = base / "workers" / login
+    return user, person_user, person_home, home, {
+        "user": user,
+        "home": str(home),
+        "sudoers": f"/etc/sudoers.d/dsh-superagent-worker-{safe}",
+    }
+
+
+def worker_sudoers(person_user, user):
+    # The deployment user may run anything as its less-privileged worker, keeping the environment DSH passes (SETENV).
+    return f"{person_user} ALL=({user}) NOPASSWD:SETENV: ALL\n"
+
+
+def worker_grants(user, person_user, person_home):
+    """setfacl arguments that let the worker traverse the person's home, edit worktrees, and read the agent CLIs and
+    kubeconfigs. dsh-home (the DSH session store) and deployments/ get no entry, so they stay the person's only."""
+    worktrees = person_home / "worktrees"
+    shared = f"u:{user}:rwX,d:u:{user}:rwX,d:u:{person_user}:rwX,d:m:rwX"
+    grants = [["-m", f"u:{user}:x", str(person_home)], ["-R", "-m", shared, str(worktrees)]]
+    for directory, pattern in [(person_home / "bin", "agent-*"), (person_home / ".kube", "*")]:
+        if directory.is_dir():
+            grants.append(["-m", f"u:{user}:x", str(directory)])
+            grants += [["-m", f"u:{user}:rX", str(path)] for path in sorted(directory.glob(pattern)) if path.is_file()]
+    return grants
+
+
 def model_proxy_config(request):
     value = request.get("modelProxy")
     if not isinstance(value, dict):
@@ -1097,6 +1128,35 @@ def deployment(request, dry):
     }
 
 
+def worker(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    user, person_user, person_home, home, result = worker_plan(login, base)
+    if dry:
+        return {**result, "sudoersContent": worker_sudoers(person_user, user),
+                "grants": worker_grants(user, person_user, person_home)}
+    create_person(login, base, False)
+    if subprocess.run(["getent", "passwd", user], capture_output=True).returncode != 0:
+        run_checked(["useradd", "--system", "--user-group", "--home-dir", str(home), "--no-create-home",
+                     "--shell", "/usr/sbin/nologin", user])
+    home.mkdir(parents=True, exist_ok=True)
+    shutil.chown(home, user=user, group=user)
+    os.chmod(home, 0o700)
+    for grant in worker_grants(user, person_user, person_home):
+        run_checked(["setfacl", *grant])
+    sudoers = Path(result["sudoers"])
+    temporary = sudoers.with_name(f".{sudoers.name}.tmp")
+    temporary.write_text(worker_sudoers(person_user, user))
+    os.chmod(temporary, 0o440)
+    try:
+        run_checked(["visudo", "-cqf", str(temporary)])
+    except subprocess.CalledProcessError:
+        temporary.unlink()
+        raise
+    os.replace(temporary, sudoers)
+    return result
+
+
 def credentials(request, dry):
     login = require(request.get("login"), LOGIN, "login")
     deployment_id = require(request.get("id"), ID, "deployment id")
@@ -1148,6 +1208,8 @@ def main():
             result = deployment(request, args.dry_run)
         elif operation == "credentials":
             result = credentials(request, args.dry_run)
+        elif operation == "worker":
+            result = worker(request, args.dry_run)
         elif operation == "lifecycle":
             result = lifecycle(request, args.dry_run)
         elif operation == "status":
