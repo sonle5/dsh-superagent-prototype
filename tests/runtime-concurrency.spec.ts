@@ -165,6 +165,25 @@ it('wakes an idle worker for a bot\'s Input only when a worker slot is free, and
   expect(h.agents.get(one.sessionId)!.status).toBe('running')
 })
 
+it('gives a freed worker slot to a waiting wake before a queued launch', async () => {
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  h.agents.get(one.sessionId)!.status = 'idle'
+  const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+  h.runtime.receive(botMessage()); await h.runtime.idle()
+  const three = await h.acceptedTicket(feishu('6', '@bot 修三'))
+  await h.runtime.idle()
+  expect(latestAssignment(h.runtime.store.tickets.get(three.ticket.id)!)).toMatchObject({ state: 'pending' })
+  // Ticket two's worker frees the only slot once both retries are due: ticket one's Input takes it, and ticket three still waits.
+  h.agents.get(two.sessionId)!.status = 'idle'
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
+  try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
+  expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
+  expect(h.agents.get(one.sessionId)!.status).toBe('running')
+  expect(latestAssignment(h.runtime.store.tickets.get(three.ticket.id)!)).toMatchObject({ state: 'pending' })
+})
+
 it('wakes an idle worker for a person\'s message at once, in the slot kept beyond the limit', async () => {
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
@@ -999,7 +1018,7 @@ it('ends a worker\'s turn only when the stop that ended its Assignment commits',
 describe('the Executor\'s parts', () => {
   it('holds one worker slot per ticket that runs or starts, and lets launches take the slots no worker or wake holds', () => {
     const running = ['t1']
-    const slots = new WorkerSlots(() => running, () => 3)
+    const slots = new WorkerSlots(() => running, () => 3, () => [])
     slots.reserve('t2', 'launch')
     slots.reserve('t3', 'wake')
     expect(slots.used()).toBe(3)
@@ -1014,7 +1033,7 @@ describe('the Executor\'s parts', () => {
   })
   it('wakes a worker for a person\'s message in the one slot beyond the limit, and ahead of launches once a slot frees up', () => {
     const running = ['t1', 't2', 't3']
-    const slots = new WorkerSlots(() => running, () => 3)
+    const slots = new WorkerSlots(() => running, () => 3, () => [])
     expect(() => slots.reserve('t4', 'launch')).toThrow(Later)
     expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
     slots.reserve('t5', 'person')
