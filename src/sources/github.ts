@@ -184,7 +184,7 @@ export interface Retry { since: string; pr: boolean; comment?: ExactComment; rev
 const RETRY_WINDOW_MS = 24 * 3600_000
 /** GitHub can surface a new Issue's mention after the polling cursor passed its `created_at`. */
 const OPENED_GRACE_MS = 5 * 60_000
-/** Outbound GitHub messages carry this marker, so a deployment can share its operator's account without reading its own replies. */
+/** Outbound GitHub messages and worker `gh` writes carry this marker, so a deployment can share its operator's account without reading its own replies. */
 const AGENT_MARKER = /<!--\s*dsh-superagent:[^>]+-->/i
 /** True when GitHub returns HTTP 410 (Gone); HTTP 404 is retried because it can indicate revoked access to a private repository. */
 const deleted = (error: unknown): boolean => error instanceof CliError && error.code === 410

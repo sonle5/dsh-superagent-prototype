@@ -14,6 +14,7 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands, commandError } from '../src/infra/commands.ts'
+import { WORKER_MARKER } from '../src/infra/environment.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
@@ -552,7 +553,7 @@ describe('github source', () => {
     expect(bare(reads)).toEqual(['issues/7/comments', 'issues/7/comments', 'issues/7/comments'])
     h.store.close()
   })
-  it('takes in a review decision without a body and skips a plain review comment without one', async () => {
+  it('takes in a review decision without a body, skips a plain review comment without one and the agent\'s own marked review', async () => {
     const h = host()
     h.store.threads.save({ key: 'github:7', ref: { source: 'github', id: '7' }, createdAt: '2026-09-01T00:00:00Z',
       lastAt: new Date().toISOString(), subscriptions: ['t'], correlated: [], pending: [], meta: { number: 7, isPr: true,
@@ -560,10 +561,14 @@ describe('github source', () => {
     github(h, { 'pulls/7': openPull(7), 'pulls/7/reviews': [
       { id: 4, state: 'APPROVED', commit_id: 'abc123', user: { login: 'carol', type: 'User' }, submitted_at: '2026-09-02T00:00:00Z' },
       { id: 5, state: 'COMMENTED', commit_id: 'abc123', body: '', user: { login: 'dave', type: 'User' }, submitted_at: '2026-09-02T00:01:00Z' },
+      // The worker approved through the `gh` shim; the same account's unmarked review is its operator's.
+      { id: 6, state: 'APPROVED', commit_id: 'abc123', body: WORKER_MARKER, user: { login: 'agent-bot', type: 'User' }, submitted_at: '2026-09-02T00:02:00Z' },
+      { id: 7, state: 'APPROVED', commit_id: 'abc123', body: 'LGTM', user: { login: 'agent-bot', type: 'User' }, submitted_at: '2026-09-02T00:03:00Z' },
     ] })
     await pollGithubThreads(h)
-    expect(h.receive).toHaveBeenCalledTimes(1)
-    expect(h.receive.mock.calls[0]![0]).toMatchObject({ actor: { id: 'carol' }, text: 'APPROVED review of commit abc123', meta: { kind: 'review' } })
+    expect(h.receive.mock.calls.map(([trigger]) => [trigger.actor.id, trigger.text])).toEqual([
+      ['carol', 'APPROVED review of commit abc123'], ['agent-bot', 'APPROVED review of commit abc123\n\nLGTM']])
+    expect(h.receive.mock.calls[0]![0]).toMatchObject({ meta: { kind: 'review' } })
     h.store.close()
   })
   it('reads each PR once per round and takes its end, auto-merge and CI from that read', async () => {

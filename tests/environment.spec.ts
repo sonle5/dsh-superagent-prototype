@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, WORKER_MARKER, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -45,6 +45,33 @@ describe('worker shims', () => {
     const bin = workerBin(dir)
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
     expect(readdirSync(bin)).not.toContain('git')
+  })
+  it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
+    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    const run = async (...args: string[]) => (await exec(join(workerBin(dir), 'gh'), args)).stdout.split('|').slice(0, -1)
+    const marked = (body: string) => body ? `${body}\n\n${WORKER_MARKER}` : WORKER_MARKER
+    writeFileSync(join(dir, 'body.md'), 'From a file\n')
+    expect(await run('pr', 'review', '7', '--approve')).toEqual(['pr', 'review', '7', '--approve', '--body', marked('')])
+    expect(await run('pr', 'review', '7', '--request-changes', '-b', 'Fix it')).toEqual(['pr', 'review', '7', '--request-changes', '-b', marked('Fix it')])
+    expect(await run('pr', 'comment', '7', '--body=Done here')).toEqual(['pr', 'comment', '7', `--body=${marked('Done here')}`])
+    expect(await run('issue', 'comment', '7', '--body-file', join(dir, 'body.md'))).toEqual(['issue', 'comment', '7', '--body', marked('From a file')])
+    expect(await run('api', 'repos/o/r/pulls/7/comments/1/replies', '--method', 'POST', '-f', 'body=Declined: no')).toEqual(
+      ['api', 'repos/o/r/pulls/7/comments/1/replies', '--method', 'POST', '-f', `body=${marked('Declined: no')}`])
+    expect(await run('api', 'repos/o/r/issues/7/comments', '-F', `body=@${join(dir, 'body.md')}`)).toEqual(['api', 'repos/o/r/issues/7/comments', '-F', `body=${marked('From a file')}`])
+    expect(await run('pr', 'comment', '7', '-bShort')).toEqual(['pr', 'comment', '7', `-b${marked('Short')}`])
+    expect(await run('pr', 'review', '7', '--approve', `-F${join(dir, 'body.md')}`)).toEqual(['pr', 'review', '7', '--approve', '--body', marked('From a file')])
+    expect(await run('issue', 'close', '5', '-r', 'completed', '-c', 'Closed: verified')).toEqual(['issue', 'close', '5', '-r', 'completed', '-c', marked('Closed: verified')])
+    expect(await run('pr', 'close', '5', '--comment=Superseded by #9')).toEqual(['pr', 'close', '5', `--comment=${marked('Superseded by #9')}`])
+    expect(await run('issue', 'reopen', '5', '--comment', 'Back')).toEqual(['issue', 'reopen', '5', '--comment', marked('Back')])
+    expect(await run('pr', 'reopen', '5', '-cBack')).toEqual(['pr', 'reopen', '5', `-c${marked('Back')}`])
+    expect(await run('pr', 'close', '5')).toEqual(['pr', 'close', '5'])
+    expect(await run('api', 'repos/o/r/pulls/7/reviews', '--field=body=Summary', '-f', 'comments[][path]=a.ts', '--raw-field=comments[][body]=Inline', '-fbody=x')).toEqual(
+      ['api', 'repos/o/r/pulls/7/reviews', `--field=body=${marked('Summary')}`, '-f', 'comments[][path]=a.ts', `--raw-field=comments[][body]=${marked('Inline')}`, `-fbody=${marked('x')}`])
+    await expect(exec(join(workerBin(dir), 'gh'), ['issue', 'comment', '7', '--body-file', join(dir, 'missing.md')])).rejects.toMatchObject({ code: 1 })
+    await expect(exec(join(workerBin(dir), 'gh'), ['api', 'x', `--field=body=@${join(dir, 'missing.md')}`])).rejects.toMatchObject({ code: 1 })
+    expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
+    expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
   })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])

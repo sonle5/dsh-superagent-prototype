@@ -73,6 +73,72 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
 }
 
 /**
+ * Ends the body of every comment and review a worker posts through `gh`, so the GitHub Source skips it as agent output when the
+ * agent shares a person's account. Outbound replies carry `dsh-superagent:<message id>` instead.
+ */
+export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
+/**
+ * Shell lines that append {@link WORKER_MARKER} to:
+ * - the body of `gh pr review`, `gh pr comment` and `gh issue comment`, given by `-b`, `--body` or `--body=`, or by `-F`,
+ *   `--body-file` or `--body-file=` (read here and passed as `--body`);
+ * - the comment of `gh issue close`, `gh issue reopen`, `gh pr close` and `gh pr reopen`, given by `-c`, `--comment` or `--comment=`;
+ * - a `body=` or `comments[][body]=` field of `gh api`, given by `-f`, `--raw-field`, `-F` or `--field`, separate or attached
+ *   (`-F body=@file` is read here).
+ * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, gets
+ * the marker as its body. A body file that cannot be read stops the command.
+ */
+const markWrites = [
+  `mark=${shellQuote(WORKER_MARKER)}`,
+  `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
+  // `field <field|raw> <name=value>` prints the argument with a body field's value marked; `-F` reads a value of `@file`.
+  'field() {',
+  '  name=${2%%=*}; value=${2#*=}',
+  `  case "$2:$name" in *=*:body|*=*:'comments[][body]') ;; *) printf '%s' "$2"; return;; esac`,
+  '  case "$1:$value" in field:@*) value=$(cat -- "${value#@}") || return 1;; esac',
+  `  printf '%s=%s' "$name" "$(marked "$value")"`,
+  '}',
+  'case "$1 $2" in',
+  "  'pr review'|'pr comment'|'issue comment') mode=$2;;",
+  "  'pr close'|'pr reopen'|'issue close'|'issue reopen') mode=close;;",
+  '  api\\ *) mode=api;;',
+  '  *) mode=;;',
+  'esac',
+  'if [ -n "$mode" ]; then',
+  '  n=$#; pending=; seen=',
+  '  while [ "$n" -gt 0 ]; do',
+  '    arg=$1; shift; n=$((n - 1))',
+  '    if [ -n "$pending" ]; then',
+  '      case "$pending:$arg" in',
+  '        body:*) arg=$(marked "$arg");;',
+  '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; arg=$(marked "$text");;',
+  '        field:*|raw:*) arg=$(field "$pending" "$arg") || exit 1;;',
+  '      esac',
+  '      pending=',
+  '    else',
+  '      case "$mode:$arg" in',
+  '        review:-b|review:--body|comment:-b|comment:--body|close:-c|close:--comment) pending=body; seen=1;;',
+  '        review:-F|review:--body-file|comment:-F|comment:--body-file) pending=file; seen=1; continue;;',
+  `        review:--body=*|comment:--body=*) arg="--body=$(marked "\${arg#--body=}")"; seen=1;;`,
+  `        review:-b?*|comment:-b?*) arg="-b$(marked "\${arg#-b}")"; seen=1;;`,
+  `        close:--comment=*) arg="--comment=$(marked "\${arg#--comment=}")";;`,
+  `        close:-c?*) arg="-c$(marked "\${arg#-c}")";;`,
+  `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
+  `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
+  '        api:-F|api:--field) pending=field;;',
+  '        api:-f|api:--raw-field) pending=raw;;',
+  `        api:--field=*) arg="--field=$(field field "\${arg#--field=}")" || exit 1;;`,
+  `        api:--raw-field=*) arg="--raw-field=$(field raw "\${arg#--raw-field=}")" || exit 1;;`,
+  `        api:-F?*) arg="-F$(field field "\${arg#-F}")" || exit 1;;`,
+  `        api:-f?*) arg="-f$(field raw "\${arg#-f}")" || exit 1;;`,
+  '      esac',
+  '    fi',
+  '    set -- "$@" "$arg"',
+  '  done',
+  '  if [ "$mode" = review ] && [ -z "$seen" ]; then set -- "$@" --body "$mark"; fi',
+  'fi',
+].join('\n')
+
+/**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
  */
@@ -97,7 +163,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', run(github.cli))
+  await shim('gh', `${markWrites}\n${run(github.cli)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
