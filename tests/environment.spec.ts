@@ -59,6 +59,17 @@ describe('worker shims', () => {
     expect(await run('api', 'repos/o/r/pulls/7/comments/1/replies', '--method', 'POST', '-f', 'body=Declined: no')).toEqual(
       ['api', 'repos/o/r/pulls/7/comments/1/replies', '--method', 'POST', '-f', `body=${marked('Declined: no')}`])
     expect(await run('api', 'repos/o/r/issues/7/comments', '-F', `body=@${join(dir, 'body.md')}`)).toEqual(['api', 'repos/o/r/issues/7/comments', '-F', `body=${marked('From a file')}`])
+    expect(await run('pr', 'comment', '7', '-bShort')).toEqual(['pr', 'comment', '7', `-b${marked('Short')}`])
+    expect(await run('pr', 'review', '7', '--approve', `-F${join(dir, 'body.md')}`)).toEqual(['pr', 'review', '7', '--approve', '--body', marked('From a file')])
+    expect(await run('issue', 'close', '5', '-r', 'completed', '-c', 'Closed: verified')).toEqual(['issue', 'close', '5', '-r', 'completed', '-c', marked('Closed: verified')])
+    expect(await run('pr', 'close', '5', '--comment=Superseded by #9')).toEqual(['pr', 'close', '5', `--comment=${marked('Superseded by #9')}`])
+    expect(await run('issue', 'reopen', '5', '--comment', 'Back')).toEqual(['issue', 'reopen', '5', '--comment', marked('Back')])
+    expect(await run('pr', 'reopen', '5', '-cBack')).toEqual(['pr', 'reopen', '5', `-c${marked('Back')}`])
+    expect(await run('pr', 'close', '5')).toEqual(['pr', 'close', '5'])
+    expect(await run('api', 'repos/o/r/pulls/7/reviews', '--field=body=Summary', '-f', 'comments[][path]=a.ts', '--raw-field=comments[][body]=Inline', '-fbody=x')).toEqual(
+      ['api', 'repos/o/r/pulls/7/reviews', `--field=body=${marked('Summary')}`, '-f', 'comments[][path]=a.ts', `--raw-field=comments[][body]=${marked('Inline')}`, `-fbody=${marked('x')}`])
+    await expect(exec(join(workerBin(dir), 'gh'), ['issue', 'comment', '7', '--body-file', join(dir, 'missing.md')])).rejects.toMatchObject({ code: 1 })
+    await expect(exec(join(workerBin(dir), 'gh'), ['api', 'x', `--field=body=@${join(dir, 'missing.md')}`])).rejects.toMatchObject({ code: 1 })
     expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
     expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
   })
