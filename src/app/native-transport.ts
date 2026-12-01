@@ -1231,10 +1231,12 @@ function aggregateEventsStream(
 
   // The client lists Sessions only when its own event stream opens. Sessions a deployment created while its event
   // stream was down produced no `api-session/added`, so they are announced from a fresh list once the stream is back.
+  // DSH's `session/list` descriptor names its one argument `_request`; a deployment rejects `{}` as invalid arguments.
   async function announceSessions(target: FleetNativeTarget): Promise<void> {
     let list: unknown
     try {
-      list = withoutDeploymentSessions(target, peerSessionListValue(await nativePeerRpc(target, 'session/list', {}), target), targets)
+      const value = await nativePeerRpc(target, 'session/list', { _request: {} })
+      list = withoutDeploymentSessions(target, peerSessionListValue(value, target), targets)
     } catch (error) {
       warn(`Session list for ${peerLabel(target)} after its event stream reopened failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`)
       return

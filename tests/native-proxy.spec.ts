@@ -2073,7 +2073,7 @@ it('adds a deployment that starts after the Workspace, control, and event stream
   // The two requests travel on separate HTTP connections, so their arrival order is not asserted.
   expect(sglang.calls.map(call => [call.method, call.payload]).sort()).toEqual([
     ['$events/result', { args: [{ clientId: 'sglang-event-client', eventId: 'sglang-approval', outcome: { kind: 'next' } }] }],
-    ['session/list', { args: {} }],
+    ['session/list', { args: { _request: {} } }],
   ])
 })
 
@@ -2204,6 +2204,8 @@ it('announces the Sessions of a deployment whose event stream reopened', async (
     },
   })
   expect(after.calls.map(call => call.method)).toEqual(['session/list'])
+  // A real deployment validates the argument names against DSH's descriptor and rejects `{}`.
+  expect(after.calls[0]?.payload).toEqual({ args: { _request: {} } })
 })
 
 it('keeps Desktop-profile copies of deployment Sessions hidden when the Desktop event stream reopens', async () => {
