@@ -12,6 +12,7 @@ import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, Opened, PullRef } from './github-trigger.ts'
 import { agentPull, observePull, pullsOf, readPull, type Pull } from './github-pull.ts'
 import { sweepOwnPull } from './github-sweep.ts'
+import { FLOW_PATH, readFlow, runFlow, type Flow } from './github-flow.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
@@ -170,7 +171,7 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
 interface Round {
   started: string; signal?: AbortSignal | undefined
   pulls: Map<number, Promise<Pull>>; read: Set<number>; failures: string[]; dropped: number[]; abandoned: number[]
-  tally: Tally
+  tally: Tally; flow?: Flow | undefined
 }
 const newRound = (signal?: AbortSignal): Round => ({ started: new Date().toISOString(), signal, pulls: new Map(), read: new Set(),
   failures: [], dropped: [], abandoned: [], tally: { skipped: 0 } })
@@ -313,6 +314,7 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     ? { value: { count: 0, interval: Math.max(60, config.pollSeconds) } }
     : await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
+  await pollFlow(ctx, round)
   await pollTicketPulls(ctx, signal, round)
   await pollThreads(ctx, signal, round)
   if ('error' in notified) throw notified.error
@@ -513,10 +515,20 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
       const owner = ctx.tickets.open().find(ticket => ticket.follows?.some(item => item.own && !item.closed && item.thread === `${SOURCE}:${number}`))
       const config = ctx.config<GithubConfig>(SOURCE)
       if (owner && config && agentPull(pr, ctx.deployment)) {
-        await sweepOwnPull(ctx, ctx.commands.withSignal(round.signal), owner, pr, ci, config, Date.parse(round.started), round.tally)
+        await sweepOwnPull(ctx, ctx.commands.withSignal(round.signal), owner, pr, ci, { ...config, declaredMerge: !!round.flow?.merge },
+          Date.parse(round.started), round.tally)
       }
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
+}
+/** Runs the review and merge workflow the repository declares, if it declares one; a failure fails the round. */
+async function pollFlow(ctx: SourceContext, round: Round): Promise<void> {
+  if (stopped(ctx, round)) return
+  const commands = ctx.commands.withSignal(round.signal)
+  try {
+    round.flow = await readFlow(commands)
+    if (round.flow) await runFlow(ctx, commands, round.flow, round.tally)
+  } catch (error) { if (!stopped(ctx, round)) round.failures.push(`${FLOW_PATH}: ${String(error)}`) }
 }
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. @returns the checks read. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<CiSnapshot> {
