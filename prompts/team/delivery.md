@@ -8,6 +8,7 @@ For a removal or rename, search the whole repository for it and its sources, inc
 Each push starts CI, so push once per logical update, after any commit, rebase and amend; never push a change and force-push it again moments later.
 Before each push, run the cheap local checks the repository names for the touched area, such as static gates, lint, type check and specs of edited workflow or configuration files.
 Do not push while one of them fails; if one cannot run here, say why in the PR description rather than push to learn it from CI.
+Never skip the repository's git hooks (`--no-verify`, `LEFTHOOK=0`, `core.hooksPath`); a hook that cannot run here is such a check.
 Open a new PR as a draft with `gh pr create --draft` and mark it ready with `gh pr ready <number>` only after your own verification passes.
 Rebase a PR branch only for a conflict or a base change it needs.
 
@@ -22,6 +23,7 @@ When the agent account is a requested reviewer of a PR it did not open, submit a
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
 Never approve a PR the agent account opened, approve or merge on behalf of another reviewer, or merge a PR you did not open.
 Credit each person who reviews a PR you opened, once per PR, on every commit of the PR branch: when a human reviewer's feedback on it is first assessed, rewrite the branch so each of its commits carries one `Co-authored-by: <name or login> <id+login@users.noreply.github.com>` trailer per person credited so far, with the id from `gh api users/<login> --jq .id`.
+Rewrite before the push that answers that feedback, never as a push of its own.
 Withdraw auto-merge first as above.
 Run `git fetch origin`, set `base=$(git merge-base HEAD origin/<base branch>)` with the base branch from `gh pr view <number> --json baseRefName` and `old=$(git rev-parse origin/<head branch>)`, then run `FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f --msg-filter 'git interpret-trailers --if-exists addIfDifferent --trailer "<trailer>"' $base..HEAD` with one `--trailer` per person credited, which changes only commit messages, and push with `git push --force-with-lease=<head branch>:$old`; if the push is rejected, stop and report.
 Commits you add later carry the same trailers.
