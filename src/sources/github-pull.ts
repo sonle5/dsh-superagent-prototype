@@ -70,8 +70,9 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     const reopened = ticket?.follows?.some(item => item.thread === `${SOURCE}:${pr.number}` && item.closed)
     if (ticket && (reopened || pullsOf(ticket, true).every(number => number === pr.number))) claimPull(ctx, ticket.id, pr)
   }
-  // Replies reads `draft` so a ticket's result does not call a draft pull request completed.
-  ctx.threads.patch(`github:${pr.number}`, { draft: !ended && pr.draft ? true : undefined })
+  // Replies reads `draft` so a ticket's result does not call a draft pull request completed, and `head` so it points
+  // at the result once per pushed commit.
+  ctx.threads.patch(`github:${pr.number}`, { draft: !ended && pr.draft ? true : undefined, head: pr.head.sha })
   ctx.threads.describe(`github:${pr.number}`, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null,
     draft: !ended && pr.draft ? DRAFT : null, conflict: !ended && conflicted(pr) ? CONFLICT : null } })
   return ended
