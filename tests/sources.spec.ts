@@ -84,11 +84,14 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
     const route = routes[path] ?? (path.endsWith('/check-runs') ? { check_runs: [] } : list)
     const value: unknown = typeof route === 'function' ? (route as () => unknown)() : route
     if (value instanceof Error) throw value
+    if (args.includes('Accept: application/vnd.github.raw') && typeof value === 'string') return value
     if (args.includes('--include')) return `HTTP/2.0 200 OK\r\nX-Poll-Interval: 60\r\n\r\n${JSON.stringify(value)}`
     return JSON.stringify(args.includes('--slurp') ? [value] : value)
   })
   return reads
 }
+/** The workflow declaration's path, which a repository without one answers with 404. */
+const NO_FLOW = 'contents/.github/superagent.yml'
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
 describe('feishu source', () => {
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
@@ -665,6 +668,14 @@ describe('github source', () => {
       expect(notices()).toHaveLength(1)
       h.store.close()
     })
+    it('leaves an approved PR to the declared merge when the repository declares one', async () => {
+      const approval = { id: 4, state: 'APPROVED', commit_id: 'abc', user: { login: 'carol', type: 'User' }, submitted_at: LONG_AGO }
+      const { h, notices } = swept('waiting', { auto_merge: null, mergeable_state: 'blocked' }, { 'pulls/9/reviews': [approval],
+        [NO_FLOW]: 'merge:\n  base: develop\n', pulls: [] })
+      await pollRound(h)
+      expect(notices()).toEqual([])
+      h.store.close()
+    })
     it('leaves alone a PR that is not approved, or whose approval a request for changes outweighs', async () => {
       const { h, routes, notices } = swept('waiting', { auto_merge: null })
       await pollRound(h)
@@ -749,6 +760,7 @@ describe('github source', () => {
       }
       if (path === 'notifications') return JSON.stringify([[notification(12)], [notification(13)]])
       if (/^issues\/\d+$/.test(path)) return JSON.stringify(issue(Number(path.split('/')[1]), { created_at: '2026-08-01T00:00:00Z' }))
+      if (path === NO_FLOW) throw refused(404, 'Not Found')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     expect(await pollRound(h)).toBe(120)
@@ -967,6 +979,7 @@ describe('github source', () => {
       if (path === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
       if (path === 'issues/5/comments' || path === 'pulls/7') throw refused(410, 'Gone')
       if (path === 'pulls/8') throw refused(502, 'Bad Gateway')
+      if (path === NO_FLOW) throw refused(404, 'Not Found')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     await expect(pollRound(h)).rejects.toThrow(/#8: .*502/)
@@ -976,6 +989,7 @@ describe('github source', () => {
       const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
       if (path === 'notifications') return 'HTTP/2.0 200 OK\r\n\r\n[]'
       if (path === 'issues/5/comments' || path === 'pulls/7' || path === 'pulls/8') throw refused(410, 'Gone')
+      if (path === NO_FLOW) throw refused(404, 'Not Found')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     // With every failure a 410, the round succeeds and names what GitHub deleted.
@@ -1006,7 +1020,8 @@ describe('github source', () => {
       // Rounds fail, succeed, fail, fail: only the last two in a row make the error. A round reads through a Commands of its own.
       const outcomes = [false, true, false, false]
       let round = 0
-      const run = vi.spyOn(Commands.prototype, 'run').mockImplementation(async () => {
+      const run = vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_program, args) => {
+        if (args[1]!.endsWith(NO_FLOW)) throw refused(404, 'Not Found')
         if (!outcomes[round++]) throw refused(502, 'Bad Gateway')
         return 'HTTP/2.0 200 OK\r\n\r\n[]'
       })
@@ -1224,7 +1239,7 @@ describe('github source', () => {
       'pulls/9': { title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9', user: { login: 'carol' },
         head: { sha: 'abc', ref: 'fix', repo: null } } })
     await pollRound(h)
-    expect(bare(reads)).toEqual(['notifications', 'issues/9', 'pulls/9', 'issues/9/comments', 'pulls/9/comments', 'pulls/9/reviews'])
+    expect(bare(reads)).toEqual(['notifications', 'issues/9', 'pulls/9', 'issues/9/comments', 'pulls/9/comments', 'pulls/9/reviews', NO_FLOW])
     expect(h.receive.mock.calls.map(([trigger]) => trigger)).toEqual([expect.objectContaining({ text: 'APPROVED review of commit abc',
       meta: expect.objectContaining({ isPr: true }) })])
     h.store.close()
@@ -1516,6 +1531,7 @@ describe('observing the GitHub repository', () => {
       if (bare === '') return JSON.stringify({ default_branch: 'main' })
       if (bare === 'commits/main') return JSON.stringify({ sha: answers.branch!.sha })
       if (bare.endsWith('/check-runs')) return JSON.stringify([{ check_runs: answers.branch!.checks }])
+      if (bare === NO_FLOW) throw refused(404, 'Not Found')
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     return calls

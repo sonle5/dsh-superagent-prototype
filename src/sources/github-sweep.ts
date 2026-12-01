@@ -11,8 +11,8 @@ import { ciCounts, type CiSnapshot } from './github-read.ts'
 import { CommentSchema, githubChannel, SOURCE } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
 
-/** The sweep's validated `GithubConfig` fields, in seconds. */
-export interface SweepConfig { sweepSeconds: number; staleDraftSeconds: number; approvedSeconds: number }
+/** The sweep's validated `GithubConfig` fields, in seconds, and whether the repository declares its merge (`github-flow.ts`). */
+export interface SweepConfig { sweepSeconds: number; staleDraftSeconds: number; approvedSeconds: number; declaredMerge?: boolean }
 /** Report states after which a ticket's worker does no more work on its own. */
 const STOPPED = new Set(['ready', 'waiting', 'dropped'])
 
@@ -29,7 +29,8 @@ export function sweepTrigger(pr: Pull, finding: 'conflict' | 'draft', fingerprin
  * - a draft whose ticket last reported `ready`, `waiting` or `dropped` at least `staleDraftSeconds` ago is a Trigger asking the
  *   worker to finish it or close it with a reason, once per report;
  * - a pull request approved at least `approvedSeconds` ago that is not merging (auto-merge off, merge blocked, or CI failed or
- *   running without auto-merge) is a notice on it naming why, once per head and approval. CI is reported, not retried.
+ *   running without auto-merge) is a notice on it naming why, once per head and approval. CI is reported, not retried. A
+ *   repository that declares its merge gets no such notice: the declared workflow merges it or says why not.
  */
 export async function sweepOwnPull(ctx: SourceContext, commands: Commands, ticket: Ticket, pr: Pull, ci: CiSnapshot,
   config: SweepConfig, now: number, tally?: Tally): Promise<void> {
@@ -50,6 +51,7 @@ export async function sweepOwnPull(ctx: SourceContext, commands: Commands, ticke
       + 'that says why. Do not say the work is completed while the PR is a draft.'))
     return
   }
+  if (config.declaredMerge) return
   const approval = await approvedBy(commands, pr, ctx.deployment.github.login, tally)
   if (!approval || now - Date.parse(approval.at) < config.approvedSeconds * 1000) return
   const counts = ciCounts(ci)
