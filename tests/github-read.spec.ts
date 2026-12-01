@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { readGithub, pullChecks } from '../src/sources/github-read.ts'
+import { ciCounts, readGithub, pullChecks } from '../src/sources/github-read.ts'
 
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 afterEach(() => vi.restoreAllMocks())
@@ -26,6 +26,21 @@ it('reads checks across pages and canonicalizes the latest status per context', 
   const result = await pullChecks(commands, 'abc')
   expect(result.checks.map((check: { name: string }) => check.name)).toEqual(['a', 'z'])
   expect(result.statuses).toEqual([{ context: 'build', state: 'success' }])
+})
+
+it('keeps only the latest run of each check so superseded reruns do not count', async () => {
+  vi.spyOn(commands, 'gh').mockResolvedValue([{ check_runs: [
+    { id: 3, name: 'policy', status: 'completed', conclusion: 'success' },
+    { id: 1, name: 'policy', status: 'completed', conclusion: 'cancelled' },
+    { id: 2, name: 'route', status: 'completed', conclusion: 'failure' },
+  ] }])
+  vi.spyOn(commands, 'pages').mockResolvedValue([])
+  const result = await pullChecks(commands, 'abc')
+  expect(result.checks).toEqual([
+    { name: 'policy', status: 'completed', conclusion: 'success' },
+    { name: 'route', status: 'completed', conclusion: 'failure' },
+  ])
+  expect(ciCounts(result)).toEqual({ failed: 1, running: 0 })
 })
 
 it('falls back to Actions workflow runs when a fine-grained PAT cannot read check runs', async () => {
