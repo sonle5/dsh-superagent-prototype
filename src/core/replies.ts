@@ -93,7 +93,7 @@ export class Replies extends EnginePart {
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
     this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
-    if (request.purpose === 'result' && ticket) this.noticeResult(ticket, id)
+    if (request.purpose === 'result' && ticket) this.noticeResult(ticket)
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
@@ -103,7 +103,7 @@ export class Replies extends EnginePart {
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }
   /** Point the latest active Thread a ticket follows, other than its source, at the canonical result, unless that Thread is a draft. */
-  private noticeResult(ticket: Ticket, resultId: string): void {
+  private noticeResult(ticket: Ticket): void {
     const source = this.sourceChannel(ticket), url = source?.address.url
     if (!source || !url) return
     const open = new Set((ticket.follows ?? []).filter(follow => !follow.closed).map(follow => follow.thread))
@@ -116,7 +116,10 @@ export class Replies extends EnginePart {
       .filter((trigger): trigger is Trigger => !!trigger?.channel && trigger.threads.some(ref => threadKey(ref) === latest.key))
       .sort((left, right) => right.at.localeCompare(left.at))[0]?.channel
     if (!channel || channel.thread === source.thread) return
-    this.options.outbox.send({ id: key('result-followup', resultId, latest.key), channel,
+    // One notice per pull request head and verdict: a later result that changes neither repeats the same pointer.
+    const head = typeof latest.meta.head === 'string' ? latest.meta.head : ''
+    const verdict = ticketOutcome(ticket) ?? latestAssignment(ticket)?.report?.state ?? ''
+    this.options.outbox.send({ id: key('result-followup', latest.key, head, verdict), channel,
       text: `Completed. Canonical result and verification details: ${url}`, kind: 'notice', ticketId: ticket.id })
   }
 }

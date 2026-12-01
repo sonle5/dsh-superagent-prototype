@@ -1124,9 +1124,9 @@ describe('replies', () => {
     h.engine.receive(pull('3', '25'))
     h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
 
-    const result = h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })
+    h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })
     expect(h.outbox).toContainEqual({
-      id: key('result-followup', result.id, 'github:25'),
+      id: key('result-followup', 'github:25', '', 'ready'),
       channel: { source: 'github', thread: 'github:25', address: { number: '25', url: 'https://github.com/acme/widgets/pull/25' } },
       text: 'Completed. Canonical result and verification details: https://github.com/acme/widgets/issues/23',
       kind: 'notice',
@@ -1135,6 +1135,40 @@ describe('replies', () => {
 
     h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })
     expect(h.outbox.filter(message => message.kind === 'notice')).toHaveLength(1)
+  })
+  it('posts the completion notice once per pull request head and verdict, not once per result', () => {
+    const h = harness()
+    h.engine.receive(trigger('1', {
+      source: 'github',
+      actor: { source: 'github', id: 'alice' },
+      threads: [{ source: 'github', id: '23' }],
+      channel: { source: 'github', thread: 'github:23', address: { number: '23', url: 'https://github.com/acme/widgets/issues/23' } },
+    }))
+    h.pump()
+    const ticketId = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Sync', scope: 'main', reason: 'requested' }).ticketId!
+    h.engine.bindThread(ticketId, { source: 'github', id: '25' }, true)
+    h.engine.receive(trigger('2', {
+      source: 'github',
+      actor: { source: 'github', id: 'alice' },
+      threads: [{ source: 'github', id: '25' }],
+      channel: { source: 'github', thread: 'github:25', address: { number: '25', url: 'https://github.com/acme/widgets/pull/25' } },
+    }))
+    const setHead = (head: string) => {
+      const thread = h.repo.threads.get('github:25')!
+      h.repo.threads.save({ ...thread, meta: { ...thread.meta, head } })
+    }
+    const notices = () => h.outbox.filter(message => message.kind === 'notice').map(message => message.id)
+    setHead('aaa')
+    // Two results at the same head and verdict, as in a review round that reports again without pushing.
+    for (const summary of ['Done', 'Done after review']) {
+      h.engine.report(ticketId, { state: 'ready', summary })
+      h.engine.reply({ purpose: 'result', ticketId, text: summary })
+    }
+    expect(notices()).toEqual([key('result-followup', 'github:25', 'aaa', 'ready')])
+    setHead('bbb')
+    h.engine.report(ticketId, { state: 'ready', summary: 'Rebased' })
+    h.engine.reply({ purpose: 'result', ticketId, text: 'Rebased' })
+    expect(notices()).toEqual([key('result-followup', 'github:25', 'aaa', 'ready'), key('result-followup', 'github:25', 'bbb', 'ready')])
   })
   it('posts no completion notice on a pull request its Source marks as a draft', () => {
     const h = harness()
