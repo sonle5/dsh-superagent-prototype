@@ -34,6 +34,20 @@ The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `com
 
 After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
 
+## Parallel agents
+
+Once turn 0 is done, run the session as N identical subagents rather than one line of turns, with N at most 8: a tree holds at most 8 active subagents, and a ninth `subagent` call fails rather than waits. Start each with `subagent`, giving it a `name` (`a1`, `a2`, …) and the same brief. A subagent does not get this skill or your environment, so the brief carries them itself: the `cb` and `pod` definitions above, the literal `ROOT` value, the Ticket name in place of `$DSH_SUPERAGENT_NAME`, the submit command, the feedback fields, and the rules below. Each works in its own git worktree of the Ticket checkout on the branch `agent/<ticket>-<name>` and runs turns until the budget is spent or it has no idea left. Tell each one the names of the others and that you are `lead`. They talk only by `send_message` to those names, which reaches a working recipient at its next step and wakes an idle one; to wait for a message, a subagent calls `wait_agent` or ends its turn, and never polls. Keep no task board, shared notes file or other shared record; the messages are the whole coordination.
+
+Each subagent:
+
+1. Before it starts an idea, tells the others what it is about to try, so no two spend GPU time on the same thing.
+2. After every turn whose result changes what the others should try (a gain, a dead end, a failure mode, a launch that does not fit), tells them the result in a line or two.
+3. Before each submit, reads `queue` in its latest feedback (depth, seconds queued ahead, job times) and does not add a submit the budget or the queue cannot carry.
+
+The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same engine take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest.
+
+A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and any builder request, and you post the comment or the request and pass the digest back. Only you run `cb final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
+
 ## Budget and the end
 
 When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `cb final --root "$ROOT"`. To stop before the budget is spent (no idea left, a blocker, or a person asks), run `cb final --root "$ROOT" --ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
