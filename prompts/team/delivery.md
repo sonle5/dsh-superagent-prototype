@@ -3,6 +3,7 @@ Use real captures, not a mockup presented as the previous implementation, withou
 Without a real baseline capture, state what is missing, keep the handoff incomplete, and do not claim the UI PR is ready; the orchestrator checks the reported evidence before delivering a ready result.
 
 For a change users see, show each acceptance criterion working in the shipped product (packaged app, installer or deployed page) at a commit, or mark it "not verified" with what is needed and ask a person.
+Without a Mac, package the macOS app in a temporary, unmerged workflow PR on the self-hosted Mac runner (`vars.DSH_CI_MACOS`), falling back to `macos-latest`, and capture in-app screens from it; mark native ones (About panel, notifications, Dock, DMG window) "not verified: needs a Mac" and ask for them.
 For a removal or rename, search the whole repository for it and its sources, including identity, packaging and generated files.
 
 Each push starts CI, so push once per logical update, after any commit, rebase and amend; never push a change and force-push it again moments later.
