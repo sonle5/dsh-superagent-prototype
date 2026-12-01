@@ -20,14 +20,20 @@ evidence:
 `
 const review = (login: string, state: string, commit: string, association = 'COLLABORATOR'): GithubComment =>
   ({ id: Math.floor(Math.random() * 1e6), user: { login, type: 'User' }, state, commit_id: commit, author_association: association, submitted_at: '2026-11-01T00:00:00Z' })
-const run = (name: string, conclusion: string | null, status = 'completed') => ({ name, status, conclusion })
+let runs = 0
+/** A check run of GitHub Actions, or of `app`; each new run gets a higher id. */
+const run = (name: string, conclusion: string | null, status = 'completed', app = 'github-actions') =>
+  ({ id: ++runs, name, status, conclusion, app: { slug: app } })
+const MERGE = { require_checks: GATE, require_statuses: [], check_app: 'github-actions' }
+const EVIDENCE = { areas: ['area/desktop', 'area/client'], heading: '## User-visible evidence' }
 
 describe('the declared review and merge workflow', () => {
   it('reads the declaration of issue #17 as written, and rejects an unknown field', async () => {
     const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
     vi.spyOn(commands, 'run').mockResolvedValueOnce(DECLARED)
     expect(await readFlow(commands)).toEqual({ review: { reviewers: PEERS },
-      merge: { base: 'develop', require_checks: GATE, close_linked_issues: true, method: 'merge' }, evidence: { areas: ['area/desktop', 'area/client'] } })
+      merge: { base: 'develop', require_checks: GATE, require_statuses: [], check_app: 'github-actions', close_linked_issues: true, method: 'merge',
+        allow_workflow_changes: false }, evidence: EVIDENCE })
     vi.spyOn(commands, 'run').mockRejectedValueOnce(commandError({ stderr: 'gh: Not Found (HTTP 404)', code: 1 }))
     expect(await readFlow(commands)).toBeUndefined()
     expect(FlowSchema.safeParse({ merge: { base: 'develop', automerge: true } }).success).toBe(false)
@@ -50,14 +56,36 @@ describe('the declared review and merge workflow', () => {
     expect(needsReview(peer, [], [review(peer, 'APPROVED', 'old')], 'new')).toBe(false)
   })
   it('counts only the required checks, by their latest run, and a skipped or missing one as pending (#57, draft #52)', () => {
-    const head = { head: 'x', statuses: [] }
     // The four gating runs on draft #52's head 7570d5c all concluded `skipped`.
-    expect(gateOf({ ...head, checks: GATE.map(name => run(name, 'skipped')) }, GATE)).toEqual({ failing: [], pending: GATE })
+    expect(gateOf({ runs: GATE.map(name => run(name, 'skipped')), statuses: [] }, MERGE)).toEqual({ failing: [], pending: GATE })
     // A cancelled or failed check outside the declaration (`Issue policy`, `Route review and enable auto-merge`) does not count.
     const green = [...GATE.map(name => run(name, 'success')), run('Issue policy', 'cancelled'), run('Route review and enable auto-merge', 'failure')]
-    expect(gateOf({ ...head, checks: green }, GATE)).toEqual({ failing: [], pending: [] })
-    expect(gateOf({ ...head, checks: green.slice(1) }, GATE)).toEqual({ failing: [], pending: ['all checks passed'] })
-    expect(gateOf({ ...head, checks: [], statuses: [{ context: 'ci/legacy', state: 'failure' }] }, ['ci/legacy'])).toEqual({ failing: ['ci/legacy'], pending: [] })
+    expect(gateOf({ runs: green, statuses: [] }, MERGE)).toEqual({ failing: [], pending: [] })
+    expect(gateOf({ runs: green.slice(1), statuses: [] }, MERGE)).toEqual({ failing: [], pending: ['all checks passed'] })
+    // A rerun replaces the run before it, whatever either concluded.
+    expect(gateOf({ runs: [...green, run('all checks passed', 'failure')], statuses: [] }, MERGE)).toEqual({ failing: ['all checks passed'], pending: [] })
+  })
+  it('never lets a skipped run replace a run of the same check that ran', () => {
+    // A push and then "ready for review" start two runs on one commit; the one that saw the draft skips and can get the higher id.
+    const ready = [...GATE.map(name => run(name, 'success')), ...GATE.map(name => run(name, 'skipped'))]
+    expect(gateOf({ runs: ready, statuses: [] }, MERGE)).toEqual({ failing: [], pending: [] })
+    const failed = [run('all checks passed', 'failure'), run('all checks passed', 'skipped')]
+    expect(gateOf({ runs: failed, statuses: [] }, { ...MERGE, require_checks: ['all checks passed'] })).toEqual({ failing: ['all checks passed'], pending: [] })
+  })
+  it('counts a check only from the declared App, and a commit status only where the declaration names one', () => {
+    // Another App, or anyone who may post a commit status, cannot pass a required check by its name.
+    const forged = { runs: [...GATE.slice(1).map(name => run(name, 'success')), run('all checks passed', 'success', 'completed', 'some-app')],
+      statuses: [{ context: 'all checks passed', state: 'success' }] }
+    expect(gateOf(forged, MERGE)).toEqual({ failing: [], pending: ['all checks passed'] })
+    expect(gateOf({ ...forged, runs: forged.runs.slice(0, -1) }, { ...MERGE, require_checks: GATE.slice(1), require_statuses: ['all checks passed'] }))
+      .toEqual({ failing: [], pending: [] })
+    // `weighted approval` is a commit status on deepseek-harness; GitHub lists a commit's statuses newest first.
+    const weighted = { ...MERGE, require_checks: [], require_statuses: ['weighted approval'] }
+    expect(gateOf({ runs: [], statuses: [{ context: 'weighted approval', state: 'pending' }, { context: 'weighted approval', state: 'success' }] }, weighted))
+      .toEqual({ failing: [], pending: ['weighted approval'] })
+    expect(gateOf({ runs: [], statuses: [{ context: 'weighted approval', state: 'error' }] }, weighted)).toEqual({ failing: ['weighted approval'], pending: [] })
+    expect(gateOf({ runs: [run('lint', 'success', 'completed', 'circleci')], statuses: [] }, { ...MERGE, require_checks: ['lint'], check_app: 'circleci' }))
+      .toEqual({ failing: [], pending: [] })
   })
   it('does not merge an approval while required checks fail, as on deepseek-harness#26', () => {
     // #26's head d03ab33 was approved by onenexus-superagent-hdt98 while three of its four gating checks had failed.
@@ -66,10 +94,10 @@ describe('the declared review and merge workflow', () => {
     const approved = [review('onenexus-superagent-hdt98', 'COMMENTED', 'c758965'), review('onenexus-superagent-hdt98', 'APPROVED', sha)]
     const checks = [run('all checks passed', 'failure'), run('python checks passed', 'success'), run('windows checks passed', 'failure'),
       run('cloudflare pages preview', 'failure')]
-    const decision = mergeDecision(pr, approved, gateOf({ head: sha, checks, statuses: [] }, GATE))
+    const decision = mergeDecision(pr, approved, gateOf({ runs: checks, statuses: [] }, MERGE))
     expect(decision.refuse).toEqual(['required checks failed: all checks passed, windows checks passed, cloudflare pages preview'])
     // Green checks merge; an approval of an older head, the author's own approval, or one without write access does not.
-    const passed = gateOf({ head: sha, checks: GATE.map(name => run(name, 'success')), statuses: [] }, GATE)
+    const passed = gateOf({ runs: GATE.map(name => run(name, 'success')), statuses: [] }, MERGE)
     expect(mergeDecision(pr, approved, passed)).toEqual({ refuse: [], wait: [] })
     expect(mergeDecision(pr, [review('onenexus-superagent-hdt98', 'APPROVED', 'c758965')], passed).wait).toEqual(['no approval covers d03ab33'])
     expect(mergeDecision(pr, [review('onenexus-superagent', 'APPROVED', sha)], passed).wait).toEqual(['no approval covers d03ab33'])
@@ -81,12 +109,18 @@ describe('the declared review and merge workflow', () => {
     expect(closingIssues('Fixes #12, closes acme/widgets#13 and resolves https://github.com/acme/widgets/issues/14.\nRefs #15; fixes other/repo#16',
       'acme/widgets')).toEqual([12, 13, 14])
   })
-  it('flags an evidence area without a screenshot or an N/A statement', () => {
+  it('asks for evidence in the evidence section only, as the Parity loop did', () => {
     const labels = [{ name: 'area/desktop' }]
-    expect(missingEvidence({ labels, body: 'No pictures' }, ['area/desktop', 'area/client'])).toEqual(['area/desktop'])
-    expect(missingEvidence({ labels, body: '![after](https://x/y.png)' }, ['area/desktop'])).toEqual([])
-    expect(missingEvidence({ labels, body: 'N/A — no user-visible change: CI only' }, ['area/desktop'])).toEqual([])
-    expect(missingEvidence({ labels: [{ name: 'area/ci' }], body: '' }, ['area/desktop'])).toEqual([])
+    const body = (evidence: string, rest = '') => `## Summary\n\nFixes the login.${rest}\n\n## User-visible evidence\n\n${evidence}\n\n## Testing\n\npnpm test`
+    expect(missingEvidence({ labels, body: 'No sections' }, EVIDENCE)).toMatch(/carries `area\/desktop` but its description has no `## User-visible evidence` section/)
+    expect(missingEvidence({ labels, body: body('<!-- ![before](x.png) -->', '\n\n![diagram](https://x/arch.png)') }, EVIDENCE))
+      .toMatch(/has no image in its `## User-visible evidence` section/)
+    expect(missingEvidence({ labels, body: body('![after](https://x/y.png)') }, EVIDENCE)).toBeUndefined()
+    expect(missingEvidence({ labels, body: body('<img src="https://x/y.png">') }, EVIDENCE)).toBeUndefined()
+    expect(missingEvidence({ labels, body: body('N/A — no user-visible change: CI only') }, EVIDENCE)).toBeUndefined()
+    expect(missingEvidence({ labels, body: body('See below', '\n\nN/A — no user-visible change') }, EVIDENCE)).toMatch(/has no image/)
+    expect(missingEvidence({ labels, body: '### Screens\n\n![a](b.png)' }, { ...EVIDENCE, heading: '### Screens' })).toBeUndefined()
+    expect(missingEvidence({ labels: [{ name: 'area/ci' }], body: '' }, EVIDENCE)).toBeUndefined()
   })
 
   /** A context whose GitHub API answers from `routes` (a function receives the call's flags) and records writes and notices. */
@@ -103,6 +137,8 @@ describe('the declared review and merge workflow', () => {
       const route = routes[`${args.includes('--method') ? `${method} ` : ''}${path}`]
       const value = typeof route === 'function' ? (route as () => unknown)() : route ?? (path.endsWith('/check-runs') ? { check_runs: [] } : [])
       if (value instanceof Error) throw value
+      // A `--jq` read answers lines of text, such as the paths of a pull request's files.
+      if (args.includes('--jq')) return typeof value === 'string' ? value : ''
       return JSON.stringify(args.includes('--slurp') ? [value] : value)
     })
     const state = new Map<string, unknown>()
@@ -172,6 +208,28 @@ describe('the declared review and merge workflow', () => {
     await runFlow(ctx, commands, flow)
     expect(writes.filter(write => write.startsWith('PATCH'))).toHaveLength(2)
   })
+  it('leaves a change to CI or to the declaration to a person, unless the declaration allows it', async () => {
+    const routes: Record<string, unknown> = { 'pulls': [listed('e04')], 'pulls/26': { ...listed('e04'), mergeable: true, mergeable_state: 'clean' },
+      'pulls/26/reviews': [review('onenexus-superagent-hdt98', 'APPROVED', 'e04')], 'commits/e04/check-runs': { check_runs: GATE.map(name => run(name, 'success')) },
+      'PUT pulls/26/merge': { sha: 'm1' }, 'issues/20': { state: 'open' } }
+    for (const files of ['src/a.ts\n.github/workflows/ci.yml', '.github/superagent.yml', 'src/b.ts\n.github/workflows-old/x.yml\n.github/workflows/gone.yml']) {
+      const { ctx, commands, writes, notices } = repository({ ...routes, 'pulls/26/files': files })
+      await runFlow(ctx, commands, flow)
+      await runFlow(ctx, commands, flow)
+      expect(writes).toEqual([])
+      expect(notices.map(notice => notice.text)).toEqual([expect.stringMatching(/^Approved, but not merging e04: it changes CI or the workflow declaration \(`\.github\/(workflows\/|superagent)/)])
+      expect(notices[0]!.text).toMatch(/a person merges it\.$/)
+    }
+    const open = FlowSchema.parse({ merge: { base: 'develop', require_checks: GATE, allow_workflow_changes: true } })
+    const { ctx, commands, writes, reads } = repository({ ...routes, 'pulls/26/files': '.github/workflows/ci.yml' })
+    await runFlow(ctx, commands, open)
+    expect(writes).toEqual(['PUT pulls/26/merge sha=e04 merge_method=merge'])
+    expect(reads).not.toContain('pulls/26/files')
+    // Other files, including ones whose path only starts like a workflow's, merge.
+    const plain = repository({ ...routes, 'pulls/26/files': 'src/a.ts\n.github/workflows-old/x.yml\ndocs/.github/superagent.yml' })
+    await runFlow(plain.ctx, plain.commands, flow)
+    expect(plain.writes[0]).toBe('PUT pulls/26/merge sha=e04 merge_method=merge')
+  })
   it('acts only in the first reviewer\'s deployment, and reports a merge GitHub refuses once', async () => {
     const routes: Record<string, unknown> = { 'pulls': [listed('e04', { labels: [{ name: 'area/desktop' }] })],
       'pulls/26': { ...listed('e04'), mergeable: true, mergeable_state: 'clean' },
@@ -184,7 +242,7 @@ describe('the declared review and merge workflow', () => {
     await runFlow(ctx, commands, flow)
     await runFlow(ctx, commands, flow)
     expect(writes.filter(write => write.startsWith('PUT'))).toHaveLength(1)
-    expect(notices.map(notice => notice.text)).toEqual([expect.stringContaining('carries `area/desktop` but its description shows no screenshot'),
+    expect(notices.map(notice => notice.text)).toEqual([expect.stringContaining('carries `area/desktop` but its description has no `## User-visible evidence` section'),
       expect.stringMatching(/^Merging e04 failed: .*HTTP 409.*A person with merge rights can merge it\.$/)])
   })
 })

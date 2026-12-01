@@ -100,17 +100,29 @@ merge:
   base: develop
   require_checks: [all checks passed, windows checks passed, python checks passed, cloudflare pages preview]
   close_linked_issues: true
-  method: merge          # or squash or rebase; merge by default
+  # Optional, with their defaults:
+  check_app: github-actions      # the App whose check runs count for require_checks
+  require_statuses: []           # commit status contexts that must succeed, such as weighted approval
+  method: merge                  # or squash or rebase
+  allow_workflow_changes: false  # true lets it merge changes to .github/workflows/ and this file
 evidence:
   areas: [area/desktop, area/client]   # needs packaged-build screenshots
+  heading: '## User-visible evidence'  # optional; the section the screenshots belong in
 ```
 
 The workflow runs in the deployment whose account is listed first under `review.reviewers`, or in every deployment of the repository when there is no review section. It leaves drafts alone and, each round, acts on every other open pull request into `merge.base`:
 
 - **Review.** It requests the first listed reviewer other than the author. It asks again after that reviewer's review is dismissed, or after they requested changes on an older head commit, but not while a request is outstanding, once they reviewed the head, or after an approval.
-- **Merge.** It merges a pull request, pinned to its head commit, once an account with write access other than the author approved that commit, nobody's latest review requests changes, and each check in `require_checks` succeeded on that commit. Only the latest run of each check counts, and a missing or skipped check has no result yet. Other checks do not count. When a required check failed on an approved head, it posts that once per head commit. A merge GitHub refuses is reported once per head commit. Branch protection still applies.
+- **Merge.** It merges a pull request, pinned to its head commit, once all of these hold:
+  - An account with write access other than the author approved that commit.
+  - Nobody's latest review requests changes.
+  - Each check in `require_checks` succeeded on that commit, as a check run of `check_app`. A same-named run of another App, or a same-named commit status, does not count.
+  - Each context in `require_statuses` succeeded on that commit, as a commit status.
+
+  Only the latest run of each check counts, except that a skipped run never replaces one that ran. A missing or skipped check has no result yet. Other checks do not count. When a required check failed on an approved head, it posts that once per head commit. A merge GitHub refuses is reported once per head commit. Branch protection still applies.
+- **Guarded files.** It does not merge a pull request that changes `.github/workflows/` or `.github/superagent.yml` itself, whatever the merging token may push, and posts once per head commit that a person merges it. A change to those files could loosen the gate that merges it. `allow_workflow_changes: true` turns this off.
 - **Linked Issues.** With `close_linked_issues`, it closes as completed each open Issue of the repository that the merged pull request's description names with a closing keyword, such as `Fixes #12`, and links the merge on it. GitHub does not apply closing keywords to every merge, so the Source closes them itself, and retries a close that failed on the next round.
-- **Evidence.** A pull request labelled with one of `evidence.areas` whose description has no image and no `N/A — no user-visible change` gets one notice per head commit.
+- **Evidence.** A pull request labelled with one of `evidence.areas` gets one notice per head commit unless the section of its description under `evidence.heading` holds an image or starts a line with `N/A — no user-visible change`. Images elsewhere in the description do not count.
 
 The Source's sweep then posts no "approved, but not merging" notice on the agent's own pull requests: the declared workflow merges them or says why not. A file that does not validate fails the poll round and shows in the Source's health. Review agents still never approve while a required check is red or still running on the head commit.
 

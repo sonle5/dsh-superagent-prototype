@@ -5,21 +5,24 @@
 import { parse } from 'yaml'
 import { z } from 'zod'
 import { key, type Trigger } from '../core/index.ts'
-import { CliError, type Commands, type Tally } from '../infra/commands.ts'
+import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
 import { KV } from '../kv.ts'
-import { pullChecks, type CiSnapshot } from './github-read.ts'
 import { CommentSchema, githubChannel, githubPage, isHumanLogin, SOURCE, UserSchema, type GithubComment } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
 
 export const FLOW_PATH = '.github/superagent.yml'
+/** Files whose change alters CI or this workflow's own gate, which the workflow leaves to a person to merge. */
+const GUARDED = (path: string): boolean => path.startsWith('.github/workflows/') || path === FLOW_PATH
 const Login = z.string().regex(/^[A-Za-z0-9-]+$/)
 /** The declaration; each section switches on its part of the workflow. */
 export const FlowSchema = z.object({
   review: z.object({ reviewers: z.array(Login).min(1) }).strict().optional(),
   merge: z.object({ base: z.string().min(1), require_checks: z.array(z.string().min(1)).default([]),
-    close_linked_issues: z.boolean().default(false), method: z.enum(['merge', 'squash', 'rebase']).default('merge') }).strict().optional(),
-  evidence: z.object({ areas: z.array(z.string().min(1)).min(1) }).strict().optional(),
+    require_statuses: z.array(z.string().min(1)).default([]), check_app: z.string().min(1).default('github-actions'),
+    close_linked_issues: z.boolean().default(false), method: z.enum(['merge', 'squash', 'rebase']).default('merge'),
+    allow_workflow_changes: z.boolean().default(false) }).strict().optional(),
+  evidence: z.object({ areas: z.array(z.string().min(1)).min(1), heading: z.string().min(1).default('## User-visible evidence') }).strict().optional(),
 }).strict()
 export type Flow = z.infer<typeof FlowSchema>
 /** An open pull request as `pulls?state=open` lists it; `mergeable` is only in a single pull request's read. */
@@ -31,6 +34,11 @@ const OpenPullSchema = z.looseObject({
   mergeable: z.boolean().nullish(), mergeable_state: z.string().nullish(),
 })
 type OpenPull = z.infer<typeof OpenPullSchema>
+const CheckRunSchema = z.looseObject({ id: z.number(), name: z.string(), status: z.string(), conclusion: z.string().nullable(),
+  app: z.looseObject({ slug: z.string() }).nullish() })
+const StatusSchema = z.looseObject({ context: z.string(), state: z.string() })
+/** A commit's check runs, and its commit statuses newest first, as GitHub lists them. */
+export interface CommitChecks { runs: z.infer<typeof CheckRunSchema>[]; statuses: z.infer<typeof StatusSchema>[] }
 const MergeSchema = z.looseObject({ sha: z.string().nullish() })
 const IssueStateSchema = z.looseObject({ state: z.string(), pull_request: z.unknown().optional() })
 /** Review associations of accounts with write access, whose approval counts. */
@@ -68,20 +76,40 @@ export function needsReview(reviewer: string, requested: readonly string[], revi
   return decision?.state !== 'APPROVED'
 }
 
+/** Reads a commit's check runs and commit statuses. */
+export async function readChecks(commands: Commands, head: string, tally?: Tally): Promise<CommitChecks> {
+  const pages = await commands.api(z.array(z.looseObject({ check_runs: z.array(z.unknown()) })), `commits/${head}/check-runs?per_page=100`,
+    '--paginate', '--slurp')
+  return { runs: validItems(CheckRunSchema, pages.flatMap(page => page.check_runs), tally),
+    statuses: await commands.pages(StatusSchema, `commits/${head}/statuses?per_page=100`, tally) }
+}
 /** Required checks on a commit: those that concluded other than `success`, and those without a verdict yet. */
 export interface Gate { failing: string[]; pending: string[] }
+const skipped = (run: { conclusion: string | null }): boolean => run.conclusion === 'skipped'
 /**
- * Classifies the required checks, by check run name or commit status context, from the latest run of each. A missing check is
- * pending, and so is a skipped one: a check that skips itself on a draft has no verdict until the pull request is ready.
+ * Classifies the required checks. A required check is a check run of `check_app` by that name, and a required status is a commit
+ * status by that context: a same-named run of another App, or a same-named status, does not count. Each counts by its latest
+ * run, except that a skipped run never replaces one that ran, since a run started while the pull request was a draft can finish
+ * after the run of its ready state. A missing check is pending, and so is a skipped one: a check that skips itself on a draft has
+ * no verdict until the pull request is ready.
  */
-export function gateOf(snapshot: CiSnapshot, required: readonly string[]): Gate {
+export function gateOf(checks: CommitChecks, merge: Pick<NonNullable<Flow['merge']>, 'require_checks' | 'require_statuses' | 'check_app'>): Gate {
   const gate: Gate = { failing: [], pending: [] }
-  for (const name of required) {
-    const check = snapshot.checks.find(item => item.name === name)
-    const status = snapshot.statuses.find(item => item.context === name)
-    const verdict = check ? (check.status !== 'completed' || check.conclusion === 'skipped' ? 'pending' : check.conclusion === 'success' ? 'success' : 'failing')
-      : status ? (status.state === 'pending' ? 'pending' : status.state === 'success' ? 'success' : 'failing') : 'pending'
+  const latest = new Map<string, CommitChecks['runs'][number]>()
+  for (const run of checks.runs) {
+    if (run.app?.slug !== merge.check_app || !merge.require_checks.includes(run.name)) continue
+    const kept = latest.get(run.name)
+    if (!kept || (skipped(run) === skipped(kept) ? kept.id < run.id : skipped(kept))) latest.set(run.name, run)
+  }
+  for (const name of merge.require_checks) {
+    const run = latest.get(name)
+    const verdict = !run || run.status !== 'completed' || skipped(run) ? 'pending' : run.conclusion === 'success' ? 'success' : 'failing'
     if (verdict !== 'success') gate[verdict].push(name)
+  }
+  for (const context of merge.require_statuses) {
+    const status = checks.statuses.find(item => item.context === context)
+    const verdict = !status || status.state === 'pending' ? 'pending' : status.state === 'success' ? 'success' : 'failing'
+    if (verdict !== 'success') gate[verdict].push(context)
   }
   return gate
 }
@@ -125,12 +153,34 @@ export function closingIssues(body: string | null | undefined, repository: strin
   return [...numbers]
 }
 
-/** The evidence areas a pull request is labelled with when its body shows no image and no `N/A — no user-visible change`. */
-export function missingEvidence(pr: Pick<OpenPull, 'labels' | 'body'>, areas: readonly string[]): string[] {
-  const labelled = areas.filter(area => pr.labels.some(label => label.name === area))
-  const body = pr.body ?? ''
-  if (!labelled.length || /!\[[^\]]*\]\([^)]+\)|<img\b/i.test(body) || /N\/A\s+[—-]+\s+no user-visible change/i.test(body)) return []
-  return labelled
+/** The lines under `heading` up to the next `## ` heading, without HTML comments, or undefined when the body has no such heading. */
+function section(body: string, heading: string): string | undefined {
+  const lines = body.replace(/<!--[\s\S]*?-->/g, '').split(/\r?\n/)
+  const start = lines.findIndex(line => line.trim() === heading)
+  if (start < 0) return undefined
+  const rest = lines.slice(start + 1)
+  const end = rest.findIndex(line => /^## /.test(line))
+  return (end < 0 ? rest : rest.slice(0, end)).join('\n')
+}
+/**
+ * The notice for a pull request labelled with an evidence area whose evidence section, under `heading`, shows no image and does
+ * not start a line with `N/A — no user-visible change`; undefined when it needs none. Images elsewhere in the body do not count.
+ */
+export function missingEvidence(pr: Pick<OpenPull, 'labels' | 'body'>, evidence: NonNullable<Flow['evidence']>): string | undefined {
+  const areas = evidence.areas.filter(area => pr.labels.some(label => label.name === area))
+  const found = section(pr.body ?? '', evidence.heading)
+  if (!areas.length || found !== undefined && (/^\s*N\/A\s+—\s+no user-visible change\b/m.test(found) || /!\[[^\]]*\]\([^)]+\)|<img\b/i.test(found))) return undefined
+  const where = found === undefined ? `has no \`${evidence.heading}\` section` : `has no image in its \`${evidence.heading}\` section`
+  return `This pull request carries ${areas.map(area => `\`${area}\``).join(' and ')} but its description ${where}. Add before and after `
+    + 'screenshots from a packaged build there, or state `N/A — no user-visible change` with a reason.'
+}
+/**
+ * The files of a pull request that alter CI or the workflow declaration, by their new or previous path. Only the paths are
+ * read: the file list with its patches can outgrow the command's output buffer.
+ */
+export async function guardedFiles(commands: Commands, number: number): Promise<string[]> {
+  const paths = await commands.api(`pulls/${number}/files?per_page=100`, '--paginate', '--jq', '.[] | .filename, (.previous_filename // empty)')
+  return [...new Set(paths.split('\n').filter(GUARDED))]
 }
 
 /**
@@ -149,11 +199,8 @@ export async function runFlow(ctx: SourceContext, commands: Commands, flow: Flow
     if (pr.draft) continue
     const reviews = await commands.pages(CommentSchema, `pulls/${pr.number}/reviews?per_page=100`, tally)
     if (flow.review) await route(ctx, commands, pr, reviews, flow.review.reviewers)
-    if (flow.evidence) {
-      const areas = missingEvidence(pr, flow.evidence.areas)
-      if (areas.length) notice(ctx, pr, 'evidence', `This pull request carries ${areas.map(area => `\`${area}\``).join(' and ')} but its description `
-        + 'shows no screenshot. Add before and after screenshots from a packaged build, or state `N/A — no user-visible change` with a reason.')
-    }
+    const evidence = flow.evidence && missingEvidence(pr, flow.evidence)
+    if (evidence) notice(ctx, pr, 'evidence', evidence)
     if (flow.merge) await gateAndMerge(ctx, commands, pr, reviews, flow.merge, tally)
   }
 }
@@ -179,13 +226,22 @@ async function gateAndMerge(ctx: SourceContext, commands: Commands, listed: Open
   // Checks are read only once an approval covers the head and nobody requests changes, which keeps a round's reads few.
   const reviewed = mergeDecision(listed, reviews, { failing: [], pending: [] })
   if (reviewed.refuse.length || reviewed.wait.some(reason => reason.startsWith('no approval'))) return
-  const gate = gateOf(await pullChecks(commands, listed.head.sha, tally), merge.require_checks)
+  const gate = gateOf(await readChecks(commands, listed.head.sha, tally), merge)
   if (gate.failing.length) {
     notice(ctx, listed, 'failing', `Approved, but not merging ${listed.head.sha.slice(0, 7)} while these required checks fail on it: `
       + `${gate.failing.join(', ')}. An approval does not override them. Push a fix, or re-run a check that failed for an unrelated reason.`)
     return
   }
   if (gate.pending.length) return
+  // A change to CI or to this declaration could loosen the gate that merges it, whatever the token may push.
+  if (!merge.allow_workflow_changes) {
+    const guarded = await guardedFiles(commands, listed.number)
+    if (guarded.length) {
+      notice(ctx, listed, 'guarded', `Approved, but not merging ${listed.head.sha.slice(0, 7)}: it changes CI or the workflow declaration `
+        + `(${guarded.map(path => `\`${path}\``).join(', ')}), so a person merges it.`)
+      return
+    }
+  }
   // Only a single pull request's read reports mergeability.
   const pr = { ...listed, ...await commands.api(OpenPullSchema, `pulls/${listed.number}`) }
   if (pr.head.sha !== listed.head.sha) return
