@@ -192,6 +192,8 @@ async function controllerHarness(state: string, local: LocalDesktop = {}): Promi
 async function peerHarness(options: {
   stateDir: string
   port?: number
+  /** Answer the controller's WebSocket pings; false simulates a deployment whose network path vanished. */
+  autoPong?: boolean
   onHttp?: (envelope: RpcEnvelope) => PeerReply | Promise<PeerReply>
   onStream?: (
     request: StreamRequest,
@@ -209,7 +211,7 @@ async function peerHarness(options: {
   const calls: RpcEnvelope[] = []
   const streamRequests: StreamRequest[] = []
   const uplinks: unknown[] = []
-  const mux = new WebSocketServer({ noServer: true })
+  const mux = new WebSocketServer({ noServer: true, autoPong: options.autoPong ?? true })
   cleanup.push(() => new Promise<void>(resolve => mux.close(() => resolve())))
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1')
@@ -2064,9 +2066,12 @@ it('adds a deployment that starts after the Workspace, control, and event stream
   await nativeCall(controller, '$events/result', {
     args: [{ clientId: controllerClientId, eventId: nativeEventId('sglang', 'sglang-approval'), outcome: { kind: 'next' } }],
   })
-  expect(sglang.calls.map(call => call.payload)).toEqual([{
-    args: [{ clientId: 'sglang-event-client', eventId: 'sglang-approval', outcome: { kind: 'next' } }],
-  }])
+  // The late deployment's Sessions are listed for announcement, since the client listed before it was reachable.
+  // The two requests travel on separate HTTP connections, so their arrival order is not asserted.
+  expect(sglang.calls.map(call => [call.method, call.payload]).sort()).toEqual([
+    ['$events/result', { args: [{ clientId: 'sglang-event-client', eventId: 'sglang-approval', outcome: { kind: 'next' } }] }],
+    ['session/list', { args: {} }],
+  ])
 })
 
 it('resubscribes a restarted deployment and replaces its Workspaces', async () => {
@@ -2118,6 +2123,84 @@ it('resubscribes a restarted deployment and replaces its Workspaces', async () =
       value: { items: [{ workspaceId: nativeWorkspaceId('sglang', 'after'), title: 'onenexus-team/sglang · After restart' }] },
     },
   })
+})
+
+it.each([
+  { answered: true, opens: 1 },
+  { answered: false, opens: 2 },
+])('reopens an upstream stream only when its deployment misses a ping (pong answered: $answered)', async ({ answered, opens }) => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-liveness-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  const sglang = await peerHarness({
+    stateDir: join(state, 'sglang'),
+    autoPong: answered,
+    onStream(request, send) {
+      if (request.endpoint === 'session/control') send({ type: 'baseline', value: { projections: {} } })
+    },
+  })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1,
+    controlScript: '/usr/bin/true',
+    logDir: state,
+    deployments: [{ id: 'sglang', profile: 'superagent-sglang', repository: 'onenexus-team/sglang',
+      url: sglang.url, stateDir: join(state, 'sglang'), workspace: '/tmp/sglang' }],
+  }))
+  const controller = await controllerHarness(state)
+  const { socket, next } = await openMux(controller)
+  socket.send(JSON.stringify({ type: 'open', streamId: 'control', endpoint: 'session/control', payload: { args: [] } }))
+  expect(await next()).toMatchObject({ value: { type: 'baseline' } })
+
+  // The first tick sends a ping; the second finds it unanswered or answered.
+  await vi.advanceTimersByTimeAsync(15_000)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await vi.advanceTimersByTimeAsync(15_000)
+  // A terminated stream reopens after the first retry delay.
+  await new Promise(resolve => setTimeout(resolve, 1_500))
+  expect(sglang.streamRequests.filter(request => request.endpoint === 'session/control')).toHaveLength(opens)
+})
+
+it('announces the Sessions of a deployment whose event stream reopened', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-events-reopen-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const eventStream = (clientId: string) => (request: StreamRequest, send: (value: unknown) => void): void => {
+    if (request.endpoint === '$events') send({ type: 'ready', clientId, host: { home: '/Users/alice' } })
+  }
+  const before = await peerHarness({ stateDir: join(state, 'sglang'), onStream: eventStream('before-client') })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1,
+    controlScript: '/usr/bin/true',
+    logDir: state,
+    deployments: [{ id: 'sglang', profile: 'superagent-sglang', repository: 'onenexus-team/sglang',
+      url: before.url, stateDir: join(state, 'sglang'), workspace: '/tmp/sglang' }],
+  }))
+  const controller = await controllerHarness(state)
+  const events = await openMux(controller)
+  events.socket.send(JSON.stringify({ type: 'open', streamId: 'events', endpoint: '$events', payload: { args: {} } }))
+  expect(await events.next()).toMatchObject({ value: { type: 'ready' } })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(before.calls).toEqual([])
+
+  // A Session created while the event stream is down produces no event; the reopened stream announces it.
+  await before.stop()
+  const after = await peerHarness({
+    stateDir: join(state, 'sglang'),
+    port: Number(new URL(before.url).port),
+    onHttp: envelope => envelope.method === 'session/list'
+      ? { ok: true, value: { items: [{ sessionId: 'created-while-down', agentAvailable: false, updatedAt: 1, running: false, blank: false }] } }
+      : { ok: true },
+    onStream: eventStream('after-client'),
+  })
+
+  expect(await events.next()).toMatchObject({
+    value: {
+      type: 'emit',
+      event: 'api-session/added',
+      args: [{ sessionId: nativeSessionId('sglang', 'created-while-down') }],
+    },
+  })
+  expect(after.calls.map(call => call.method)).toEqual(['session/list'])
 })
 
 it('routes interactive terminal streams and their uplink frames to the Session owner', async () => {

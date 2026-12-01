@@ -47,6 +47,8 @@ const SESSION_SEARCH_RESULT_LIMIT = 20
 const PEER_REQUEST_TIMEOUT_MS = 10_000
 const STREAM_BASELINE_TIMEOUT_MS = 2_000
 const UPSTREAM_OPEN_TIMEOUT_MS = 10_000
+/** An open upstream stream is pinged at this interval and terminated when a ping gets no pong before the next one. */
+const UPSTREAM_PING_INTERVAL_MS = 15_000
 /** First delay before an aggregate stream reopens a deployment that dropped or never answered; it doubles to the maximum. */
 const PEER_RETRY_INITIAL_MS = 1_000
 const PEER_RETRY_MAX_MS = 10_000
@@ -711,9 +713,26 @@ function openUpstreamStream(
     failure({ code: 'gateway/service-unavailable', message: `${peerLabel(target)} Remote stream did not open`, details: {} })
     socket.terminate()
   }, UPSTREAM_OPEN_TIMEOUT_MS)
+  // A socket whose network path vanished stays open without an error or close event; a missed pong terminates it,
+  // and the resulting close reports a carrier loss.
+  let pingTimer: ReturnType<typeof setInterval> | undefined
+  let alive = true
+  const stopTimers = (): void => {
+    clearTimeout(openTimer)
+    clearInterval(pingTimer)
+  }
+  socket.on('pong', () => { alive = true })
   socket.on('open', () => {
     opened = true
     clearTimeout(openTimer)
+    pingTimer = setInterval(() => {
+      if (!alive) {
+        socket.terminate()
+        return
+      }
+      alive = false
+      socket.ping()
+    }, UPSTREAM_PING_INTERVAL_MS)
     options.onReady?.()
     socket.send(JSON.stringify({ type: 'open', streamId, endpoint, payload }))
     for (const item of pending.splice(0)) socket.send(JSON.stringify({ streamId, ...item }))
@@ -744,11 +763,11 @@ function openUpstreamStream(
     }
   })
   socket.on('error', () => {
-    clearTimeout(openTimer)
+    stopTimers()
     if (!closed) carrierLoss({ code: 'gateway/internal', message: `${peerLabel(target)} Remote stream failed`, details: {} })
   })
   socket.on('close', () => {
-    clearTimeout(openTimer)
+    stopTimers()
     if (!closed) carrierLoss({ code: 'gateway/internal', message: `${peerLabel(target)} Remote stream closed`, details: {} })
   })
   return {
@@ -766,7 +785,7 @@ function openUpstreamStream(
     close() {
       if (closed) return
       closed = true
-      clearTimeout(openTimer)
+      stopTimers()
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'cancel', streamId }))
       socket.close()
       finish()
@@ -1210,16 +1229,31 @@ function aggregateEventsStream(
     }
   }
 
+  // The client lists Sessions only when its own event stream opens. Sessions a deployment created while its event
+  // stream was down produced no `api-session/added`, so they are announced from a fresh list once the stream is back.
+  async function announceSessions(target: FleetNativeTarget): Promise<void> {
+    let list: unknown
+    try {
+      list = peerSessionListValue(await nativePeerRpc(target, 'session/list', {}), target)
+    } catch (error) {
+      warn(`Session list for ${peerLabel(target)} after its event stream reopened failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`)
+      return
+    }
+    if (closed || !isRecord(list) || !Array.isArray(list.items)) return
+    for (const item of list.items) sendMuxItem(client, streamId, { type: 'emit', event: 'api-session/added', args: [item] })
+  }
+
   for (const target of targets) {
     handles.push(followPeer(target, '$events', {
       onItem(value) {
         if (!isRecord(value) || typeof value.type !== 'string') return
         if (value.type === 'ready') {
-          ended.delete(target.id)
+          const recovered = ended.delete(target.id)
           if (typeof value.clientId === 'string') {
             localClientIds.set(target.id, value.clientId)
             bindEventClient(state, target.id, controllerClientId, value.clientId)
           }
+          if (recovered) void announceSessions(target)
           return
         }
         if (value.type === 'emit') {
