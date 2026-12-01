@@ -1234,7 +1234,7 @@ function aggregateEventsStream(
   async function announceSessions(target: FleetNativeTarget): Promise<void> {
     let list: unknown
     try {
-      list = peerSessionListValue(await nativePeerRpc(target, 'session/list', {}), target)
+      list = withoutDeploymentSessions(target, peerSessionListValue(await nativePeerRpc(target, 'session/list', {}), target), targets)
     } catch (error) {
       warn(`Session list for ${peerLabel(target)} after its event stream reopened failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`)
       return

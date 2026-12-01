@@ -74,7 +74,7 @@ function provisionFleet(state: string): void {
 
 type LocalDesktop = {
   onHttp?: (envelope: RpcEnvelope) => PeerReply | Promise<PeerReply>
-  onStream?: (request: StreamRequest, send: (value: unknown) => void) => void | Promise<void>
+  onStream?: (request: StreamRequest, send: (value: unknown) => void, end: () => void) => void | Promise<void>
 }
 
 /** A controller profile whose own Desktop API answers through `local`, as the Desktop Host does behind the controller. */
@@ -171,7 +171,10 @@ async function controllerHarness(state: string, local: LocalDesktop = {}): Promi
               client.send(JSON.stringify({ type: 'item', streamId: open.streamId, value }))
             }
           }
-          void (local.onStream ?? emptyDesktopStream)(open, send)
+          const end = (): void => {
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: 'end', streamId: open.streamId }))
+          }
+          void (local.onStream ?? emptyDesktopStream)(open, send, end)
         })
       })
       return
@@ -2201,6 +2204,45 @@ it('announces the Sessions of a deployment whose event stream reopened', async (
     },
   })
   expect(after.calls.map(call => call.method)).toEqual(['session/list'])
+})
+
+it('keeps Desktop-profile copies of deployment Sessions hidden when the Desktop event stream reopens', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-local-reopen-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const deploymentState = join(state, 'sglang')
+  const sglang = await peerHarness({ stateDir: deploymentState })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1,
+    controlScript: '/usr/bin/true',
+    logDir: state,
+    deployments: [{ id: 'sglang', profile: 'superagent-sglang', repository: 'onenexus-team/sglang', url: sglang.url,
+      stateDir: deploymentState, workspace: '/tmp/sglang' }],
+  }))
+  let localOpens = 0
+  const controller = await controllerHarness(state, {
+    onHttp: envelope => ({
+      ok: true,
+      value: envelope.method === 'session/list'
+        ? { items: [
+          { sessionId: 'worker', updatedAt: 1, running: false, blank: false, cwd: join(deploymentState, 'work', 'sync') },
+          { sessionId: 'perfrsi', updatedAt: 2, running: false, blank: false, cwd: '/tmp/perf' },
+        ] }
+        : null,
+    }),
+    onStream(request, send, end) {
+      if (request.endpoint !== '$events') return
+      send({ type: 'ready', clientId: `desktop-event-client-${++localOpens}`, host: { home: '/Users/alice' } })
+      if (localOpens === 1) end()
+    },
+  })
+  const events = await openMux(controller)
+  events.socket.send(JSON.stringify({ type: 'open', streamId: 'events', endpoint: '$events', payload: { args: {} } }))
+  expect(await events.next()).toMatchObject({ value: { type: 'ready' } })
+
+  // Announcements follow list order, so an unfiltered list would announce the hidden `worker` copy first.
+  expect(await events.next()).toMatchObject({
+    value: { type: 'emit', event: 'api-session/added', args: [{ sessionId: nativeSessionId('desktop.local', 'perfrsi') }] },
+  })
 })
 
 it('routes interactive terminal streams and their uplink frames to the Session owner', async () => {
