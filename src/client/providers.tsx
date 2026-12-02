@@ -8,6 +8,7 @@ import { settingsRoute } from './route.ts'
 import { Field, Fields } from './settings-kit.tsx'
 import { errorText } from './text.ts'
 import { ConfirmButton, Hint, LoadState } from './widgets.tsx'
+import { UsabilityTag, heldBy, type Hold } from './limits.tsx'
 
 type ProviderControl = ApiResponse<'GET fleet/:id/providers'>
 type Provider = ProviderControl['providers'][number]
@@ -63,16 +64,24 @@ const providerDraft = (provider?: Provider): ProviderDraft => provider ? {
 type AnthropicAccount = ApiResponse<'GET gateway/model-proxy'>['anthropicAccounts'][number]
 const accountTone = (state: AnthropicAccount['state']) => state === 'connected' ? 'success' : state === 'auth-expired' ? 'danger' : 'quiet'
 
-/** Anthropic subscription accounts in the model proxy pool, each removable after confirmation. */
-export function AnthropicAccounts({ accounts, onRemoved }: { accounts: AnthropicAccount[]; onRemoved: () => Promise<unknown> }) {
+/**
+ * Anthropic subscription accounts in the model proxy pool, each removable after confirmation. Each shows its credential state
+ * and whether it can be used; `behind` names the accounts the deployment's route for the provider runs through, whose hold
+ * is the reason none of them can be.
+ */
+export function AnthropicAccounts({ accounts, onRemoved, holds = [], behind = [] }: { accounts: AnthropicAccount[]
+  onRemoved: () => Promise<unknown>; holds?: Hold[]; behind?: string[] }) {
   const { t, call, notify } = usePanel()
   if (accounts.length === 0) return null
   // The tag only distinguishes accounts while some still serve the shared pool.
   const pooled = accounts.some(account => account.sharedPool)
+  // A hold on any account the shared pool runs through keeps every account that reaches it back.
+  const whole = heldBy(holds, behind)
   return <ul className="dt-access-accounts" aria-label={t('accessAnthropicAccounts')}>
     {accounts.map(account => <li key={account.id}>
       <span>{account.name}</span>
       <Tag tone={accountTone(account.state)}>{account.state}</Tag>
+      <UsabilityTag hold={heldBy(holds, [account.id]) ?? (account.sharedPool || behind.includes(account.id) ? whole : undefined)} />
       {pooled && !account.sharedPool && <Tag tone="warning">{t('accessAnthropicNotShared')}</Tag>}
       {account.prefixError && <Tag tone="danger" title={account.prefixError}>{t('accessAnthropicNoPrefix')}</Tag>}
       <ConfirmButton icon="trash" label={t('accessAnthropicRemove')} title={t('accessAnthropicRemoveTitle')}

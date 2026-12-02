@@ -24,13 +24,15 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 describe('worker shims', () => {
   it('run a wrapper that calls `gh` by name without reaching the shim again, and keep the caller\'s other PATH entries', async () => {
-    program(join(dir, 'real', 'gh'), 'echo "{\\"login\\":\\"agent-bot\\",\\"config\\":\\"$GH_CONFIG_DIR\\",\\"path\\":\\"$PATH\\"}"')
+    // A real `gh` prints a progress line first for `--include`, which the wrapper keeps out of the JSON answer.
+    program(join(dir, 'real', 'gh'), 'echo "console.log(1)" >&2\necho "{\\"login\\":\\"agent-bot\\",\\"config\\":\\"$GH_CONFIG_DIR\\",\\"path\\":\\"$PATH\\"}"')
     const wrapper = program(join(dir, 'gh-agent'), `GH_CONFIG_DIR=${dir}/agent-config exec gh "$@"`)
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
     const bin = workerBin(dir)
     const path = [bin, join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':')
+    // The read is wrapped, which leaves `gh`'s progress line and the JSON answer as they are.
     const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: path }, timeout: 10_000 })
-    expect(JSON.parse(stdout)).toEqual({ login: 'agent-bot', config: `${dir}/agent-config`, path: [join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':') })
+    expect(JSON.parse(stdout.slice(stdout.indexOf('{')))).toEqual({ login: 'agent-bot', config: `${dir}/agent-config`, path: [join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':') })
   })
   it('strip the shim directory from PATH under another spelling, and fail instead of running again when PATH still reaches it', async () => {
     program(join(dir, 'real', 'gh'), 'echo real')
@@ -54,14 +56,19 @@ describe('worker shims', () => {
     await expect(exec(join(bin, 'personal-gh'), [])).rejects.toMatchObject({ code: 1, stderr: 'personal-gh is blocked in this installation; use gh, which acts as agent-bot.\n' })
   })
   it('keep `gh` and `lark-cli` working, and shim no `git`, when the blocked commands name the commands workers need', async () => {
-    const gh = program(join(dir, 'gh-agent'), 'echo gh "$@"'), lark = program(join(dir, 'lark-bot'), 'echo lark "$@"')
+    // The fake `gh` prints what it got on stdout, which a read's wrapper keeps and an echo of the request would repeat.
+    const gh = program(join(dir, 'gh-agent'), 'echo gh "$@" 1>&2; echo gh "$@"'), lark = program(join(dir, 'lark-bot'), 'echo lark "$@"')
     const base = testDeployment()
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...base.github, cli: gh }, feishu: { ...base.feishu!, cli: lark } }), ['gh', 'git', 'lark-cli'])
     const bin = workerBin(dir)
-    expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
+    // A GitHub read through `gh api` asks for its headers too; other calls run as they are.
+    expect((await exec(join(bin, 'gh'), ['api', 'user'])).stdout).toBe('gh api user\n')
+    expect((await exec(join(bin, 'gh'), ['pr', 'view', '7'])).stdout).toBe('gh pr view 7\n')
+    expect((await exec(join(bin, 'lark-cli'), ['im'])).stdout).toBe('lark im\n')
     expect(readdirSync(bin)).not.toContain('git')
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
+    // A write, which stderr leaves out of the arguments the body checker prints.
     const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
     const run = async (...args: string[]) => (await exec(join(workerBin(dir), 'gh'), args)).stdout.split('|').slice(0, -1)
@@ -110,7 +117,7 @@ describe('worker shims', () => {
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
@@ -127,7 +134,7 @@ describe('worker shims', () => {
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
     legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
   })
 })

@@ -1,0 +1,310 @@
+/** Model-route and GitHub-token holds: a failing shared limit pauses the work that needs it until the route works again. */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Settings } from '../policy.ts'
+import type { Health } from '../sources/host.ts'
+import type { HealthEntry } from '../infra/health.ts'
+import { KV } from '../kv.ts'
+import type { Store } from './store.ts'
+
+const now = (): string => new Date().toISOString()
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+
+/** A model route as the settings name it: a provider and a model, with the credential the provider's profile uses. */
+export interface RouteIdentity { provider: string; model: string; credential?: string }
+/**
+ * A model route or GitHub token whose latest call failed a shared limit. `key` makes it unique and names the credential
+ * reference, never its secret; `label` is what the panel shows.
+ */
+export interface Hold {
+  kind: 'model' | 'github'
+  key: string
+  label: string
+  provider: string
+  /** The model the call failed on (a GitHub login for a token); empty when the provider failed as a whole, as for a credential. */
+  model: string
+  /** The error, one line, without a secret. */
+  error: string
+  /** When the route first failed in this run of failures, or when its latest probe failed. */
+  at: string
+  /** The latest failed probe of the route, which schedules the next. */
+  probedAt?: string
+  /** The earliest the provider said the route might work again, from `Retry-After`, a cooldown or `x-ratelimit-reset`. */
+  resetAt?: string
+  /** Failed probes so far; the next runs `min(PROBE_FIRST_MS * 2 ** probes, PROBE_MAX_MS)` after `probedAt ?? at`. */
+  probes: number
+}
+/** A GitHub token's budget, as its rate-limit headers state it. */
+export interface Budget { remaining: number; limit: number; resetAt?: string; at: string }
+/** First probe delay, its ceiling, and the part of a GitHub budget kept for queued writes, which reads never spend. */
+export const PROBE_FIRST_MS = 2 * 60_000, PROBE_MAX_MS = 15 * 60_000, GITHUB_RESERVE = 200
+/** What a probe asks the main Session: a spare turn, so it shows whether the route works without touching a ticket. */
+export const PROBE_TEXT = 'Spare turn for dsh-superagent: it checks that the model route the settings name works after a failing '
+  + 'call. Take no action and record no work; end the turn at once.'
+
+/** When the next probe of a held route runs: on backoff from the last failure, or at a stated reset if that is later. */
+export function nextProbe(hold: Pick<Hold, 'at' | 'probedAt' | 'resetAt' | 'probes'>, first = PROBE_FIRST_MS, max = PROBE_MAX_MS): string {
+  const last = Date.parse(hold.probedAt ?? hold.at), delay = Math.min(first * 2 ** hold.probes, max)
+  const reset = hold.resetAt ? Date.parse(hold.resetAt) : NaN
+  // The stated reset time never keeps a hold alive: it only adds one probe at that moment.
+  return new Date(Number.isFinite(reset) && reset > last + delay ? reset : last + delay).toISOString()
+}
+/** True when a budget is down to the reserve kept for queued writes and, by the time GitHub stated, is not reset yet. */
+export function readPaused(budget: Budget | undefined, at = now()): boolean {
+  if (!budget || budget.remaining >= GITHUB_RESERVE) return false
+  return !budget.resetAt || new Date(budget.resetAt).toISOString() > at
+}
+/** True when `error` is a rejection for a spent shared limit: HTTP 429 or 401, a rate limit, a cooldown or an exhausted quota. */
+export function limited(error: unknown): boolean {
+  const failure = record(error) ? error : {}
+  if (typeof failure.status === 'number' && (failure.status === 429 || failure.status === 401)) return true
+  if (typeof failure.code === 'string' && /RATE_LIMIT|COOLDOWN|QUOTA|AUTH|CREDENTIAL/i.test(failure.code)) return true
+  const text = error instanceof Error ? `${error.name} ${error.message}` : record(error) && typeof error.message === 'string' ? error.message : String(error)
+  return /\b429\b|rate[ _-]?limit|cooldown|quota|too many requests/i.test(text)
+}
+/** The soonest future time `error` or its causes state for a route: `Retry-After`, a cooldown, or a numeric reset time. */
+export function statedReset(error: unknown, at: number): string | undefined {
+  const times: number[] = []
+  for (let item: unknown = error, depth = 0; item !== undefined && item !== null && depth < 5; depth++) {
+    const failure = record(item) ? item : {}
+    const after = failure.providerRetryAfterMs
+    if (typeof after === 'number' && after > 0) times.push(at + after)
+    const retryAfter = typeof failure.retryAfter === 'string' && /^\d+(?:\.\d+)?$/.test(failure.retryAfter.trim())
+      ? Number(failure.retryAfter) : failure.retryAfter
+    if (typeof retryAfter === 'number' && retryAfter > 0) times.push(at + retryAfter * 1000)
+    for (const value of [failure.cooldownEndsAt, failure.cooldownUntil, failure.resetAt, failure.resetsAt]) {
+      const time = typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN
+      if (Number.isFinite(time)) times.push(time < 1e12 ? time * 1000 : time)
+    }
+    item = failure.cause
+  }
+  const latest = Math.max(...times)
+  return Number.isFinite(latest) && latest > at ? new Date(latest).toISOString() : undefined
+}
+/** The budget a GitHub response states in its headers (lowercase names), or undefined when it states no remaining count. */
+export function budgetOf(headers: Record<string, string | undefined>, at = now()): Budget | undefined {
+  const remaining = Number(headers['x-ratelimit-remaining']), limit = Number(headers['x-ratelimit-limit']), reset = Number(headers['x-ratelimit-reset'])
+  if (headers['x-ratelimit-remaining'] === undefined || !Number.isInteger(remaining) || remaining < 0) return undefined
+  return { remaining, limit: Number.isInteger(limit) && limit > 0 ? limit : 0,
+    ...Number.isInteger(reset) && reset > 0 ? { resetAt: new Date(reset * 1000).toISOString() } : {}, at }
+}
+
+/** Host dependencies used by `LimitHolds`. */
+export interface LimitHoldsHost {
+  readonly store: Pick<Store, 'get' | 'set' | 'settings'>
+  /** The `limits` health entry, which reports the held routes and tokens. */
+  readonly health: HealthEntry
+  /** DSH Cordis context: one warning per held route. */
+  readonly context: Context
+  readonly lifetime: AbortSignal
+  closing(): boolean
+  /** Prompts the main Session for a model route probe; a failed prompt is a failed probe. */
+  probe(text: string): Promise<void>
+  /** The open tickets that wait under a hold, each with the role whose next turn a hold keeps back. */
+  waiting(): { ticketId: string; role: 'executor' | 'eval' }[]
+  /** Starts a ticket that waited under a hold again, on whatever route the settings name now. */
+  resumed(ticketId: string, role: 'executor' | 'eval'): void
+}
+
+/**
+ * Keeps the stored record of model routes and GitHub tokens whose latest call failed a shared limit and probes a held route
+ * on its backoff, at a stated reset and when a person resumes it. A hold ends on whichever comes first: a probe that works,
+ * a settings change that names another provider or model for the route, or a person's Resume now, which lifts every hold.
+ * Once it ends, the tickets that waited on the route go on by themselves, on whatever route the settings name then.
+ */
+export class LimitHolds {
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** GitHub token budgets, which every response updates; a token linked again starts a new budget. */
+  private readonly budgets = new Map<string, Budget>()
+  /** Whether a model route probe runs, so the one main Session runs one at a time. */
+  private probing = false
+  /** The tickets a hold's end started again, which a person's Resume now reports. */
+  private lastStarted: string[] = []
+  private disposed = false
+  constructor(private readonly host: LimitHoldsHost) {
+    host.lifetime.addEventListener('abort', () => { this.disposed = true; this.stop() }, { once: true })
+  }
+  /** Every hold, oldest first. */
+  list(): Hold[] { return (this.host.store.get(KV.limits.holds) ?? []).slice().sort((a, b) => a.at.localeCompare(b.at)) }
+  /** The hold on `provider`'s route to `model`. */
+  modelHold(provider: string, model?: string): Hold | undefined {
+    return this.list().find(hold => hold.kind === 'model' && hold.provider === provider
+      // A provider that failed as a whole, such as after a credential change, holds every model behind it.
+      && (hold.model === '' || hold.model === model))
+  }
+  /** The hold on the GitHub token of `login`. */
+  githubHold(login: string | undefined): Hold | undefined {
+    return login ? this.list().find(hold => hold.kind === 'github' && hold.model === login) : undefined
+  }
+  /** Whether GitHub reads pause: the token is held, or its budget is down to the reserve kept for the queued writes. */
+  githubWaiting(login: string | undefined): boolean {
+    return !!this.githubHold(login) || readPaused(login === undefined ? undefined : this.budgets.get(login))
+  }
+  /**
+   * Whether an Executor turn must wait. Without a configured route, the deployment runs no worker on a held route of its own,
+   * so every hold keeps it back; a configured route waits for its own hold alone.
+   */
+  executorWaiting(): boolean {
+    const route = this.host.store.settings().executor.model
+    return route ? !!this.modelHold(route.provider, route.model) : this.list().some(hold => hold.kind === 'model')
+  }
+  /** The GitHub budget this process knows for `login`. */
+  budget(login: string): Budget | undefined { return this.budgets.get(login) }
+  /**
+   * Records a failed call on a model route and holds it. `route.provider` is the provider, or a `provider/model` as a failure
+   * names it; a failure of the credential behind the provider holds every model it serves.
+   */
+  holdModel(route: { provider?: string; model?: string }, error: unknown, at = now(), behind?: string): Hold | undefined {
+    const named = route.provider ?? ''
+    if (!named) return undefined
+    const slash = named.indexOf('/'), provider = slash >= 0 ? named.slice(0, slash) : named
+    const model = error instanceof CredentialFailure ? '' : route.model ?? (slash >= 0 ? named.slice(slash + 1) : '')
+    return this.record({ kind: 'model', key: `model:${provider}:${model || '*'}`, label: `${provider} / ${model || 'all models'}`, provider, model },
+      error, at, behind)
+  }
+  /** Ends a model route's hold once a call on it worked. */
+  clearedModel(provider: string, model?: string): void {
+    const hold = this.modelHold(provider, model)
+    if (hold) this.clear(hold)
+  }
+  /** Records a failed GitHub call on `login`'s token: a secondary rate limit or a 429. */
+  holdGithub(login: string, error: unknown, at = now()): Hold {
+    return this.record({ kind: 'github', key: `github:${login}`, label: `github / @${login}`, provider: 'github', model: login }, error, at)
+  }
+  /** A person's Resume now: lifts every hold, and starts the tickets that waited on one on the route the settings name now. */
+  resumeAll(): { resumed: number; tickets: string[] } {
+    const holds = this.list()
+    if (!holds.length) return { resumed: 0, tickets: [] }
+    this.clear(...holds)
+    return { resumed: holds.length, tickets: this.lastStarted }
+  }
+  /**
+   * A settings save. Switching the deployment's provider, model or the credential behind them ends the holds on the old
+   * route at once, and the tickets that waited on it start again on the route the settings name now.
+   */
+  settingsChanged(settings: Settings): void {
+    // A deployment that names no route leaves its holds to their probes: no settings route can be the one they failed on.
+    const routes = [settings.executor.model, settings.eval.model].filter((route): route is { provider: string; model: string } => !!route)
+    const stale = this.list().filter(hold => !this.named(hold, routes))
+    if (stale.length) this.clear(...stale)
+  }
+  /** Whether the deployment still names the model `hold` failed on, through the same provider behind it. */
+  private named(hold: Hold, routes: readonly { provider: string; model: string }[]): boolean {
+    if (hold.kind !== 'model' || !routes.length) return true
+    // A provider that failed as a whole, such as for its credential, is named by any route through the provider.
+    return routes.some(route => route.provider === hold.provider && (hold.model === '' || hold.model === route.model))
+  }
+  /** After a restart: its probes run again, and its health entry shows the holds it kept. */
+  restore(): void {
+    for (const hold of this.list()) if (hold.kind === 'model') this.schedule(hold)
+    this.report()
+  }
+  /** Reads the GitHub budgets the Source reports: every response it makes updates its token's budget there. */
+  readBudgets(started: number): void {
+    for (const item of this.host.store.get(KV.github.budgets) ?? []) if (item.started === started) this.noteBudget(item.login, item.budget)
+  }
+  /** The budget a GitHub response stated, which every response of the token updates; a token over its budget holds it. */
+  noteBudget(login: string, budget: Budget, started?: number): void {
+    // A budget written down for another token, such as one linked again, is not this token's.
+    if (started !== undefined && this.started !== started) return
+    this.budgets.set(login, budget)
+    const hold = this.githubHold(login)
+    if (hold && !readPaused(budget)) this.clear(hold)
+  }
+  /** The moment the GitHub token in use was linked, which a budget from after that belongs to. */
+  set started(value: number | undefined) { this.linked = value }
+  private linked?: number
+  dispose(): void { this.disposed = true; this.stop() }
+  private stop(): void {
+    for (const timer of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
+  }
+  /** Stores a failed call as a hold; a route already held keeps its first failure and takes the new reset time. */
+  private record(route: Omit<Hold, 'error' | 'at' | 'probes'>, error: unknown, at: string, behind?: string): Hold {
+    const previous = this.list().find(hold => hold.key === route.key)
+    const reset = statedReset(error, Date.parse(at))
+    const hold: Hold = { ...route, ...previous ? { at: previous.at, probes: previous.probes } : { at, probes: 0 }, error: this.shown(error),
+      ...reset === undefined ? {} : { resetAt: reset } }
+    this.put(hold)
+    // One warning per held route, not one per ticket that failed on it.
+    if (!previous) this.host.context.logger.warn('dsh-superagent: %s is held after a failing call: %s', hold.label, hold.error)
+    if (hold.kind === 'model') this.schedule(hold)
+    return hold
+  }
+  private put(hold: Hold): void {
+    if (this.disposed) return
+    this.host.store.set(KV.limits.holds, [...this.list().filter(item => item.key !== hold.key), hold])
+    this.report()
+  }
+  /** Ends holds, and starts the tickets that waited on their routes again, on whatever route the settings name now. */
+  private clear(...holds: Hold[]): void {
+    if (!holds.length || this.disposed) return
+    const gone = new Set(holds.map(hold => hold.key))
+    for (const key of gone) {
+      const timer = this.timers.get(key)
+      if (timer) clearTimeout(timer)
+      this.timers.delete(key)
+    }
+    this.host.store.set(KV.limits.holds, this.list().filter(hold => !gone.has(hold.key)))
+    this.report()
+    const started: string[] = []
+    for (const item of this.host.waiting()) {
+      this.host.resumed(item.ticketId, item.role)
+      started.push(item.ticketId)
+    }
+    this.lastStarted = started
+  }
+  private report(): void {
+    const holds = this.list()
+    const entry: Health = holds.length
+      ? { state: 'paused', detail: holds.map(hold => `${hold.label} is held since ${hold.at}: ${hold.error}`).join('; '),
+        at: holds.at(-1)!.probedAt ?? holds.at(-1)!.at }
+      : { state: 'ready', detail: 'No model route or GitHub token is held' }
+    this.host.health.set(entry)
+  }
+  /** The error a hold keeps: one line, at most 300 characters, with anything that looks like a secret taken out. */
+  private shown(error: unknown): string {
+    const name = error instanceof Error && error.name !== 'Error' ? `${error.name}: ` : ''
+    const shown = `${name}${error instanceof Error ? error.message : String(error)}`.replace(/\s+/g, ' ').trim().slice(0, 300)
+    return error instanceof CredentialFailure ? `The provider credential failed: ${shown}` : shown
+  }
+  /**
+   * Schedules the next probe of a held route on its backoff, and one more at a stated reset beyond it. Each wait is a
+   * timeout the platform holds itself (`PROBE_FIRST_MS`, a documented limit), since a wait of days or of an unstated reset
+   * overflows a timer a test's fake clock sets.
+   */
+  private schedule(hold: Hold): void {
+    const previous = this.timers.get(hold.key)
+    if (previous) clearTimeout(previous)
+    const wait = Math.min(Math.max(PROBE_FIRST_MS, Date.parse(nextProbe(hold)) - Date.now()), PROBE_MAX_MS)
+    const timer = setTimeout(() => { this.timers.delete(hold.key); this.probe(hold.key) }, wait)
+    this.timers.set(hold.key, timer)
+  }
+  /**
+   * Probes a held model route with one spare turn of the main Session, which runs on the deployment's Eval route: a turn that
+   * works shows the route works again, whatever the stated reset time says, and ends the hold. A GitHub token is probed by
+   * the Source's own reads instead, and a failed probe never keeps a hold alive.
+   */
+  private probe(key: string): void {
+    const hold = this.list().find(item => item.key === key)
+    if (!hold || this.disposed || this.host.closing() || hold.kind !== 'model') return
+    // One spare turn at a time: a probe asked for while another runs, or before the Eval route is held, waits for its next one.
+    if (this.probing) { this.schedule({ ...hold, probes: hold.probes + 1, probedAt: now() }); return }
+    this.probing = true
+    this.host.probe(PROBE_TEXT).then(() => {
+      const current = this.list().find(item => item.key === key)
+      if (current) this.clear(current)
+    }, error => {
+      const current = this.list().find(item => item.key === key)
+      if (current) this.failedProbe(current, error)
+    }).then(() => { this.probing = false })
+  }
+  /** Counts a failed probe and schedules the next on the backoff, which a stated reset time only postpones past. */
+  private failedProbe(hold: Hold, error?: unknown): void {
+    const at = now(), reset = error === undefined ? undefined : statedReset(error, Date.parse(at))
+    const next: Hold = { ...hold, probes: hold.probes + 1, probedAt: at, ...reset === undefined ? {} : { resetAt: reset } }
+    this.put(next)
+    this.schedule(next)
+  }
+}
+/** An error for a credential that no longer works, which holds every model behind its provider. */
+export class CredentialFailure extends Error {}

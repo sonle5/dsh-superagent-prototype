@@ -19,6 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
+import { limited as limitFailure, type LimitHolds } from '../app/limit-holds.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -55,15 +56,16 @@ class PrepareFailed extends Error {
   constructor(message: string, readonly cleared: boolean) { super(message) }
 }
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
-  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b',
-  '\\b(?:EMPTY_RESPONSE|MAX_TOKENS|RATE_LIMIT|SERVER|TIMEOUT|TRANSPORT)\\b'].join('|'), 'i')
+  'network error', 'overloaded', '\\b(?:408|500|501|502|503|504)\\b',
+  '\\b(?:EMPTY_RESPONSE|MAX_TOKENS|SERVER|TIMEOUT|TRANSPORT)\\b'].join('|'), 'i')
 /**
- * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
- * connection that was refused, reset, timed out, or could not resolve its host.
+ * True when an error represents a transient network or model-provider failure: an HTTP 408 or 5xx status, or a connection
+ * that was refused, reset, timed out, or could not resolve its host. A spent shared limit, an HTTP 429, a rate limit or a
+ * cooldown, is no passing failure: it holds its route until the route works again (see `LimitHolds`).
  */
 export function transient(error: unknown): boolean {
   const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
+  if (typeof status === 'number') return status === 408 || status >= 500
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
@@ -149,6 +151,8 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /** The model routes and GitHub tokens whose latest call failed a shared limit, which keep the tickets that need them waiting. */
+  readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel'>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -303,6 +307,11 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  /**
+   * The tickets whose worker's turn a spent shared limit cut off, by ticket, with its assignment: each goes on once no hold
+   * keeps its route. Their tickets stay open and claimed, and the silence rule does not count the time they wait.
+   */
+  private readonly held = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /**
@@ -362,11 +371,13 @@ export class DshExecutor implements Executor {
   }
   /** Enqueues a `delivery` effect to steer pending inputs into `ticket`'s running worker session. */
   deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
-  /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
+  /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile, or a hold keeps its route. */
   private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    // A held route would fail the launch's first call anyway: the launch waits, and the hold's end starts it.
+    if (this.host.limits.executorWaiting()) throw new Later('The model route is held after a failing call')
     this.slots.reserve(ticketId, 'launch')
     try {
       await this.launch(ticket, assignment)
@@ -386,6 +397,8 @@ export class DshExecutor implements Executor {
    * stops immediately if the ticket ended or another assignment took over.
    */
   private async deliverQueued(ticketId: string): Promise<void> {
+    // A held route would fail the worker's next step anyway: what waits goes in once the hold ends.
+    if (this.host.limits.executorWaiting()) throw new Later('The model route is held after a failing call')
     // A stop of the worker's background work ends with a cancel, which would drop what is delivered meanwhile.
     await this.stopped(ticketId)
     const first = this.host.store.tickets.get(ticketId)
@@ -617,7 +630,9 @@ export class DshExecutor implements Executor {
       if (this.host.closing() || !ticket || assignment?.id !== assignmentId) return
       // A report before the last delivered Input is stale: the worker took up new work after it.
       const report = assignment.report, stale = !!report && !!assignment.deliveredAt && assignment.deliveredAt >= report.at
+      // Time spent waiting under a hold is not silence: the shared limit, not the worker, keeps the ticket from going on.
       const silent = (!report || report.state === 'progress' || stale) && !ticket.attention && !ticket.undelivered.length
+        && !this.held.has(ticketId) && !this.host.limits.executorWaiting()
       // A turn held for a provider cooldown is not a worker that stopped: it waits for the provider, and the look moves on.
       if (this.running(ticket) || this.cooling.has(assignmentId) || this.resuming.has(assignmentId) || this.stopping.has(ticketId) || !silent) {
         this.watch(ticketId, assignmentId); return
@@ -670,6 +685,9 @@ export class DshExecutor implements Executor {
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
       // A provider-wide cooldown holds the turn in place, under its own bounded backoff, without the ticket hearing of it.
       if (coolingDown(error)) { this.coolUntil(ticket.id, assignment.id, agent, error); return }
+      // Any other spent shared limit holds the route instead of failing the ticket: its turn is cut off, the ticket keeps the
+      // assignment, and it goes on by itself once the hold ends.
+      if (limitFailure(error) && this.onHold(ticket, assignment, agent, error)) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       const passing = transient(error)
       void this.background(Promise.resolve().then(() => {
@@ -717,6 +735,8 @@ export class DshExecutor implements Executor {
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
+        // A worker under a hold has no turn to resume: it goes on once the hold ends.
+        if (this.host.limits.executorWaiting()) this.held.set(ticket.id, running.id)
       }
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
@@ -809,6 +829,34 @@ export class DshExecutor implements Executor {
     }
     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
   }
+  /**
+   * Holds a route after a call failed a spent shared limit: the route is recorded as held, the worker's turn is cut off
+   * without a report, and its ticket keeps its assignment, open and claimed, until the hold ends and the ticket goes on. A
+   * failure that names no provider is no route to hold, so the ticket fails as any other failure does.
+   */
+  private onHold(ticket: Ticket, assignment: Assignment, worker: Agent, error: unknown): boolean {
+    const route = modelRoute(worker)
+    const provider = route.provider ?? (record(error) && typeof error.provider === 'string' ? error.provider : undefined)
+    if (!provider) return false
+    this.held.set(ticket.id, assignment.id)
+    this.host.limits.holdModel({ provider, ...route.provider ? { model: route.model } : {} }, error)
+    // Later, outside the event's own handling, so the cut-off turn's end is seen as a turn that ended, not as a stop.
+    setImmediate(() => { worker.cancel({ kind: 'user' }, { keepInbox: true }) })
+    return true
+  }
+  /** The tickets whose turn a hold cut off, with their assignments, which the next free worker slot resumes. */
+  heldTickets(): { ticketId: string; role: 'executor' | 'eval' }[] {
+    return [...this.held.keys()].map(ticketId => ({ ticketId, role: 'executor' as const }))
+  }
+  /** Starts a ticket that waited under a hold again, as its last message in its own Session, on the route the settings name now. */
+  resumeHeld(ticketId: string): void {
+    if (!this.held.delete(ticketId) || this.host.closing()) return
+    // A launch the hold held back starts the ticket; a turn the hold cut off goes on in its Session, its inbox kept.
+    const ticket = this.host.store.tickets.get(ticketId), latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
+    if (!ticket || !latest) return
+    if (latest.state === 'pending') this.start(ticket, latest)
+    else this.deliver(ticket, latest)
+  }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {
     const timer = setTimeout(() => { this.timers.delete(timer); then() }, ms)
@@ -858,8 +906,8 @@ export class DshExecutor implements Executor {
     await agent.whenIdle()
     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
     if (this.resuming.has(idle.id) || agent.status !== 'idle') return
-    // A turn that ended as turns do starts the count of passing failures again.
-    this.transient.delete(idle.id)
+    // A turn that ended as turns do starts the count of passing failures again, and is no turn a hold cut off.
+    this.transient.delete(idle.id); this.held.delete(ticket.id)
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)

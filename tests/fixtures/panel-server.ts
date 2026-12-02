@@ -128,6 +128,8 @@ export interface PanelServer {
   fleetLoading?: Promise<void>
   /** Reject repository-scoped routes that omit their deployment prefix, as the controller does before selection. */
   requiresDeploymentPrefix?: boolean
+  /** The model routes and GitHub token the state view reports as held. */
+  holds: StateView['holds']
 }
 export let server: PanelServer
 
@@ -181,7 +183,8 @@ const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   // The panel does not read health; the service script does.
-  health: {},
+  health: {}, holds: server.holds, github: { login: 'agent-bot', readsWait: false, budget: { remaining: 4_800, limit: 5_000,
+    resetAt: '2026-09-23T14:13:00Z', at: '2026-09-23T14:00:00Z' } },
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',
@@ -298,7 +301,7 @@ function initial(): PanelServer {
     catalog: modelCatalog,
   })
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [], holds: [],
     fleet: {
       configured: true, registryPath: '/srv/dsh-superagent/fleet.json', updatedAt: '2026-11-02T00:00:00Z',
       deployments: [{
@@ -603,6 +606,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
+  } },
+  'POST limits/resume': { answer: () => {
+    const resumed = server.holds.length
+    server.holds = []
+    return { resumed, tickets: [] }
   } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }

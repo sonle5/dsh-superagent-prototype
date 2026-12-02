@@ -953,13 +953,16 @@ it('wakes an idle worker for a status request in the slot kept for a person, whi
   expect(h.agents.get(one.sessionId)!.status).toBe('running')
 })
 it('tells a passing failure of the provider or the network from one that a later try would meet again', () => {
-  for (const error of [Object.assign(new Error('x'), { status: 429 }), Object.assign(new Error('x'), { status: 503 }),
+  for (const error of [Object.assign(new Error('x'), { status: 503 }),
     Object.assign(new Error('connect'), { code: 'ECONNRESET' }), new TypeError('fetch failed'), new Error('getaddrinfo EAI_AGAIN api.example.com'),
     Object.assign(new Error('Request timed out.'), { code: 'TIMEOUT' }), Object.assign(new Error('terminated'), { code: 'TRANSPORT' }),
     Object.assign(new Error('empty'), { code: 'EMPTY_RESPONSE' })]) {
     expect(transient(error)).toBe(true)
   }
-  for (const error of [Object.assign(new Error('x'), { status: 400 }), Object.assign(new Error('x'), { status: 401 }), new Error('context too long'), 'LlmError: offline']) {
+  // A spent shared limit is no passing failure: it holds its route until the route works again, so no retry counts against it.
+  for (const error of [Object.assign(new Error('x'), { status: 400 }), Object.assign(new Error('x'), { status: 401 }), new Error('context too long'),
+    'LlmError: offline', Object.assign(new Error('x'), { status: 429 }), Object.assign(new Error('x'), { code: 'RATE_LIMIT' }),
+    new Error('model_cooldown: the Claude credential is cooling down')]) {
     expect(transient(error)).toBe(false)
   }
 })
@@ -1132,5 +1135,67 @@ describe('the Executor\'s parts', () => {
     expect(posted).toContain('Could not complete: Error: The prepare command failed: Preparing worktree')
     expect(posted).toMatch(/fatal: cannot create directory at 'scripts\/snapshots': No space left on device$/)
     expect(briefFailure('one\ntwo')).toBe('one\ntwo')
+  })
+})
+
+describe('a spent shared limit', () => {
+  const cooldown = () => Object.assign(new Error('model_cooldown: the Claude credential is cooling down'), { status: 429, providerRetryAfterMs: 93 * 3_600_000 })
+  /** The worker's Session reports the model route it runs on, as DSH's does for each request. */
+  const route = (sessionId: string, provider: string, model: string) => {
+    const session = (h.agents.get(sessionId) as unknown as { session: { requestHeader: () => unknown } }).session
+    Object.assign(session, { requestHeader: () => ({ config: { provider, model } }) })
+  }
+  const fail = (sessionId: string, error: unknown) => h.ctx.emit('agent/error', { agent: h.agents.get(sessionId), turn: 1, step: 1, error } as never)
+  it('holds the route and keeps the ticket open and claimed instead of failing it', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const assignment = latestAssignment(ticket())!
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    fail(one.sessionId, cooldown())
+    await waitUntil(() => h.runtime.limits.list().length === 1)
+    await h.runtime.idle()
+    const resetAt = Date.parse(h.runtime.limits.list()[0]!.resetAt ?? '')
+    expect(h.runtime.limits.list()[0]).toMatchObject({ kind: 'model', provider: 'one-nexus', model: 'dsv41f' })
+    // The cooldown the route stated is kept as the reset the next check counts from.
+    expect(resetAt - Date.now()).toBeGreaterThan(92 * 3_600_000)
+    expect(h.runtime.limits.executorWaiting()).toBe(true)
+    // Open and claimed: the same Assignment runs, with no Report, so no retry action and no failure for anyone to read.
+    expect(latestAssignment(ticket())).toMatchObject({ id: assignment.id, state: 'running' })
+    expect(latestAssignment(ticket())?.report).toBeUndefined()
+    expect(ticket().ended).toBeUndefined()
+    expect(waitsForPerson(ticket())).toBe(false)
+    expect(h.runtime.health.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining('one-nexus / dsv41f') })
+    // The state view reports the hold, and no turn is retried meanwhile: nothing was told to the worker.
+    expect((await h.api('GET', 'state')).body).toMatchObject({ holds: [expect.objectContaining({ provider: 'one-nexus', model: 'dsv41f' })] })
+    expect(h.deliveries.mock.calls.map(([call]) => call.text).filter(text => text.includes('Your last turn failed for a passing reason'))).toEqual([])
+  })
+  it('ends the hold when the settings switch the provider, and starts the ticket again on the new route', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    fail(one.sessionId, cooldown())
+    await waitUntil(() => h.runtime.limits.list().length === 1)
+    await h.runtime.idle()
+    const assignment = latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)!
+    expect(h.runtime.effects.pending('relay')).toBe(false)
+    await h.runtime.settings.save('executor', { ...h.runtime.store.settings().executor, model: { provider: 'claude', model: 'claude-opus-5-5' } },
+      h.runtime.store.blockRevision('executor'), 'panel')
+    expect(h.runtime.limits.list()).toEqual([])
+    // The worker goes on by itself, with the last message that was kept for it, without a manual retry.
+    expect(h.runtime.effects.pending('delivery', one.ticket.id) || h.runtime.effects.pending('launch')).toBe(true)
+    await h.runtime.idle()
+    const assignments = h.runtime.store.tickets.get(one.ticket.id)!.assignments
+    expect(assignments.at(-1)).toMatchObject({ id: assignment.id })
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
+  })
+  it('Resume now lifts every hold at once', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    fail(one.sessionId, cooldown())
+    await waitUntil(() => h.runtime.limits.list().length === 1)
+    await h.runtime.idle()
+    const resumed = (await h.api('POST', 'limits/resume')).body as unknown as { resumed: number; tickets: string[] }
+    expect(resumed).toMatchObject({ resumed: 1, tickets: [one.ticket.id] })
+    expect(h.runtime.limits.list()).toEqual([])
+    expect(h.runtime.limits.executorWaiting()).toBe(false)
   })
 })

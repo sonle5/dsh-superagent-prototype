@@ -47,6 +47,7 @@ import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { resultReplyId } from '../core/replies.ts'
+import { LimitHolds, budgetOf, readPaused } from './limit-holds.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -71,6 +72,8 @@ export class Runtime extends Service implements SourceHost {
   readonly outbox: Outbox
   readonly engine: Engine
   readonly passes: Passes
+  /** The model routes and GitHub tokens whose latest call failed a shared limit, until a probe works or a person resumes them. */
+  readonly limits: LimitHolds
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -104,8 +107,20 @@ export class Runtime extends Service implements SourceHost {
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, masterId)
-      const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
+      // The token's login comes from the deployment; a GitHub read waits while its hold or its budget keeps reads back, and
+      // every response's rate-limit headers show in its budget. Holds exist before the Commands that report to them.
+      const limits = this.limits = new LimitHolds({ store, context: ctx, health: board.claim('limits'), lifetime: this.lifetime,
+        closing: () => this.closing(),
+        // A probe is one spare turn of the main Session, which runs on the deployment's Eval route.
+        probe: text => this.sessions.probe(text),
+        waiting: () => this.executor.heldTickets(),
+        // A hold's end, or a person's Resume now, starts the ticket again on whatever route the settings name then.
+        resumed: ticketId => this.executor.resumeHeld(ticketId) })
+      const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime,
+        { started: () => setup.configured() ? Date.parse(setup.deployment.github.linked ?? '') || 0 : undefined,
+          login: () => setup.configured() ? setup.deployment.github.login : undefined,
+          waiting: login => limits.githubWaiting(login), response: headers => this.githubResponse(headers) })
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
@@ -120,7 +135,7 @@ export class Runtime extends Service implements SourceHost {
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
-        lifetime: this.lifetime,
+        lifetime: this.lifetime, limits,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
@@ -128,7 +143,7 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        repliedTo: trigger => repliedTo({ store, sources }, trigger), limits })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -170,7 +185,13 @@ export class Runtime extends Service implements SourceHost {
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
-      this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+      this.sourceDeps = { store, engine, outbox, commands, sources,
+        github: () => {
+          const login = setup.configured() ? setup.deployment.github.login : undefined
+          const budget = login === undefined ? undefined : this.limits.budget(login)
+          return { ...login === undefined ? {} : { login }, readsWait: this.limits.githubWaiting(login), ...budget === undefined ? {} : { budget } }
+        },
+        get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
@@ -210,6 +231,26 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   private closing(): boolean { return this.closingFlag }
+  /**
+   * Records the GitHub token budget one response states, from the rate-limit headers of every `gh` call, in the state
+   * directory for the GitHub Source's reads to see. A secondary rate limit or a 429 holds the token; a response that shows it
+   * has its budget back ends that hold.
+   */
+  githubResponse(headers: Record<string, string | undefined>): void {
+    if (!this.setup.configured()) return
+    const { login, linked } = this.setup.deployment.github, budget = budgetOf(headers)
+    if (!budget) return
+    const started = Date.parse(linked ?? '') || 0
+    const budgets = (this.store.get(KV.github.budgets) ?? []).filter(item => item.login !== login && item.started !== started)
+    this.store.set(KV.github.budgets, [...budgets, { login, started, budget }])
+    this.limits.noteBudget(login, budget, started)
+    // A token whose budget is spent resets on its own: its Source reads wait until a response shows budget again.
+    if (readPaused(budget)) return
+    // A secondary rate limit or a 429 is no budget: nothing states when it ends, so a probe reads again on backoff.
+    if (headers['x-github-status'] === '429' || /secondary rate limit|abuse detection/i.test(headers['x-github-message'] ?? '')) {
+      this.limits.holdGithub(login, `${headers['x-github-status'] ?? 403} ${headers['x-github-message'] ?? 'rate limited'}`)
+    }
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
@@ -233,6 +274,12 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
+    // The holds a restart kept probe again, and a token linked again starts a new budget.
+    this.limits.started = Date.parse(this.setup.deployment.github.linked ?? '') || 0
+    this.limits.restore()
+    this.limits.readBudgets(this.limits.started!)
+    // A switch of provider, model or credential ends the holds on the old route at once, and the tickets that waited go on.
+    this.settings.listen(settings => this.limits.settingsChanged(settings))
     this.executor.resume()
     this.passes.start()
     this.effects.start()
@@ -242,6 +289,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+      get limits() { return runtime.limits },
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

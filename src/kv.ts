@@ -5,6 +5,7 @@
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
+import type { Budget, Hold } from './app/limit-holds.ts'
 import type { ProviderCooldown } from './core/model.ts'
 import type { Retry } from './sources/github.ts'
 
@@ -33,6 +34,8 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id'), /** The latest model provider cooldown; later ones belong to the same outage until a day passed or a call succeeded. */
     modelCooldown: record<ProviderCooldown>('model-cooldown') },
+  /** Limit holds: the model routes and GitHub tokens whose latest call failed a shared limit, until a probe works or a person resumes them. */
+  limits: { holds: record<Hold[]>('limit-holds') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -55,7 +58,9 @@ export const KV = {
     sweep: family<string, [number: number]>('github-sweep:'), reconcile: record<string>('github-reconcile'),
     /** The declared workflow: the head each PR's reviewer was requested on and its merge tried at, and merges whose Issues await closing. */
     flowReview: family<string, [number: number]>('github-flow-review:'), flowMerge: family<string, [number: number]>('github-flow-merge:'),
-    flowClose: record<Record<string, { sha: string; issues: number[] }>>('github-flow-close') },
+    flowClose: record<Record<string, { sha: string; issues: number[] }>>('github-flow-close'),
+    /** Each token's budget from its latest response (`started` names the token's linking, so a new token starts a new budget). */
+    budgets: record<{ login: string; started: number; budget: Budget }[]>('github-budgets') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

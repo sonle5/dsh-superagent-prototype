@@ -18,6 +18,7 @@ import { applyRoleModel as applyAgentRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
+import type { LimitHolds, RouteIdentity } from './limit-holds.ts'
 import { KV } from '../kv.ts'
 import type { ProviderCooldown } from '../core/model.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -45,6 +46,8 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Records the model route a probe turn checked: one that worked ends the route's hold, one that failed holds it again. */
+  readonly limits: Pick<LimitHolds, 'clearedModel' | 'holdModel'>
 }
 
 /**
@@ -111,6 +114,8 @@ export class Sessions {
   /** When the ongoing outage saw its latest cooldown, and when it began; 0 while no outage is on. */
   private outageAt = 0
   private outageSince = ''
+  /** The turn that probes the deployment's Eval route, by Session, and the route it probes, until that turn reports. */
+  private readonly probing = new Map<string, { turn: string; route: RouteIdentity }>()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -144,6 +149,10 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      // The turn a probe started ends here with what its route did: the Session says so before its agent goes idle.
+      if (session.id !== this.host.masterId || event.type !== 'turn/end') return
+      const data = event.data as { turn?: unknown; reason?: { kind?: unknown; error?: unknown } }
+      this.probeEnded(data.turn, data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -164,6 +173,8 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
+    // A probe turn the previous process left unanswered does not count as a check of the route.
+    this.probing.delete(id)
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
@@ -216,6 +227,42 @@ export class Sessions {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
+  }
+  /**
+   * A probe of the deployment's Eval route: its next turn runs on the route the settings name now, whatever a person selected
+   * in the Session, and the turn's end is recorded with the holds. A failed probe rejects with the model's error.
+   */
+  async probe(text: string): Promise<void> {
+    const { context: ctx, masterId } = this.host
+    const settings = this.host.store.settings()
+    const result = await ctx.sessionController.resolveAgent(masterId as SessionId)
+    if ('error' in result) throw result.error
+    const { agent } = result
+    const route = settings.eval.model
+    this.probing.set(masterId, { turn: this.attestation(agent), route: route ? { ...route } : { provider: '', model: '' } })
+    try {
+      await applyAgentRoleModel(ctx, agent, settings.eval.model)
+      await this.prompt(masterId, `probe:${new Date().toISOString()}`, text, 'steer')
+    } catch (error) {
+      this.probing.delete(masterId)
+      throw error
+    }
+  }
+  /** The id DSH gives the turn `agent` starts next, from the turn counter its Session last recorded. */
+  private attestation(agent: Agent): string {
+    const turns = agent.session.snapshotEvents().flatMap(event => {
+      const data = (event as { data?: { turn?: unknown } }).data
+      return typeof data?.turn === 'number' ? [data.turn] : []
+    })
+    return String(Math.max(-1, ...turns) + 1)
+  }
+  /** Reports how a turn that ended as `turn` stands: the main Session's probe turn records its route with the holds. */
+  private probeEnded(turn: unknown, error?: unknown): void {
+    const probe = this.probing.get(this.host.masterId)
+    if (!probe || probe.turn !== String(turn)) return
+    this.probing.delete(this.host.masterId)
+    if (error !== undefined) this.host.limits.holdModel(probe.route, error)
+    else if (probe.route.provider) this.host.limits.clearedModel(probe.route.provider, probe.route.model)
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }

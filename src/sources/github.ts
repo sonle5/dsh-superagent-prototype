@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { key, liveTicket, type Thread } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
-import { CliError, validItems, type Tally } from '../infra/commands.ts'
+import { CommandHeld, CliError, validItems, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks, type CiSnapshot } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, IssueEventSchema, issueTrigger, IssueSchema, mentions, pullTrigger,
   assignmentTrigger, eventSender, reviewRequestTrigger, SOURCE }
@@ -157,6 +157,16 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
     const config = ctx.config<GithubConfig>(SOURCE)
     try {
+      const github = ctx.github()
+      // A token over its rate limit, or down to the reserve kept for queued writes, pauses reads instead of failing them.
+      if (config && github.readsWait) {
+        failures = 0
+        const budget = github.budget
+        ctx.report('github', { state: 'paused', detail: `GitHub reads pause while the token for @${github.login ?? 'the agent'} is rate-limited`
+          + `${budget ? ` (${budget.remaining} left${budget.resetAt ? `, resets ${budget.resetAt}` : ''})` : ''}`, at: new Date().toISOString() })
+        await pause(interval * 1000, signal)
+        continue
+      }
       if (config) interval = await pollRound(ctx, signal)
       else ctx.report('github', health('paused', 'sourceOff'))
       failures = 0
@@ -191,8 +201,15 @@ const AGENT_MARKER = /<!--\s*dsh-superagent:[^>]+-->/i
 const deleted = (error: unknown): boolean => error instanceof CliError && error.code === 410
 const agentOutput = (login: string, user: { login: string }, body: string | null | undefined): boolean =>
   sameName(user.login, login) && AGENT_MARKER.test(body ?? '')
+/**
+ * A read GitHub does not answer while the token is over its rate limit: the round ends at once instead of recording the read
+ * as failed, and the next round reads it again once the token works.
+ */
+export class GithubReadsHeld extends Error {}
+
 /** Records a failed read on the Thread and in the round; deleted (410) or abandoned (24h+) threads do not fail the round. */
 function failed(ctx: SourceContext, round: Round, number: number, error: unknown, abandoned = false): void {
+  if (error instanceof CommandHeld) throw new GithubReadsHeld(error.message)
   if (deleted(error)) round.dropped.push(number)
   else if (abandoned) round.abandoned.push(number)
   else round.failures.push(`#${number}: ${String(error)}`)

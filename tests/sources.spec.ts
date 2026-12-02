@@ -41,7 +41,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
   // Record outbound messages in the store without sending them.
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
-    ready: Promise.resolve(), configured: () => true, receive, ...overrides }
+    ready: Promise.resolve(), configured: () => true, receive, github: () => ({ login: 'agent-bot', readsWait: false }), ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
   const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
@@ -1158,6 +1158,32 @@ describe('github source', () => {
       run.mockRestore()
     } finally { vi.useRealTimers() }
   })
+  it('pauses GitHub reads while the token is held or down to its reserve, and reads again once it has budget', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let readsWait = true
+      const board = new HealthBoard()
+      const settings = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} } } })
+      const sources = new SourceRegistry(() => settings, board)
+      healthOf.set(sources, board)
+      const value = host({ sources, github: () => ({ login: 'agent-bot', readsWait,
+        budget: { remaining: 120, limit: 5000, resetAt: '2026-12-02T14:13:00Z', at: '2026-12-02T14:00:00Z' } }) })
+      const disposers: (() => unknown)[] = []
+      applyGithub({ orchestrator: value, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      const run = vi.spyOn(Commands.prototype, 'run')
+      // A held token makes no GitHub call at all: the Source reports the wait instead of failing the round.
+      await vi.waitFor(() => expect(value.health.github).toMatchObject({ state: 'paused', detail: expect.stringContaining('rate-limited') }))
+      expect(run).not.toHaveBeenCalled()
+      expect(value.health.github?.detail).toContain('120 left')
+      // Once a response shows the token has its budget back, the Source reads again.
+      readsWait = false
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(run).toHaveBeenCalled())
+      for (const dispose of disposers) await dispose()
+      run.mockRestore()
+      value.store.close()
+    } finally { vi.useRealTimers() }
+  })
   it('reports a failure that escapes the polling loop as its health instead of an unhandled rejection', async () => {
     // The fixture's registry already holds the kind; this one starts empty so the plugin can register it.
     const value = host({ sources: emptyRegistry(), ready: Promise.reject(new Error('lock held')) })
@@ -1513,7 +1539,7 @@ describe('feishu event consumer', () => {
     const health = board.all
     const commands = new Commands(() => deployment, {}, controller.signal)
     const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment, ready: Promise.resolve(), configured: () => true,
-      receive: (trigger: Trigger) => engine.receive(trigger) }
+      receive: (trigger: Trigger) => engine.receive(trigger), github: () => ({ login: 'agent-bot', readsWait: false }) }
     const turnOff = () => store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: false, config: { chats: [] } } } }))
     return { ctx: sourceContextOf(deps, feishuKind), health, store, turnOff }
   }

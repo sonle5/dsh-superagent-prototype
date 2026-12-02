@@ -162,6 +162,49 @@ const markWrites = [
 ].join('\n')
 
 /**
+ * Runs the agent's `gh` for a worker: the body that strips the shims off PATH before starting the real CLI. A `gh api` read
+ * asks for its response headers too, and the rate-limit lines among them go to stderr, where the deployment reads the token's
+ * budget; the worker sees neither those lines nor a repeat of its answer. Other calls run as they are, and the wrapper exits as
+ * `gh` did.
+ */
+function workerGh(program: string, dir: string): string {
+  // The PATH without the shim directory, which a wrapper script calling `gh` by name must not reach again.
+  const strip = [
+    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
+    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
+    'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
+  ]
+  // The real CLI, the same at the command's top level and inside the group that reads its answer.
+  const run = (nested: boolean): string => [...strip, `${nested ? ' ' : ''}exec ${shellQuote(program)} "$@"`].join('\n')
+  return [
+    // A call `gh` reads as `gh api` is wrapped; one with `gh` options before it (`gh -h host api`) is left to `gh` itself.
+    'if [ "$1" = api ]; then',
+    // A call whose flags name a method, a field or a body is a write, which never waits; one asking for headers needs no more.
+    '  write=',
+    '  for arg in "$@"; do',
+    '    case "$arg" in -X|--method|--method=*|-f|--raw-field|--raw-field=*|-F|--field|--field=*|--input|--input=*) write=1 ;; esac',
+    '  done',
+    '  case " $* " in *" --include "*|*" -i "*) write=1 ;; esac',
+    '  if [ -z "$write" ]; then',
+    '    {',
+    indent(run(true)),
+    '    } | while IFS= read -r line; do',
+    '      case "$line" in',
+    // The header lines go to the shim's stderr, where the deployment reads them as it reads `gh`'s own.
+    `        x-ratelimit-*|retry-after:*) printf '%s\\n' "$line" >&2 ;;`,
+    `        *) printf '%s\\n' "$line" ;;`,
+    '      esac',
+    '    done',
+    '    exit 0',
+    '  fi',
+    'fi',
+    run(false),
+  ].join('\n')
+}
+/** Indents every line of `text` by six spaces, for a block nested in a shell `if`. */
+const indent = (text: string): string => text.split('\n').map(line => `      ${line}`).join('\n')
+
+/**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
  * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
@@ -192,14 +235,17 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
+  // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${run(github.cli)}`)
+  await shim('gh', `${markWrites}\n${workerGh(github.cli, dir)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
+  // The moment this token was saved: the budget the Source reads from its responses belongs to this token.
+  await own(join(dir, 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
   await own(workerGitConfig(stateDir), [
     MARKER,
     // Make git refuse to commit without the identity from `agentIdentity` instead of guessing from the operator's OS user.
@@ -210,6 +256,15 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
+}
+
+/**
+ * Writes down the moment the agent's GitHub token was saved, which is when its rate-limit budget started. A token linked
+ * again writes it again, so the budget kept from the previous token's responses is not taken for the new one's.
+ */
+export async function markLinked(stateDir: string): Promise<void> {
+  await mkdir(workerBin(stateDir), { recursive: true })
+  await own(join(workerBin(stateDir), 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
 }
 
 /** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */

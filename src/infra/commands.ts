@@ -52,25 +52,82 @@ function membership(error: unknown): unknown {
   const hint = 'The Feishu bot is not a member of the chat. Add the bot in the chat settings, then retry.'
   return new CliError(hint, error.code, error.exitCode)
 }
+/** Buffer size for CLI output, and the largest rate-limit line a caller keeps from an included header. */
+const OUTPUT_BYTES = 16 * 1024 * 1024, HEADER_CHARS = 4_000
+/** How Commands reports the GitHub token's rate-limit headers, from every `gh` response, and its token. */
+export interface GithubLimits {
+  /** When the token in use was linked, so a budget from before that belongs to an older token; absent when unknown. */
+  started?(): number | undefined
+  /** The agent's GitHub login, whose token the headers describe. */
+  login(): string | undefined
+  /** Whether GitHub reads wait for the token of `login`, which a read checks before it runs. */
+  waiting(login: string): boolean
+  /** The rate-limit headers of one `gh` response, with lowercase names. */
+  response(headers: Record<string, string | undefined>): void
+}
+/**
+ * Error thrown by Commands when it runs a command while it is held, such as while GitHub reads wait behind a rate limit.
+ * It is neither a failure of the command nor a success: the caller retries later.
+ */
+export class CommandHeld extends Error {}
+/** The rate-limit headers (lowercase names) of every response in the text `gh --include` prints, up to `limit` characters. */
+export function rateLimitHeaders(text: string, limit = HEADER_CHARS): Record<string, string> {
+  // `gh` and the API print header names in lowercase; an echo of the request's own headers, which starts a line with `>`, is not one.
+  const found: Record<string, string> = {}
+  for (const line of text.slice(0, limit).split(/\r?\n/)) {
+    const match = /^(x-ratelimit-[\w-]+|retry-after):\s*(\S+)\s*$/i.exec(line)
+    if (match) found[match[1]!.toLowerCase()] = match[2]!
+  }
+  return found
+}
 /**
  * Executes gh, lark-cli, and git subprocesses with deployment account credentials, timeouts, and abort signals.
  * Restricts GitHub API calls to the configured repository and translates CLI failures into CliError instances for Sources, MasterAssessor, Outbox, and Settings.
+ * Reports the rate-limit headers of every GitHub response to `limits`, which pauses GitHub reads while a token is over its budget.
  */
 export class Commands {
   /**
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
    * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
+   * @param read - true for a read, which a spent GitHub budget pauses; writes always go out.
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
+  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal,
+    private readonly limits?: GithubLimits, private readonly read = false) {}
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
-  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
+  /** This Commands as a caller that reads: its GitHub calls wait while the token is over its budget. */
+  reads(): Commands {
+    return this.read || !this.limits ? this : new Commands(this.resolved, this.environment, this.signal, this.limits, true)
+  }
+  withSignal(signal?: AbortSignal): Commands {
+    return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.limits, this.read) : this
+  }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
+    const github = program === this.deployment.github.cli
+    // A read waits while the token is held or down to the reserve kept for queued writes; a write always goes out.
+    if (github && this.read && this.limits && this.limits.login() !== undefined && this.limits.waiting(this.limits.login()!)) {
+      throw new CommandHeld('GitHub reads wait while the token is over its rate limit')
+    }
+    let stdout: string, stderr = ''
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
-      return stdout
-    } catch (error) { throw commandError(error, program) }
+      ({ stdout, stderr } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: OUTPUT_BYTES,
+        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } }))
+    } catch (error) {
+      if (github) this.reported(error && typeof error === 'object' && 'stdout' in error && typeof error.stdout === 'string' ? error.stdout : '',
+        error && typeof error === 'object' && 'stderr' in error && typeof error.stderr === 'string' ? error.stderr : '')
+      throw commandError(error, program)
+    }
+    if (github) this.reported(stdout, stderr)
+    return stdout
+  }
+  /**
+   * Reports the rate-limit headers of the responses one `gh` call printed: its stdout when a caller asked for headers with
+   * `--include`, and the last progress line of its stderr, which `gh` also prints when the call fails.
+   */
+  private reported(stdout: string, stderr: string): void {
+    const progress = stderr.split(/\r?\n/).filter(line => /^HTTP\/|^x-ratelimit-|^retry-after:/i.test(line.trim())).join('\n\n')
+    const headers = { ...rateLimitHeaders(progress), ...rateLimitHeaders(stdout) }
+    if (Object.keys(headers).length) this.limits?.response(headers)
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
   async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }
@@ -90,6 +147,11 @@ export class Commands {
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
     const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', this.path(path), '--paginate', '--slurp']))
     return validItems(item, pages.flat(), tally)
+  }
+  /** Calls the GitHub API on the agent account rather than the repository, for its own budget, such as `rate_limit`. */
+  async user<T>(schema: z.ZodType<T>, path: string): Promise<T> {
+    if (/^\/|^[a-z]+:/.test(path)) throw new Error('GitHub calls are restricted to the configured repository')
+    return schema.parse(await this.gh(['api', path]))
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)

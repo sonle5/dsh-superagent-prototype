@@ -260,6 +260,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
+| `POST limits/resume` | Resume now: lifts every hold on a model route or GitHub token and starts the Tickets that waited, answering `resumed` and the `tickets` started |
 
 Health entries are grouped by responsibility:
 
@@ -267,6 +268,7 @@ Health entries are grouped by responsibility:
 | --- | --- |
 | `runtime` | The application itself |
 | `models` | Sessions waiting on a model-budget retry |
+| `limits` | Model routes and GitHub tokens held after a call failed a shared limit, until a probe works or a person resumes them |
 | `evals` | Unavailable Evals from the last hour with no later judgement or dismissal |
 | `assessment`, `launch`, `delivery`, `relay`, `notice`, `reply` | Stored work described in [003 Execution](003-execution.md); delivery counts waiting work, while reply covers Channel messages |
 | `worker` | Executor Session event handling; appears after its first failure |
