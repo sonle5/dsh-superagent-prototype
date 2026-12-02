@@ -22,18 +22,19 @@ describe('a model provider cooling down', () => {
   /** The outage notices the main Session was injected with: the deployment's one board for an outage, and no ticket's. */
   const outages = () => h.agents.get(h.runtime.masterId)!.injected()
     .map(({ message }) => JSON.parse(message.content.map(block => block.type === 'text' ? block.text : '').join('')) as
-      { provider_cooldown?: { provider: string; model?: string }; note?: string })
+      { provider_cooldown?: { provider: string; model?: string; since: string }; note?: string })
     .filter(item => item.provider_cooldown)
   /**
    * The proxy schedules a retry for the Session's worker, which DSH hands to the Executor as a refusal of the turn. A real
    * Session is entered through its agent's scope, from which DSH hands its events to the deployment; the fake one has none.
    */
   const refuse = (sessionId: string, seq: number, at = Date.parse('2026-12-02T01:00:00Z') + seq * 1000) => {
-    const session = (h.agents.get(sessionId) as unknown as { session: object }).session
-    h.ctx.emit('session/event', session as never, { type: 'llm/retry', time: at, seq,
+    h.ctx.emit('session/event', h.session(sessionId) as never, { type: 'llm/retry', time: at, seq,
       data: { turn: 1, step: seq, retry: 1, provider: 'claude-sonle161290', failure: refusal() } } as never)
     h.ctx.emit('agent/error', { agent: h.agents.get(sessionId), turn: 1, step: seq, error: refusal() } as never)
   }
+  /** A model message the Session's worker produced at `at`, as DSH hands it to the deployment. */
+  const answered = async (sessionId: string, at = Date.parse('2026-12-02T03:01:00Z')) => h.message(sessionId, at)
   /**
    * Runs `body` with the Executor's backoffs short enough to wait for: each timer it sets is due a thousandth of its delay,
    * so a turn resumes within a test rather than after 15 seconds and up to five minutes of waiting for the provider.
@@ -90,32 +91,46 @@ describe('a model provider cooling down', () => {
     await h.runtime.idle()
     expect(outages()).toHaveLength(1)
   })
-  it('keeps the outage on the model health entry while it lasts, and ends it when every waiting Session is answered', async () => {
+  it('keeps the outage on the model health entry while no call succeeds, and ends it on the first model message', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
-    const sessions = (h.runtime as unknown as { sessions: { cooldown: (id: string, event: unknown) => void } }).sessions
-    const route = (model: string, provider = 'claude-sonle161290') => ({ type: 'llm/retry', time: Date.parse('2026-12-02T03:00:00Z'),
-      data: { failure: { status: 429, code: 'model_cooldown', message: `All credentials for model ${model} are cooling down`, provider } } })
-    const answered = (model = 'claude-opus-5-5') => ({ type: 'assistant/message', time: Date.parse('2026-12-02T03:01:00Z'),
-      data: { message: { content: [], source: { provider: 'claude-sonle161290', model } } } })
-    sessions.cooldown(one.sessionId, route('claude-opus-5-5'))
+    // A refusal of a turn that started in 2026 for the test, later than any message the fake host recorded.
+    const at = (minutes: number) => Date.parse('2026-12-03T23:00:00Z') + minutes * 60_000
+    refuse(one.sessionId, 1, at(0))
+    await h.runtime.idle()
     expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('claude-sonle161290/claude-opus-5-5') })
-    // The other worker waits for another model of the same provider; a Session over its budget is named beside them.
-    sessions.cooldown(two.sessionId, route('claude-sonnet-5', 'one-nexus'))
-    expect(h.runtime.health.models).toMatchObject({ state: 'error',
-      detail: expect.stringMatching(/Sessions are waiting for .*claude-sonle161290\/claude-opus-5-5.*one-nexus\/claude-sonnet-5/) })
-    // One worker is answered: the entry stays in error for the other, and nothing says another outage began.
-    sessions.cooldown(one.sessionId, answered())
-    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('1 Session is waiting') })
-    expect(h.runtime.store.get(KV.runtime.modelCooldown)).toMatchObject({ since: '2026-12-02T03:00:00.000Z' })
-    // The last one is answered: no Session waits, and the next cooldown is a new outage.
-    sessions.cooldown(two.sessionId, answered('claude-sonnet-5'))
-    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('cooled down since') })
-    // The deployment already looks for a new outage: another cooldown belongs to it, and other events change nothing.
-    sessions.cooldown(one.sessionId, route('claude-opus-5-5'))
-    expect(h.runtime.store.get(KV.runtime.modelCooldown)).toMatchObject({ since: '2026-12-02T03:00:00.000Z' })
-    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('1 Session is waiting') })
-    sessions.cooldown(one.sessionId, answered())
+    // Another worker waits for the same provider and model: the entry says how many Sessions wait.
+    refuse(two.sessionId, 2, at(1))
+    await h.runtime.idle()
+    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringMatching(/^2 Sessions are waiting for claude-sonle161290\/claude-opus-5-5 to cool down$/) })
+    // A model message either worker produces is a call that succeeded: the outage is over.
+    await answered(two.sessionId, at(5))
+    await h.runtime.idle()
+    expect(h.runtime.health.models).toMatchObject({ state: 'ready' })
+    // A cooldown after a success starts a new outage, however soon after the last one: its notice names a new outage.
+    const before = outages().length
+    refuse(one.sessionId, 3, at(10))
+    await h.runtime.idle()
+    expect(h.runtime.health.models).toMatchObject({ state: 'error' })
+    expect(outages()).toHaveLength(before + 1)
+    expect(outages().at(-1)).toMatchObject({ provider_cooldown: { since: new Date(at(10)).toISOString() } })
+  })
+  it('treats a cooldown more than a day after the last one as a new outage, and one inside the day as the same', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const first = Date.parse('2026-12-03T23:00:00Z')
+    // The outage notices the main Session was told, in their order: one per outage.
+    const notices = () => outages().map(item => item.provider_cooldown!.since)
+    refuse(one.sessionId, 1, first)
+    await h.runtime.idle()
+    expect(notices()).toEqual([new Date(first).toISOString()])
+    // A cooldown while the worker still waits for the provider joins the outage it waits for: it is no second notice.
+    refuse(one.sessionId, 2, first + 60_000)
+    await h.runtime.idle()
+    expect(notices()).toHaveLength(1)
+    // More than a day after it, a cooldown is a new outage, with its own notice.
+    refuse(one.sessionId, 3, first + 48 * 60 * 60_000)
+    await h.runtime.idle()
+    expect(notices()).toHaveLength(2)
   })
   it('ends one request per worker on the provider failure once the waits run out, and posts no completed result', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

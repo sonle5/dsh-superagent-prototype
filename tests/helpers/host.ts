@@ -243,6 +243,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
+  let messages = 0
   const subagents = subagentRuntime(agents)
   const connection = { requestRejection: () => undefined, authenticatedUrl: (base: string) => `${base}/login` }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
@@ -301,7 +302,12 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
+  /** The Session of the agent `sessionId` run, as DSH hands its events to the deployment. */
+  const session = (sessionId: string) => (agents.get(sessionId) as unknown as { session: object }).session
+  /** A model message the Session's worker produced at `time`, which DSH appends to its log as recorded then. */
+  const message = (sessionId: string, time: number) => ctx.emit('session/event', session(sessionId) as never, { type: 'assistant/message',
+    seq: ++messages, time, data: { message: { content: [], source: { provider: 'host', model: 'default' } } } } as never)
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim }
+    jobs, subagents, step, claim, session, message }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

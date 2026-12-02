@@ -19,6 +19,7 @@ import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import type { ProviderCooldown } from '../core/model.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 import { coolingDown } from '../executor/dsh.ts'
 
@@ -105,6 +106,11 @@ export class Sessions {
   private readonly retryHealth = new RetryHealth()
   /** Workers currently held for a model provider cooldown, and the provider and model each waits for, until a turn ends. */
   private readonly cooling = new Map<string, { provider: string; model?: string }>()
+  /** The time of the latest `models` health write, which DSH records with the entry. */
+  private healthAt = 0
+  /** When the ongoing outage saw its latest cooldown, and when it began; 0 while no outage is on. */
+  private outageAt = 0
+  private outageSince = ''
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -129,11 +135,9 @@ export class Sessions {
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     // A worker held by a provider cooldown is a pending state of the run, not a ticket failure to report: the deployment
-    // notices it once per outage, from the first turn DSH holds for the provider. DSH hands a Session its own events from
-    // the Session's scope, so a Session-scoped listener hears only the workers'.
-    ctx.inject(['agents'], scope => {
-      scope.on('session/event', (session, event) => this.cooldown(session.id, event))
-    })
+    // notices it once per outage, from the first turn DSH holds for the provider, and reads every Session's events — DSH
+    // hands a Session its own events from the Session's scope, which a listener on every Session hears here.
+    ctx.on('session/event', (session, event) => this.cooldown(session.id, event))
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
@@ -275,43 +279,61 @@ export class Sessions {
   }
   /**
    * Records a model provider cooldown on the `models` health entry and notifies the main Session of it once per outage: a
-   * cooldown more than a day after the last one, with no successful call since, starts a new outage, whose notice names the
-   * provider and model. A Session that produces a model message leaves its wait, and the outage ends with the last one.
+   * cooldown more than a day after the last one starts a new outage, whose notice names the provider and model, and so does
+   * one after a call any Session made successfully since. A model message any Session produces ends the outage, and the wait
+   * of the Session it came from.
    */
-  cooldown(sessionId: string, event: unknown): void {
-    const known = event as { type: string; time: number; data?: unknown }
-    // A Session waiting for the provider that produced a model message is answered; any other event changes nothing.
+  private cooldown(sessionId: string, event: unknown): void {
+    const known = event as { type: string; time?: unknown; data?: unknown }
+    // DSH records when each event happened; one of no time, such as a Session seed, is no call of the provider's.
+    if (typeof known.time !== 'number' || !Number.isFinite(known.time)) return
+    const at = new Date(known.time).toISOString()
     if (known.type !== 'llm/retry') {
-      if (known.type === 'assistant/message' && this.cooling.delete(sessionId)) this.updateModelHealth()
+      if (known.type !== 'assistant/message') return
+      // The first model message after the outage started is the call that ended it; until then, one an older log recorded.
+      if (known.time <= this.outageAt) return
+      const outage = this.outageAt > 0, waiting = [...this.cooling.values()].length > 0
+      this.outageAt = 0
+      this.cooling.clear()
+      if (!outage && !waiting) return
+      this.updateModelHealth(Math.max(known.time, this.healthAt))
       return
     }
     const failure = (known.data as { failure?: unknown } | undefined)?.failure, route = coolingDown(failure)
     if (!route) return
     this.cooling.set(sessionId, route)
-    const last = this.host.store.get(KV.runtime.modelCooldown)
-    const since = last && known.time - Date.parse(last.at) < OUTAGE_WINDOW_MS ? last.since : new Date(known.time).toISOString()
-    this.host.store.set(KV.runtime.modelCooldown, { since, at: new Date(known.time).toISOString() })
-    this.updateModelHealth()
+    // A cooldown inside the day of the last one belongs to the same outage: its notice was already sent.
+    const since = this.outageAt > 0 && known.time - this.outageAt < OUTAGE_WINDOW_MS ? this.outageSince : at
+    this.outageAt = known.time
+    this.outageSince = since
+    this.host.store.set(KV.runtime.modelCooldown, { since, at })
+    this.updateModelHealth(Math.max(known.time, this.healthAt))
     this.host.effects.enqueue('outage', `outage:${route.provider}:${since}`, {
-      provider_cooldown: { ...route, since, at: new Date(known.time).toISOString() },
+      provider_cooldown: { ...route, since, at },
       note: 'Workers held by this outage retry in place while the provider cools down, and their tickets keep their state and claim. '
         + 'No ticket, Issue or pull request has been told of it. If the waits run out, their runs report the provider failure.',
     })
   }
-  /** The `models` health entry: the Sessions over their budget, the provider cooldowns they wait for, and the ongoing outage. */
-  private updateModelHealth(): void {
-    const retries = this.retryHealth.list(), cooldowns = [...this.cooling.values()]
-    const outage = this.host.store.get(KV.runtime.modelCooldown)
-    const latest = this.cooling.values().next().value
+  /** The outage at `time`, while it is less than a day old and no call succeeded after it: the latest cooldown. */
+  private outage(time: number): ProviderCooldown | undefined {
+    return this.outageAt > 0 && time - this.outageAt < OUTAGE_WINDOW_MS ? { since: this.outageSince, at: new Date(this.outageAt).toISOString() } : undefined
+  }
+  /**
+   * The `models` health entry at `time`: the Sessions over their budget, the cooldowns they wait for, and an ongoing outage.
+   * Other triggers refresh it at the current time, and the latest write keeps its own time for later refreshes of the same
+   * state, so an entry does not go back in time when a Session is decorated after the event that told of it.
+   */
+  private updateModelHealth(time = Date.now()): void {
+    this.healthAt = Math.max(this.healthAt, time)
+    const retries = this.retryHealth.list(), cooldowns = [...this.cooling.values()], outage = this.outage(time)
     const detail = [
       ...retries.slice(0, 5).map(item => `${item.sessionId}: ${item.provider} is over its model budget; retried ${item.attempts} times, waiting since ${item.since}; the model and retry policy are unchanged`),
       ...(retries.length > 5 ? [`${retries.length - 5} more Sessions over their budget`] : []),
       ...(cooldowns.length ? [`${cooldowns.length} ${cooldowns.length === 1 ? 'Session is' : 'Sessions are'} waiting for ${[...new Set(cooldowns.map(route => route.model ? `${route.provider}/${route.model}` : route.provider))].join(', ')} to cool down`]
         : outage ? [`The model provider cooled down since ${outage.since}, and no managed Session has called it successfully since`] : []),
     ].join('; ')
-    // A cooldown outlives the Session that saw it: the entry stays `error` until a managed Session calls the provider again.
-    this.host.health.set(detail ? { state: 'error', detail, at: latest ? new Date().toISOString() : retries.at(-1)?.lastAt ?? outage?.at }
-      : { state: 'ready', detail: 'No managed Session is waiting on a model budget retry or a provider cooldown' })
+    this.host.health.set(detail ? { state: 'error', detail, at: new Date(time).toISOString() }
+      : { state: 'ready', detail: 'No managed Session is waiting on a model budget retry or a provider cooldown', at: new Date(time).toISOString() })
   }
   private ticketOf(agent: Agent): Ticket | undefined {
     const ticketId = ticketOfSession(agent.id)
@@ -325,6 +347,8 @@ export class Sessions {
     if (!master && !ticket) { this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
+    // The health entry counts the workers waiting for a provider, which DSH decorates after the event that told of it.
+    queueMicrotask(() => { if (!this.host.closing()) this.updateModelHealth() })
     const settings = host.store.settings()
     await applyAgentRoleModel(ctx, agent, master ? settings.eval.model : settings.executor.model)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
