@@ -22,8 +22,9 @@ async function listen(repository: string): Promise<string> {
       load: { running: 1, queued: 2, maxWorkers: 3 }, paused: false,
       health: { runtime: { state: 'ready', detail: 'Orchestrator is ready' } },
     } : path.endsWith('/tickets') ? { items: [
-      { id: 't1', title: 'Fix replay', stage: { stage: 'working' }, updatedAt: '2026-11-02T00:00:00Z' },
-      { id: 't2', title: 'Answer review', stage: { stage: 'person' }, updatedAt: '2026-11-02T00:01:00Z' },
+      // The wire shape of `ticketSummary`: the Ticket's stage is spread flat into the row.
+      { id: 't1', title: 'Fix replay', stage: 'working', updatedAt: '2026-11-02T00:00:00Z' },
+      { id: 't2', title: 'Answer review', stage: 'person', action: 'answer', updatedAt: '2026-11-02T00:01:00Z' },
     ] } : { items: [
       { key: 'github:32', title: 'PR 32', source: 'github', lastAt: '2026-11-02T00:02:00Z', pending: 4,
         evaluating: { id: 'e1' } },
@@ -68,7 +69,8 @@ it('aggregates independent deployments and their Tickets, Triggers, health, work
       repository: 'onenexus-team/inference-support-loop', status: 'ready', canControl: true,
       load: { running: 1, queued: 2, maxWorkers: 3 } },
     { id: 'sglang', name: 'onenexus-team/sglang', repository: 'onenexus-team/sglang', status: 'ready', canControl: true,
-      tickets: { open: 2, pending: 1, working: 1, idle: 0 },
+      tickets: { open: 2, pending: 1, working: 1, idle: 0,
+        recent: [{ id: 't1', stage: 'working' }, { id: 't2', stage: 'person' }] },
       triggers: { pending: 4, evaluating: 1 } },
   ] })
   expect(view.deployments[1]?.log?.tail).toContain('http://127.0.0.1:3083/?token=[redacted]')

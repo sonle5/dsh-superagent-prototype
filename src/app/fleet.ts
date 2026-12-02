@@ -194,7 +194,7 @@ const State = z.object({
 const Ticket = z.object({
   id: z.string(),
   title: z.string(),
-  stage: z.object({ stage: z.string() }).passthrough(),
+  stage: z.string(),
   updatedAt: z.string(),
 }).passthrough()
 const Tickets = z.object({ items: z.array(Ticket) }).passthrough()
@@ -425,7 +425,7 @@ async function snapshot(
         .catch(() => emptyThreads.parse({})),
     ])
     const status = statusOf(state)
-    const stage = (value: string) => tickets.items.filter(ticket => ticket.stage.stage === value).length
+    const stage = (value: string) => tickets.items.filter(ticket => ticket.stage === value).length
     const repository = state.setup.accounts?.repository || target.repository
     return {
       id: target.id,
@@ -444,7 +444,7 @@ async function snapshot(
         pending: stage('person'),
         working: stage('working'),
         idle: stage('idle'),
-        recent: tickets.items.slice(0, 8).map(ticket => ({ id: ticket.id, title: ticket.title, stage: ticket.stage.stage,
+        recent: tickets.items.slice(0, 8).map(ticket => ({ id: ticket.id, title: ticket.title, stage: ticket.stage,
           updatedAt: ticket.updatedAt })),
       },
       triggers: {
