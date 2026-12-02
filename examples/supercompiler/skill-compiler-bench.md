@@ -8,18 +8,29 @@ pod() { KUBECONFIG=$HOME/.kube/nexus-compiler-agent kubectl exec -i -n supercomp
 ROOT=$(python3 -c 'import json; print(json.load(open(".compiler-bench.json"))["root"])')
 ```
 
-`.compiler-bench.json` in the Ticket directory names the session root and the issue's GPU-hour budget; the prepare command wrote it and started turn 0. Pass `--root "$ROOT"` to every compiler-bench command. Never run `cb zero` yourself: the budget is recorded once, from the issue, and a rerun with another budget is refused.
+`.compiler-bench.json` in the Ticket directory names the session root and the issue's GPU-hour budget; the prepare command wrote it and started turn 0. Pass `--root "$ROOT"` to every compiler-bench command. Run `cb zero` yourself only to recover turn 0 (below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
 
 ## Turn 0
 
-Turn 0 boots the stock engine and measures the baseline and its noise floor; it takes a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline. If zero.log ends in a traceback, report blocked on the issue with its last lines; do not retry it.
+Turn 0 builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
+
+If zero.log ends in a traceback, read its last lines:
+
+- The start commit's build failed: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
+- Anything else: report blocked on the issue with its last lines.
+
+The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, `START` the issue's "Start root", and `FIX` your fix (or `START_COMMIT` itself with `--retry`); run it in the background, it takes as long as turn 0:
+
+```sh
+cb zero --root "$ROOT" --start-root "$START" --budget-gpu-hours "$BUDGET" --commit "$FIX" --start-commit "$START_COMMIT" --task "$START/task.json" [--retry]
+```
 
 ## A turn: the triple
 
 Every turn submits exactly three things: the setup image by digest, the launch command, and the candidate.
 
 1. Commit your engine change on the Ticket branch `agent/$DSH_SUPERAGENT_NAME` and push it to the fork.
-2. Request its setup image with `cb build --root "$ROOT" "$COMMIT"` (the full 40-hex commit). It returns at once with `state`: `running`, `done` with `image` (`ghcr.io/sonle5/sglang-compiler@sha256:…`, the digest to submit), or `failed` with `log_tail`. Call it again to read the state; a commit already running or done is not built twice. A build takes a while: keep submitting launch and candidate turns on the last digest meanwhile. After a failure, fix the cause (a commit not pushed, a compile error in `log_tail`), push a new commit and request that; `--retry` rebuilds the same commit only when the cause was outside it. A turn that only changes the launch or the candidate reuses the last digest.
+2. Request its setup image with `cb build --root "$ROOT" "$COMMIT"` (the full 40-hex commit). It returns at once with `state`: `running`, `done` with `image` (`ghcr.io/sonle5/sglang-compiler@sha256:…`, the digest to submit), or `failed` with `log_tail`. Call it again to read the state; a commit already running or done is not built twice. A build takes a while, and its image then pays a cold boot on its first submit: keep submitting launch and candidate turns on the last digest meanwhile. After a failure, fix the cause (a commit not pushed, a compile error in `log_tail`), push a new commit and request that; `--retry` rebuilds the same commit only when the cause was outside it. A turn that only changes the launch or the candidate reuses the last digest. The image is built by the commit's own `compiler_adapter/Containerfile` (and `rust_image/`); an engine change that needs a different image (a new aiter commit, a dependency, a crate) edits that recipe in place in the same commit, never moving it. Rebuilding something the base image provides, such as aiter, takes far longer than the usual delta build, and the booked GPUs wait idle through it.
 3. Submit, with the launch as a JSON argv array and the candidate forward file on stdin (omit `--forward` for the stock forward):
 
 ```sh

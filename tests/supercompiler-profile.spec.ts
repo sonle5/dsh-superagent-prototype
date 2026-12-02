@@ -65,7 +65,7 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body --jq .body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
   expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
-  expect(run.log).toContain('--commit "$4"')
+  expect(run.log).toContain('--commit "$4" --task "$2/task.json"')
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })

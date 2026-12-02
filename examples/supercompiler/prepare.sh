@@ -36,7 +36,7 @@ kubectl exec -i -n supercompiler nexus-compiler -- sh -c '
   mkdir -p "$1" && cd "$1" || exit 1
   [ ! -e zero.log ] || { echo "$1: turn 0 already started; see zero.log" >&2; exit 0; }
   setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1" \
-    --start-root "$2" --budget-gpu-hours "$3" --commit "$4" >zero.log 2>&1 </dev/null &
+    --start-root "$2" --budget-gpu-hours "$3" --commit "$4" --task "$2/task.json" >zero.log 2>&1 </dev/null &
 ' sh "$ROOT" "$START" "$BUDGET" "$COMMIT" || fail "could not start compiler-bench zero in the pod"
 printf '{"root": "%s", "issue": %s, "budget_gpu_hours": %s, "start_commit": "%s"}\n' "$ROOT" "$N" "$BUDGET" "$COMMIT" >"$DSH_SUPERAGENT_DIR/.compiler-bench.json"
 echo .compiler-bench.json >>"$(git -C "$DSH_SUPERAGENT_DIR" rev-parse --path-format=absolute --git-path info/exclude)"
