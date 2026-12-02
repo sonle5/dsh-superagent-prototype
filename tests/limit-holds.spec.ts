@@ -15,14 +15,15 @@ let limits: LimitHolds
 let health: HealthBoard
 /** The probes asked for, each a spare turn to settle: resolving it works, rejecting it fails. */
 let probes: { sessionId: string; route: RouteIdentity; text: string; done: PromiseWithResolvers<void> }[]
-let workers: Record<string, { sessionId: string; route: RouteIdentity }>
+/** Whether the main Session is busy with work of its own, so no spare turn of it probes. */
+let busy: boolean
 let resumed: string[]
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'limits-'))
   store = new Store(join(directory, 'db.sqlite'))
   health = new HealthBoard()
   probes = []
-  workers = {}
+  busy = false
   resumed = []
   store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: { provider: 'one-nexus', model: 'dsv41f' } } }))
   limits = new LimitHolds({ store, health: health.claim('limits'), context: { logger: { warn: () => {} } } as never,
@@ -32,7 +33,7 @@ beforeEach(() => {
       probes.push({ sessionId, route, text, done })
       return done.promise
     },
-    heldWorker: ticketId => workers[ticketId], waiting: () => Object.keys(workers).map(ticketId => ({ ticketId })),
+    mainBusy: () => busy, waiting: () => [],
     resumed: ticketId => { resumed.push(ticketId) } })
 })
 afterEach(() => { limits.dispose(); vi.useRealTimers(); store.close(); rmSync(directory, { recursive: true, force: true }) })
@@ -78,21 +79,22 @@ it('keeps holds separate per route, so a held worker route leaves another route 
   expect(limits.modelHold('claude', 'claude-opus-5-5')).toBeUndefined()
 })
 
-it('probes the held route itself, in the waiting worker\'s Session, and only the turn\'s end clears the hold', async () => {
+it('probes the held route in a spare Session of its own, never a worker\'s, and only the turn\'s end clears the hold', async () => {
   hardTimers()
+  // The main Session is busy with the deployment's own work, so the probe takes a spare Session on the held route.
+  busy = true
   limits.holdModel(route, failure(), new Date().toISOString())
-  workers.ticketA = { sessionId: 'worker-a', route }
   // The first probe goes out after two minutes, and its turn works.
   await settleTurn()
   expect(probes).toHaveLength(1)
-  expect(probes[0]).toMatchObject({ sessionId: 'worker-a', route: { provider: 'one-nexus', model: 'dsv41f' } })
+  // The probe Session is the deployment's own, made for the probe rather than a Ticket's, and runs the held route.
+  expect(probes[0]).toMatchObject({ sessionId: 'probe-model-one-nexus-dsv41f', route: { provider: 'one-nexus', model: 'dsv41f' } })
   // A probe sent, and a Session that took it, prove nothing: the hold is still there until the turn ends.
   expect(limits.list()).toHaveLength(1)
   probes[0]!.done.resolve()
   limits.probeEnded()
   await settleTurn()
   expect(limits.list()).toEqual([])
-  expect(resumed).toEqual(['ticketA'])
   // Nothing probes a route that is no longer held.
   await vi.runOnlyPendingTimersAsync()
   await settleTurns(3)
@@ -119,9 +121,9 @@ it('keeps the turn that failed a hold, and backs off, until a later probe works'
   expect(probes).toHaveLength(2)
 })
 
-it('probes the Eval route from the main Session when no worker waits on it, and reports a turn DSH never ends as no result', async () => {
+it('probes the Eval route from an idle main Session, and a turn DSH never ends is no result', async () => {
   hardTimers()
-  // The Eval route, which the main Session runs on, failed: no worker waits yet, so the main Session probes it.
+  // The Eval route, which the main Session runs on, failed: while that Session is idle, its own spare turn probes it.
   store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: { provider: 'claude', model: 'claude-opus-5-5' } } }))
   limits.holdModel({ provider: 'claude', model: 'claude-opus-5-5' }, failure(), new Date().toISOString())
   await settleTurn()
@@ -158,20 +160,20 @@ it('ends the holds of a provider the settings switch away from, and keeps those 
 it('starts the tickets that waited once the switch leaves no route of theirs held', () => {
   store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: null } }))
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429 }), before(5 * 60_000))
-  workers.ticketA = { sessionId: 'worker-a', route }
   const was = store.settings()
   const settings = SettingsSchema.parse({ ...was, executor: { ...was.executor, model: { provider: 'claude', model: 'claude-opus-5-5' } } })
   limits.settingsChanged(settings)
   expect(limits.list()).toEqual([])
-  expect(resumed).toEqual(['ticketA'])
+  // No Ticket waits in this deployment's own record, so no ticket hears of the end; the runtime test covers the tickets.
+  expect(resumed).toEqual([])
 })
 
 it('Resume now lifts every hold, and a route that still fails holds again on its next call', () => {
   const error = Object.assign(new Error('429 rate limit'), { status: 429 })
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, before(5 * 60_000))
   limits.holdGithub('onenexus-superagent', error, before(5 * 60_000))
-  workers.ticketA = { sessionId: 'worker-a', route }
-  expect(limits.resumeAll()).toEqual({ resumed: 2, tickets: ['ticketA'] })
+  // No Ticket waits in this deployment's own record, so Resume now reports the holds it lifted and start no ticket.
+  expect(limits.resumeAll()).toEqual({ resumed: 2, tickets: [] })
   expect(limits.list()).toEqual([])
   expect(health.all.limits).toMatchObject({ state: 'ready' })
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, before(60_000))

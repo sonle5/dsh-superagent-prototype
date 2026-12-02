@@ -853,14 +853,6 @@ export class DshExecutor implements Executor {
   heldTickets(): { ticketId: string }[] {
     return [...this.held.keys()].map(ticketId => ({ ticketId }))
   }
-  /** The Worker Session of `ticketId` and the route it runs on, when this process holds the ticket. */
-  heldWorker(ticketId: string): { sessionId: string; route: { provider: string; model: string; reasoningEffort?: string } } | undefined {
-    const agent = this.held.has(ticketId) ? this.host.context.agents.get(workerSessionId(ticketId) as SessionId) : undefined
-    if (!agent) return undefined
-    const { provider, model, reasoningEffort } = modelRoute(agent)
-    if (!provider || !model) return undefined
-    return { sessionId: agent.id, route: { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } }
-  }
   /** Starts a ticket that waited under a hold again, as its last message in its own Session, on the route the settings name now. */
   resumeHeld(ticketId: string): void {
     if (!this.held.delete(ticketId) || this.host.closing()) return

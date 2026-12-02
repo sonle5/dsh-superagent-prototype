@@ -9,6 +9,9 @@ import type { Store } from './store.ts'
 const now = (): string => new Date().toISOString()
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 
+/** The spare Session that probes a held route `key`: a Session of the deployment's own, never a Ticket's or a person's. */
+export const probeSessionId = (key: string): string => `probe-${key.replace(/[^A-Za-z0-9_-]+/g, '-')}`
+
 /** A model route as the settings name it: a provider and a model, with the reasoning effort a Session runs it at. */
 export interface RouteIdentity { provider: string; model: string; reasoningEffort?: string }
 /**
@@ -38,8 +41,8 @@ export interface Budget { remaining: number; limit: number; resetAt?: string; at
 /** First probe delay, its ceiling, and the part of a GitHub budget kept for queued writes, which reads never spend. */
 export const PROBE_FIRST_MS = 2 * 60_000, PROBE_MAX_MS = 15 * 60_000, GITHUB_RESERVE = 200
 /**
- * What a probe asks its Session: a spare turn on the held route, so it shows whether the route works without touching a
- * Ticket. The Session it runs in is no Ticket's, so its tool guard refuses any work it might try.
+ * What a probe asks its Session: one model call on the held route, so it shows whether the route works again. The Session
+ * is no Ticket's and no person's, so nothing said here reaches a worker's conversation.
  */
 export const PROBE_TEXT = 'Spare turn for dsh-superagent: it checks that the model route the settings name works after a failing '
   + 'call. Take no action and record no work; end the turn at once.'
@@ -111,17 +114,18 @@ export interface LimitHoldsHost {
   readonly health: HealthEntry
   /** DSH Cordis context: one warning per held route. */
   readonly context: Context
-  /** The main Session, which probes a held route when no Ticket waits on it on that route. */
+  /** The main Session, which probes a held route on the Eval route while it is idle. */
   readonly masterId: string
   readonly lifetime: AbortSignal
   closing(): boolean
+  /** When the deployment's main Session is busy with work of its own, so no spare turn of it is free to probe in. */
+  mainBusy(): boolean
   /**
    * Probes `route` with one spare turn of `sessionId`, which runs on it: the promise resolves once that turn ended without a
-   * failure and rejects with the failure it ended on. An error of starting the probe is no result of the route.
+   * failure and rejects with the failure it ended on. An error of starting the probe is no result of the route. A Session the
+   * deployment has not yet, such as a spare probe Session, is created on the way.
    */
   probe(sessionId: string, route: RouteIdentity, text: string): Promise<void>
-  /** The Worker Session of open ticket `ticketId` and the route it runs on, while no hold keeps its next turn back. */
-  heldWorker(ticketId: string): { sessionId: string; route: RouteIdentity } | undefined
   /** The open tickets any hold keeps from their next turn, as this process knows them. */
   waiting(): { ticketId: string }[]
   /** Starts a ticket that waited under a hold again, on whatever route the settings name now. */
@@ -368,14 +372,19 @@ export class LimitHolds {
     for (const timer of this.missed) clearTimeout(timer)
     this.missed.clear()
   }
-  /** The Session and route to probe a held route with: the first waiting Ticket's Session on that route, or the main Session on the Eval route. */
+  /**
+   * The Session and route to probe a held route with: a spare probe Session of the deployment's own, so that neither a
+   * Ticket's worker nor a person's main Session ever sees the probe; or the main Session, when it is idle and runs on the
+   * held route, which then needs no new Session.
+   */
   private probeSession(hold: Hold): { sessionId: string; route: RouteIdentity } | undefined {
-    for (const item of this.host.waiting()) {
-      const worker = this.host.heldWorker(item.ticketId)
-      if (worker && worker.route.provider === hold.provider && (hold.model === '' || hold.model === worker.route.model)) return worker
-    }
     const evalRoute = this.host.store.settings().eval.model
-    return evalRoute ? { sessionId: this.host.masterId, route: { ...evalRoute } } : undefined
+    const route = hold.model ? { provider: hold.provider, model: hold.model } : evalRoute ? { ...evalRoute } : undefined
+    if (!route) return undefined
+    if (evalRoute && evalRoute.provider === route.provider && evalRoute.model === route.model && !this.host.mainBusy()) {
+      return { sessionId: this.host.masterId, route }
+    }
+    return { sessionId: probeSessionId(hold.key), route }
   }
   /** Counts a failed probe and schedules the next on the backoff, which a stated reset time only postpones past. */
   private failedProbe(hold: Hold, error?: unknown): void {

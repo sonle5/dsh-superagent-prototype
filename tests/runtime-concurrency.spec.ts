@@ -1143,7 +1143,8 @@ describe('the Executor\'s parts', () => {
 })
 
 describe('a spent shared limit', () => {
-  const cooldown = () => Object.assign(new Error('model_cooldown: the Claude credential is cooling down'), { status: 429, providerRetryAfterMs: 93 * 3_600_000 })
+  // A spent shared limit on the route: a 429 no cooldown claims, which holds the route rather than retrying in place.
+  const cooldown = () => Object.assign(new Error('429 Too Many Requests: rate limit for this model'), { status: 429, providerRetryAfterMs: 93 * 3_600_000 })
   /** The worker's Session reports the model route it runs on, as DSH's does for each request. */
   const route = (sessionId: string, provider: string, model: string) => {
     const session = (h.agents.get(sessionId) as unknown as { session: { requestHeader: () => unknown } }).session
@@ -1227,7 +1228,7 @@ describe('a spent shared limit', () => {
     h.runtime.executor.resume()
     await h.runtime.idle()
     expect(h.runtime.executor.heldTickets().map(item => item.ticketId)).toEqual([one.ticket.id])
-    expect(h.runtime.executor.heldWorker(one.ticket.id)).toMatchObject({ sessionId: one.sessionId, route: { provider: 'one-nexus', model: 'dsv41f' } })
+    expect(h.runtime.limits.executorWaiting()).toBe(true)
     expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(false)
   })
   it('Resume now lifts every hold at once', async () => {
