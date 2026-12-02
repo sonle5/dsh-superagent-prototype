@@ -909,10 +909,11 @@ export class DshExecutor implements Executor {
   }
   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
     await agent.whenIdle()
-    // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
-    if (this.resuming.has(idle.id) || agent.status !== 'idle') return
-    // A turn that ended as turns do starts the count of passing failures again, and is no turn a hold cut off.
-    this.transient.delete(idle.id); this.held.delete(ticket.id)
+    // A turn that failed for a passing reason goes on after its backoff, and a turn a hold cut off goes on when the hold ends:
+    // neither is an end of the turn.
+    if (this.resuming.has(idle.id) || this.held.has(ticket.id) || agent.status !== 'idle') return
+    // A turn that ended as turns do starts the count of passing failures again.
+    this.transient.delete(idle.id)
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)

@@ -1158,6 +1158,8 @@ describe('a spent shared limit', () => {
     route(one.sessionId, 'one-nexus', 'dsv41f')
     fail(one.sessionId, cooldown())
     await waitUntil(() => h.runtime.limits.list().length === 1)
+    // The turn the hold cut off ends after the event's own handling.
+    await waitUntil(() => h.agents.get(one.sessionId)!.status === 'idle')
     await h.runtime.idle()
     const resetAt = Date.parse(h.runtime.limits.list()[0]!.resetAt ?? '')
     expect(h.runtime.limits.list()[0]).toMatchObject({ kind: 'model', provider: 'one-nexus', model: 'dsv41f' })
@@ -1173,6 +1175,8 @@ describe('a spent shared limit', () => {
     // The state view reports the hold, and no turn is retried meanwhile: nothing was told to the worker.
     expect((await h.api('GET', 'state')).body).toMatchObject({ holds: [expect.objectContaining({ provider: 'one-nexus', model: 'dsv41f' })] })
     expect(h.deliveries.mock.calls.map(([call]) => call.text).filter(text => text.includes('Your last turn failed for a passing reason'))).toEqual([])
+    // The cut-off turn's end leaves the ticket waiting for the hold, which resumes it.
+    expect(h.runtime.executor.heldTickets()).toEqual([{ ticketId: one.ticket.id }])
   })
   it('ends the hold when the settings switch the provider, and starts the ticket again on the new route', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
