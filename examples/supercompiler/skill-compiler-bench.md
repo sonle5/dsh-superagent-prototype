@@ -14,15 +14,20 @@ ROOT=$(python3 -c 'import json; print(json.load(open(".compiler-bench.json"))["r
 
 Turn 0 builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
 
-If zero.log ends in a traceback, read its last lines:
+Turn 0 failed when zero.log ends in a line starting `error:` and turn0.json is missing (compiler-bench prints one `error:` line, not a traceback). Read the lines above it and recover it yourself; every case below is yours, not a person's:
 
-- The start commit's build failed: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
-- Anything else: report blocked on the issue with its last lines.
+- `turn 0's build of <commit> failed`: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
+- `the baseline ran in <image>, turn 0 serves the start build <image>: rerun zero with --task`: the build is done but its reproduction did not finish; rerun as below (it has `--task`).
+- `--hours is needed: the lock records no reproduction window to book from`: rerun with `--hours H`, compiler-bench's own default for a recorded window: H = 3 × (0.75 + 2 × W), W the task's measurement window in hours (InferenceX's default is 1, so H = 8.25).
+- `the session's GPU-hour budget is recorded: a rerun of turn 0 may not change it`: rerun with `BUDGET` exactly as `.compiler-bench.json` has it.
+- `the session is past turn 0`: turn 0 is done; do not rerun it, go on to the turns.
+- Anything else, or the same error after one rerun: report blocked on the issue with the last lines of zero.log.
 
-The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, `START` the issue's "Start root", and `FIX` your fix (or `START_COMMIT` itself with `--retry`); run it in the background, it takes as long as turn 0:
+The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, `START` the issue's "Start root", and `FIX` your fix (`START_COMMIT` itself for `--retry` or a plain rerun). It runs detached in the pod like the first turn 0, keeps the failed log as `zero.<time>.log` and writes a new zero.log; wait for it the same way:
 
 ```sh
-cb zero --root "$ROOT" --start-root "$START" --budget-gpu-hours "$BUDGET" --commit "$FIX" --start-commit "$START_COMMIT" --task "$START/task.json" [--retry]
+pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & }' sh "$ROOT" \
+  --root "$ROOT" --start-root "$START" --budget-gpu-hours "$BUDGET" --commit "$FIX" --start-commit "$START_COMMIT" --task "$START/task.json" [--retry] [--hours H]
 ```
 
 ## A turn: the triple
@@ -30,7 +35,7 @@ cb zero --root "$ROOT" --start-root "$START" --budget-gpu-hours "$BUDGET" --comm
 Every turn submits exactly three things: the setup image by digest, the launch command, and the candidate.
 
 1. Commit your engine change on the Ticket branch `agent/$DSH_SUPERAGENT_NAME` and push it to the fork.
-2. Request its setup image with `cb build --root "$ROOT" "$COMMIT"` (the full 40-hex commit). It returns at once with `state`: `running`, `done` with `image` (`ghcr.io/sonle5/sglang-compiler@sha256:…`, the digest to submit), or `failed` with `log_tail`. Call it again to read the state; a commit already running or done is not built twice. A build takes a while, and its image then pays a cold boot on its first submit: keep submitting launch and candidate turns on the last digest meanwhile. After a failure, fix the cause (a commit not pushed, a compile error in `log_tail`), push a new commit and request that; `--retry` rebuilds the same commit only when the cause was outside it. A turn that only changes the launch or the candidate reuses the last digest. The image is built by the commit's own `compiler_adapter/Containerfile` (and `rust_image/`); an engine change that needs a different image (a new aiter commit, a dependency, a crate) edits that recipe in place in the same commit, never moving it. Rebuilding something the base image provides, such as aiter, takes far longer than the usual delta build, and the booked GPUs wait idle through it.
+2. Request its setup image with `cb build --root "$ROOT" "$COMMIT"` (the full 40-hex commit). It returns at once with `state`: `running`, `done` with `image` (`ghcr.io/sonle5/sglang-compiler@sha256:…`, the digest to submit), or `failed` with `log_tail`. Call it again to read the state; a commit already running or done is not built twice. A build takes a while, and its image then pays a cold boot on its first submit: keep submitting launch and candidate turns on the last digest meanwhile. After a failure, fix the cause (a commit not pushed, a compile error in `log_tail`), push a new commit and request that; `--retry` rebuilds the same commit only when the cause was outside it. A turn that only changes the launch or the candidate reuses the last digest. The image is built by the commit's own `compiler_adapter/Containerfile` (and `rust_image/`), the path nexus-compiler's engine file names; an engine change that needs a different image (a new aiter commit, a dependency, a crate) edits that recipe in place in the same commit, never moving it. The builder runs one build at a time, so builds requested by several agents queue. Rebuilding something the base image provides, such as aiter, takes far longer than the usual delta build, and the booked GPUs wait idle through it.
 3. Submit, with the launch as a JSON argv array and the candidate forward file on stdin (omit `--forward` for the stock forward):
 
 ```sh
@@ -41,7 +46,9 @@ A submit waits in the GPU queue and then runs the scoring window; run it in the 
 
 ## Reading the feedback
 
-The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `commit`, `launch`, `candidate`, `conformance`, `quality`, `correctness`, `window`, `controls`, `baseline`, `kernel_report`, `score` (`total_tok_s_per_gpu`, `vs_baseline_in_noise`, `client_exit`, `errors`, `run_root`, `wall_seconds`), `queue` (depth, tiers, seconds queued ahead, job times), `banked`, `not_banked`, `cost`, `error` and `outcome`. A turn counts only when `banked` says so; `not_banked` and `error` say why not. A score inside the baseline's noise (`vs_baseline_in_noise`) is no gain. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
+The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `commit`, `launch`, `candidate`, `gpus`, `conformance`, `quality`, `correctness`, `window` (the fast tier's `period_ms`), `controls` (its `verdict` against the session's nulls), `promotion`, `baseline`, `kernel_report`, `score` (`total_tok_s_per_gpu`, `vs_baseline_in_noise`, `client_exit`, `errors`, `run_root`, `wall_seconds`), `queue` (depth, tiers, seconds queued ahead, job times), `banked`, `not_banked`, `cost`, `error` and `outcome`.
+
+A candidate is judged in two steps. The fast tier scores it at the lock's depth against the session's nulls: `controls.verdict` must be separable and faster (`contrast_ms` below 0), or `promotion.promoted` is false and `promotion.reason` says why. A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it. Only a promoted candidate runs the slow tier, the launch at full depth with the scored client, which sets `score`; `promotion.promoted` stays true only if that run passes. A turn counts only when `banked` is true, which needs both; `not_banked` and `error` say why not. `score.vs_baseline_in_noise` is how far the slow-tier score is from turn 0's baseline, in its noise: read it to rank banked turns, not as the gain test. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
 
 After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
 

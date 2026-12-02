@@ -33,7 +33,7 @@ it('keeps the default team sections, names no merge CLI and registers the compil
 
 /** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body. */
 const START_COMMIT = '64beae2f9f'.padEnd(40, '0')
-function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined } = {}): { status: number; output: string; log: string; marker: string } {
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined } = {}): { status: number; output: string; log: string; marker: string; recorded: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
@@ -44,15 +44,21 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
   // fails it for another reason. `rev-parse --verify` resolves the fetched default branch to START_COMMIT.
   const agentFetch = pushed ? 'true' : `echo "fatal: ${fetchError ?? "couldn't find remote ref refs/heads/agent/tune-1"}" >&2; exit 128`
   stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"worktree add"*) mkdir -p "${ticket}";; *"rev-parse --verify"*) echo ${START_COMMIT};; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
-  stub('kubectl', '')
+  // The pod runs prepare's script on a local session root (setsid only logs); `started` is the start commit an earlier
+  // prepare recorded there with its zero.log ('' for an empty record). setsid is stubbed: turn 0 itself never runs.
+  const pod = join(root, 'pod')
+  mkdirSync(pod)
+  if (started !== undefined) { writeFileSync(join(pod, 'zero.log'), ''); writeFileSync(join(pod, 'start_commit'), started && `${started}\n`) }
+  stub('setsid', '')
+  stub('kubectl', `shift 6; script=$3; shift 5; sh -c "$script" sh "${pod}" "$@"`)
   try {
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin`,
       HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1', DSH_SUPERAGENT_GITHUB_NUMBER: '7',
       DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' } })
-    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8') }
+    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8') }
   } catch (error) {
     const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '' }
+    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '' }
   }
 }
 const issue = (budget: string) => `### Launch command or task row\n\ndsv41flash-mi355x\n\n### GPU-hour budget\n\n${budget}\n\n### Start root\n\n`
@@ -69,6 +75,7 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })
+  expect(run.recorded).toBe(`${START_COMMIT}\n`)
 })
 
 it('prepare resumes a Ticket on its pushed branch, starts a new one from the fork\'s default branch, and stops on other fetch errors', { timeout: 30_000 }, () => {
@@ -86,6 +93,32 @@ it('prepare resumes a Ticket on its pushed branch, starts a new one from the for
   expect(broken.status).toBe(1)
   expect(broken.output).toContain('fetching the Ticket branch')
   expect(broken.log).not.toMatch(/worktree add|^kubectl /m)
+})
+
+it('a retried prepare keeps the start commit turn 0 is building when the fork\'s default branch moved', { timeout: 30_000 }, () => {
+  const earlier = 'a1b2c3d4e5'.padEnd(40, '0')
+  const run = runPrepare(issue('2.5'), { pushed: false, started: earlier })
+  expect(run.status).toBe(0)
+  expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${earlier}`)
+  expect(JSON.parse(run.marker).start_commit).toBe(earlier)
+  expect(run.log).not.toMatch(/^setsid /m)
+  const bad = runPrepare(issue('2.5'), { started: '' })
+  expect(bad.status).toBe(1)
+  expect(bad.output).toContain('the pod returned no start commit')
+  expect(bad.log).not.toContain('worktree add')
+})
+
+it('the skill keeps every turn type with the agent and names compiler-bench build everywhere the profile lists its commands', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  expect(skill).toContain('cb build --root "$ROOT"')
+  expect(skill).toContain('zero.log ends in a line starting `error:`')
+  expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --task "\$START\/task.json"/)
+  for (const refusal of ['--hours is needed', 'rerun zero with --task', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
+  expect(skill).toContain('promotion')
+  const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
+  expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
+  expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
 })
 
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
