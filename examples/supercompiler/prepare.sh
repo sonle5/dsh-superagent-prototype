@@ -20,11 +20,13 @@ awk -v b="$BUDGET" 'BEGIN { exit !(b > 0) }' || fail "issue #$N: the GPU-hour bu
 [ -n "$START" ] || fail "issue #$N has no start root (the lock.json directory)"
 case "$START" in *[!A-Za-z0-9._/-]*) fail "issue #$N: the start root must be a plain path" ;; esac
 # The Ticket worktree on the branch the Ticket's pull request binds to: the fork's copy when a resumed Ticket pushed it,
-# otherwise the fork's base branch, the baseline engine's SGLang commit (2815eed4) with compiler_adapter (nexus-compiler #487).
+# otherwise the fork's default branch. Turn 0 builds and measures that default-branch commit, read from the fetched ref.
 REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET URL=https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git
-BASE=${SC_BASE_BRANCH:-compiler/base-2815eed4}
-git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/agent/$DSH_SUPERAGENT_NAME:$REF" 2>/dev/null ||
-  git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/$BASE:$REF" || fail "the fork has no base branch $BASE"
+git -C "$FORK" fetch --no-tags "$URL" "+HEAD:$REF-start" || fail "cannot fetch the fork's default branch"
+COMMIT=$(git -C "$FORK" rev-parse --verify "$REF-start^{commit}") || fail "cannot resolve the start commit"
+if ! E=$(git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/agent/$DSH_SUPERAGENT_NAME:$REF" 2>&1); then
+  case "$E" in *"couldn't find remote ref"*) git -C "$FORK" update-ref "$REF" "$COMMIT" ;; *) fail "fetching the Ticket branch: $E" ;; esac
+fi
 git -C "$FORK" worktree prune
 git -C "$FORK" worktree add -B "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "$REF"
 # Turn 0 books the session's GPUs through the platform runner, boots the engine and outlives this command's ten
@@ -34,8 +36,8 @@ kubectl exec -i -n supercompiler nexus-compiler -- sh -c '
   mkdir -p "$1" && cd "$1" || exit 1
   [ ! -e zero.log ] || { echo "$1: turn 0 already started; see zero.log" >&2; exit 0; }
   setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1" \
-    --start-root "$2" --budget-gpu-hours "$3" >zero.log 2>&1 </dev/null &
-' sh "$ROOT" "$START" "$BUDGET" || fail "could not start compiler-bench zero in the pod"
-printf '{"root": "%s", "issue": %s, "budget_gpu_hours": %s}\n' "$ROOT" "$N" "$BUDGET" >"$DSH_SUPERAGENT_DIR/.compiler-bench.json"
+    --start-root "$2" --budget-gpu-hours "$3" --commit "$4" >zero.log 2>&1 </dev/null &
+' sh "$ROOT" "$START" "$BUDGET" "$COMMIT" || fail "could not start compiler-bench zero in the pod"
+printf '{"root": "%s", "issue": %s, "budget_gpu_hours": %s, "start_commit": "%s"}\n' "$ROOT" "$N" "$BUDGET" "$COMMIT" >"$DSH_SUPERAGENT_DIR/.compiler-bench.json"
 echo .compiler-bench.json >>"$(git -C "$DSH_SUPERAGENT_DIR" rev-parse --path-format=absolute --git-path info/exclude)"
-echo "prepare: issue #$N, budget $BUDGET GPU-hours, compiler-bench root $ROOT (turn 0 running; see zero.log)"
+echo "prepare: issue #$N, budget $BUDGET GPU-hours, start commit $COMMIT, compiler-bench root $ROOT (turn 0 running; see zero.log)"

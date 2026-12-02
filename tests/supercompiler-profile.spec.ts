@@ -32,15 +32,18 @@ it('keeps the default team sections, names no merge CLI and registers the compil
 })
 
 /** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body. */
-function runPrepare(body: string, { pushed = true } = {}): { status: number; output: string; log: string; marker: string } {
+const START_COMMIT = '64beae2f9f'.padEnd(40, '0')
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined } = {}): { status: number; output: string; log: string; marker: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
   writeFileSync(join(root, 'body'), body)
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
   stub('gh', `cat "${join(root, 'body')}"`)
-  // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref.
-  stub('git', `case "$*" in *"refs/heads/agent/"*) ${pushed ? 'true' : 'exit 128'};; *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
+  // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref; `fetchError`
+  // fails it for another reason. `rev-parse --verify` resolves the fetched default branch to START_COMMIT.
+  const agentFetch = pushed ? 'true' : `echo "fatal: ${fetchError ?? "couldn't find remote ref refs/heads/agent/tune-1"}" >&2; exit 128`
+  stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"worktree add"*) mkdir -p "${ticket}";; *"rev-parse --verify"*) echo ${START_COMMIT};; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
   stub('kubectl', '')
   try {
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin`,
@@ -61,19 +64,28 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.status).toBe(0)
   expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body --jq .body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
-  expect(run.log).toMatch(/kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5$/ms)
+  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
+  expect(run.log).toContain('--commit "$4"')
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
-  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5 })
+  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })
 })
 
-it('prepare resumes a Ticket on its pushed branch and starts a new one from the fork\'s base branch', { timeout: 30_000 }, () => {
+it('prepare resumes a Ticket on its pushed branch, starts a new one from the fork\'s default branch, and stops on other fetch errors', { timeout: 30_000 }, () => {
   const fetches = (log: string) => log.split('\n').filter(line => / fetch /.test(line))
+  const start = expect.stringMatching(/\+HEAD:refs\/dsh-superagent\/t1-start$/)
   const resumed = runPrepare(issue('2.5'))
-  expect(fetches(resumed.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:refs\/dsh-superagent\/t1$/)])
+  expect(fetches(resumed.log)).toEqual([start, expect.stringMatching(/\+refs\/heads\/agent\/tune-1:refs\/dsh-superagent\/t1$/)])
+  expect(resumed.log).not.toContain('update-ref')
   const fresh = runPrepare(issue('2.5'), { pushed: false })
   expect(fresh.status).toBe(0)
-  expect(fetches(fresh.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:/), expect.stringMatching(/\+refs\/heads\/compiler\/base-2815eed4:refs\/dsh-superagent\/t1$/)])
+  expect(fetches(fresh.log)).toEqual([start, expect.stringMatching(/\+refs\/heads\/agent\/tune-1:/)])
+  expect(fresh.log).toContain(`update-ref refs/dsh-superagent/t1 ${START_COMMIT}`)
+  // A network or auth error is not "no branch yet": falling back would reset the agent's branch to main.
+  const broken = runPrepare(issue('2.5'), { pushed: false, fetchError: 'unable to access: Could not resolve host' })
+  expect(broken.status).toBe(1)
+  expect(broken.output).toContain('fetching the Ticket branch')
+  expect(broken.log).not.toMatch(/worktree add|^kubectl /m)
 })
 
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
