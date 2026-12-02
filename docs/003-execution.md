@@ -169,6 +169,19 @@ A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx,
 runs again, and a worker whose turn failed is told to go on. A turn that exhausts its output-token ceiling follows the same continuation
 policy, up to the same three retries. A failed prepare command, such as one that ran out of disk space, clears the Ticket directory and runs again after 5 seconds, doubling up to 5 minutes, up to `executor.prepareRetries` times (20 by default, 0 to 100); a run that could not clear the directory is not tried again.
 
+A provider-wide cooldown, an HTTP 429 whose body names `model_cooldown` (such as `All credentials for model … are cooling down`), is the provider's, not
+the Ticket's: the turn is held and resumed in place, its backoff doubling from 15 seconds up to 5 minutes, up to twelve times (about an hour) before
+the failure is reported as any other, with stage `provider-cooldown`. The Ticket keeps its state and claim meanwhile, and the silent-worker look below
+counts no such wait. The deployment tells the orchestrator of the outage once, in its Session, and no Ticket, Issue or pull request hears of it; its
+`models` health entry stays `error` while a Session waits for the provider and until a managed Session calls the provider successfully, and the first
+cooldown of an outage (none within a day before it, and no successful call since) starts a new one. A hold lives in the service process: after a
+restart, the Assignment starts again and a provider still cooling down is recognized and held afresh, while the silent-worker look starts its timer
+over. The report that ends a run whose waits ran out counts the waits: `attempt` is the number allowed, and `maxAttempts` the same.
+The deployment does not re-route the turn to another provider on its own; a person changes the Eval or Executor model on the Settings page, or the
+deployment's default model, to end an outage sooner. A conversation that follows a pull request is told `Completed. Canonical result and
+verification details: …` only by a run that reported itself `ready`, by a Ticket that ended, or by one that left no report; any other report is
+named (`Did not complete.`, `Blocked.`, `Not completed yet: <report>.`).
+
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 
 Its tools stay available, so a person can continue in the Session directly.
@@ -178,7 +191,7 @@ attempt and the provider retry count, so the panel can distinguish a provider ou
 
 A message to people about a failure keeps at most four lines of it: progress lines that commands such as `git checkout` redraw are dropped, and the full text stays in the Ticket's result.
 
-An Assignment whose Executor Session stopped without handing off, with no Report, only `progress` Reports, or no Report since its last delivered Input, no open question for a person and no waiting Input, fails its Ticket `executor.silenceMinutes` after its launch or the last such look (60 by default, 0 to 1440; 0 turns the check off), and its people hear of the failure. The check runs in the service process, so it waits while the service is down; a restart launches the Assignment again and starts the check over.
+An Assignment whose Executor Session stopped without handing off, with no Report, only `progress` Reports, or no Report since its last delivered Input, no open question for a person, no waiting Input and no wait for a provider cooldown, fails its Ticket `executor.silenceMinutes` after its launch or the last such look (60 by default, 0 to 1440; 0 turns the check off), and its people hear of the failure. The check runs in the service process, so it waits while the service is down; a restart launches the Assignment again and starts the check over.
 
 A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold.
 

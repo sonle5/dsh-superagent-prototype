@@ -5,7 +5,7 @@ import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host } from './helpers/host.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })

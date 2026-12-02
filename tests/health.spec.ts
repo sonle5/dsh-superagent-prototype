@@ -1,7 +1,7 @@
 /** Runtime health reporting: per-component error states and recovery on subsequent success. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Commands } from '../src/infra/commands.ts'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host } from './helpers/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })

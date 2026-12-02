@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, threadKey, ticketOutcome } from './model.ts'
-import type { ChannelRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, ReportState, Ticket, TicketOutcome, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
 
@@ -28,6 +28,17 @@ export interface Reply { id: string; status: ReplyStatus; reused: boolean }
  * an accept carries, and Assignments asks it to withdraw a question a report replaced. A result also posts a short linked
  * notice to the latest active followed Thread, keeping the full result in the Ticket's original conversation.
  */
+/**
+ * What a conversation is told about a result it can read at `url`: only a run that completed (reported `ready` or ended with
+ * its ticket) or one that left no report has a completed result to point at; a run that reported otherwise is named by it.
+ */
+function resultPointer(url: string, state: ReportState | TicketOutcome | undefined): string {
+  if (state === undefined || ['ready', 'merged', 'closed', 'completed'].includes(state)) return `Completed. Canonical result and verification details: ${url}`
+  const lead = state === 'failed' ? 'Did not complete.' : state === 'blocked' ? 'Blocked.' : `Not completed yet: ${state}.`
+  return `${lead} The ticket is ${url}`
+}
+
+/** Replies, answers, and the result notices a Ticket's people hear, queued through the Outbox. */
 export class Replies extends EnginePart {
   /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where that person's message was
@@ -118,8 +129,9 @@ export class Replies extends EnginePart {
     if (!channel || channel.thread === source.thread) return
     // One notice per pull request head and verdict: a later result that changes neither repeats the same pointer.
     const head = typeof latest.meta.head === 'string' ? latest.meta.head : ''
-    const verdict = ticketOutcome(ticket) ?? latestAssignment(ticket)?.report?.state ?? ''
-    this.options.outbox.send({ id: key('result-followup', latest.key, head, verdict), channel,
-      text: `Completed. Canonical result and verification details: ${url}`, kind: 'notice', ticketId: ticket.id })
+    const report = latestAssignment(ticket)?.report, state = report?.state
+    const verdict = ticketOutcome(ticket) ?? state ?? ''
+    this.options.outbox.send({ id: key('result-followup', latest.key, head, verdict), channel, text: resultPointer(url, state),
+      kind: 'notice', ticketId: ticket.id })
   }
 }
