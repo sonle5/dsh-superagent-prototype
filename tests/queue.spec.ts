@@ -1,6 +1,6 @@
 /** Effect queue migration and notice deduplication on the Runtime. */
 import { afterEach, expect, it, vi } from 'vitest'
-import { startRuntime, type Host } from './fixtures/host.ts'
+import { startRuntime, type Host } from './helpers/host.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })

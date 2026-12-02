@@ -1185,6 +1185,26 @@ describe('replies', () => {
     h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })
     expect(h.outbox.filter(message => message.kind === 'notice')).toEqual([])
   })
+  it('posts a failure instead of a completion notice for a run that ended on a provider cooldown', () => {
+    const h = harness()
+    const issue = (id: string, number: string) => trigger(id, { source: 'github', actor: { source: 'github', id: 'alice' },
+      threads: [{ source: 'github', id: number }],
+      channel: { source: 'github', thread: `github:${number}`, address: { number, url: `https://github.com/acme/widgets/issues/${number}` } } })
+    h.engine.receive(issue('1', '23'))
+    h.pump()
+    const ticketId = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Sync', scope: 'main', reason: 'requested' }).ticketId!
+    h.engine.bindThread(ticketId, { source: 'github', id: '25' }, true)
+    h.engine.receive(issue('2', '25'))
+    h.engine.report(ticketId, { state: 'failed', summary: 'All credentials for model claude-opus-5-5 are cooling down',
+      failure: { stage: 'provider-cooldown', provider: 'claude-sonle161290', model: 'claude-opus-5-5', attempt: 1, maxAttempts: 1 } })
+    h.engine.reply({ purpose: 'result', ticketId, text: 'Could not complete: the model provider was cooling down.' })
+    const notice = h.outbox.filter(message => message.kind === 'notice')
+    expect(notice).toHaveLength(1)
+    expect(notice[0]!.text).toContain('Did not complete.')
+    expect(notice[0]!.text).toContain('claude-sonle161290')
+    expect(notice[0]!.text).toContain('https://github.com/acme/widgets/issues/23')
+    expect(notice[0]!.text).not.toContain('Completed.')
+  })
 })
 describe('ticket commands', () => {
   it('ends a ticket by the same rule on a close and on a ready report: once no PR it opened is open, as the latest of them ended', () => {

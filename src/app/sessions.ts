@@ -20,6 +20,13 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import { coolingDown } from '../executor/dsh.ts'
+
+/**
+ * A provider cooldown in one outage: a failure of the same provider at most this after the last one seen belongs to that
+ * outage, whose notice was already sent; after it, the deployment notices another one.
+ */
+const OUTAGE_WINDOW_MS = 24 * 60 * 60_000
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -107,6 +114,10 @@ export class Sessions {
       if (result) host.effects.enqueue('result-fallback', requestId, result)
     }, { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+    // One notice per provider cooldown for the whole deployment, however many workers it holds back: the outage is the
+    // provider's, so no ticket, Issue or pull request hears of it. A cooldown recorded before the notice ran replaces it,
+    // so the main Session hears of the one outage once, with the latest of its refusals.
+    host.effects.handle('outage', (value, name) => this.inject(name, value, 'The model provider is cooling down', true), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -114,6 +125,12 @@ export class Sessions {
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
+    })
+    // A worker held by a provider cooldown is a pending state of the run, not a ticket failure to report: the deployment
+    // notices it once per outage, from the first turn DSH holds for the provider. DSH hands a Session its own events from
+    // the Session's scope, so a Session-scoped listener hears only the workers'.
+    ctx.inject(['agents'], scope => {
+      scope.on('session/event', (session, event) => this.cooldown(event))
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -207,13 +224,17 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
-  private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
+  /**
+   * Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. A `once` notice
+   * is named by its name alone, so the main Session hears of it once, as an outage it can only hear of once, however many
+   * of its payloads a pass queued.
+   */
+  private async inject(name: string, value: Record<string, unknown>, summary: string, once = false): Promise<void> {
     const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
     if ('error' in resolved) return
     // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
     const text = JSON.stringify(value)
-    await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
+    await this.agentDelivery.send(resolved.agent, once ? `notice:${name}` : `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
   }
   /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
   status() {
@@ -249,6 +270,31 @@ export class Sessions {
   modelRetry(sessionId: string | undefined) {
     const retry = sessionId ? this.retryHealth.get(sessionId) : undefined
     return retry ? { model_retry: retry } : {}
+  }
+  /**
+   * Records a model provider cooldown on the `models` health entry and notifies the main Session of it once per outage: a
+   * cooldown more than a day after the last one starts a new outage, whose notice names the provider and model.
+   */
+  private cooldown(event: unknown): void {
+    const known = event as { type: string; time: number; data?: unknown }
+    if (known.type !== 'llm/retry') return
+    const failure = (known.data as { failure?: unknown } | undefined)?.failure
+    if (coolingDown(failure)) this.outage(failure, known.time)
+  }
+  private outage(failure: unknown, at: number): void {
+    const route = coolingDown(failure)
+    if (!route) return
+    const last = this.host.store.get(KV.runtime.modelCooldown)
+    const since = last && at - Date.parse(last.at) < OUTAGE_WINDOW_MS ? last.since : new Date(at).toISOString()
+    this.host.store.set(KV.runtime.modelCooldown, { since, at: new Date(at).toISOString() })
+    const named = route.model ? `${route.provider}/${route.model}` : route.provider
+    this.host.health.set({ state: 'error', at: new Date(at).toISOString(),
+      detail: `The model provider is cooling down: ${named} refused a request (429 model_cooldown)` })
+    this.host.effects.enqueue('outage', `outage:${route.provider}:${since}`, {
+      provider_cooldown: { ...route, since, at: new Date(at).toISOString() },
+      note: 'Workers held by this outage retry in place while the provider cools down, and their tickets keep their state and claim. '
+        + 'No ticket, Issue or pull request has been told of it. If the waits run out, their runs report the provider failure.',
+    })
   }
   private updateModelHealth(): void {
     const retries = this.retryHealth.list()

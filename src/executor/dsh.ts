@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MessageId } from '@deepseek-ai/dsh-llm'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
@@ -31,6 +32,12 @@ const REMOVE_WORKSPACE = 'common=$(git -C "$1" rev-parse --path-format=absolute 
   + 'if [ -n "$common" ] && [ -d "$common" ]; then git --git-dir="$common" worktree prune; fi'
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+/**
+ * A worker turn held while its model provider cools down after a `429 model_cooldown` retries this many times in place, its
+ * backoff doubling from `COOLDOWN_BACKOFF_MS` up to `COOLDOWN_BACKOFF_LIMIT_MS`, before the failure is reported: the turn
+ * goes on by itself once the provider takes it again, and the ticket keeps its state and claim while it waits (about an hour).
+ */
+const COOLDOWN_TRIES = 12, COOLDOWN_BACKOFF_MS = 15_000, COOLDOWN_BACKOFF_LIMIT_MS = 5 * 60_000
 /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
@@ -60,6 +67,16 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
+/** The model provider and model a response that refused a request for its credentials' cooldown names, or undefined for another response. */
+export function coolingDown(error: unknown): { provider: string; model?: string } | undefined {
+  const value = record(error) ? error as Record<string, unknown> : undefined
+  const named = (part: unknown) => typeof part === 'string' && /model_cooldown/i.test(part)
+  if (value?.status !== 429 || ![value.code, value.type, value.message].some(named)) return undefined
+  // The body names the model, such as "All credentials for model claude-opus-5-5 are cooling down"; the failure may name both.
+  const model = typeof value.model === 'string' ? value.model
+    : /All credentials for model ([A-Za-z0-9._:/-]{1,200})/i.exec(String(value.message ?? ''))?.[1]
+  return { provider: typeof value.provider === 'string' ? value.provider : 'unknown', ...(model ? { model } : {}) }
+}
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const maxTokenError = (): Error => Object.assign(new Error('Model output token limit reached before the turn produced a usable result.'),
   { code: 'MAX_TOKENS' })
@@ -75,6 +92,7 @@ function failureStage(error: unknown): string {
     TRANSPORT: 'transport',
   }
   if (stages[code]) return stages[code]
+  if (coolingDown(error)) return 'provider-cooldown'
   const status = record(error) && typeof error.status === 'number' ? error.status : undefined
   if (status === 408 || /tim(?:e|ed) out|ETIMEDOUT/i.test(String(error))) return 'timeout'
   if (status === 429) return 'rate-limit'
@@ -186,6 +204,8 @@ const RESUMED = 'This ticket ended earlier and the message that follows, on its 
   + 'for another ticket, hand it back with orchestrator_trigger_handback and report dropped; if it needs nothing, such as thanks, '
   + 'report dropped without a message. Report ready when the follow-up is done. Do not repeat completed work.'
 const RETRIED = 'A person retried this ticket. Continue the assignment from the current worktree, git history and PR state.'
+const RETRY_STEP = 'Your last turn stopped when the model provider was cooling down; it is ready again. Continue the assignment from where you '
+  + 'stopped, without repeating work you already did.'
 /** Formats a policy-change input for the worker; inputs recorded before `effect` existed fall back to a general notice. */
 function policyMessage(effect?: PolicyEffect): string {
   if (!effect) return 'Policy change: the access or admission rules changed. Check that the remaining work stays within the assignment.'
@@ -285,6 +305,11 @@ export class DshExecutor implements Executor {
   private readonly personal = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /**
+   * Assignment IDs whose worker turn is held for a model provider cooldown, mapped to the waiting worker's request ID, which
+   * the in-place retry ends. The watchdog counts no such wait, and the wait ends with the Assignment's stop.
+   */
+  private readonly cooling = new Map<string, string>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     // An idle worker with a queued delivery counts as waking unless that delivery failed, so a freed slot goes to it before a new launch.
@@ -428,12 +453,16 @@ export class DshExecutor implements Executor {
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.transient.delete(`prepare:${assignment.id}`)
+    // A turn held for a provider cooldown ends with the Assignment: its waiting worker hears nothing more of it.
+    const cooling = this.cooling.get(assignment.id)
+    this.cooling.delete(assignment.id)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
+      if (cooling) this.host.context.agents.get(sessionId as SessionId)?.inbox.remove(MessageId(cooling))
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
       this.stopWork(ticket.id, reason)
@@ -588,7 +617,10 @@ export class DshExecutor implements Executor {
       // A report before the last delivered Input is stale: the worker took up new work after it.
       const report = assignment.report, stale = !!report && !!assignment.deliveredAt && assignment.deliveredAt >= report.at
       const silent = (!report || report.state === 'progress' || stale) && !ticket.attention && !ticket.undelivered.length
-      if (this.running(ticket) || this.resuming.has(assignmentId) || this.stopping.has(ticketId) || !silent) { this.watch(ticketId, assignmentId); return }
+      // A turn held for a provider cooldown is not a worker that stopped: it waits for the provider, and the look moves on.
+      if (this.running(ticket) || this.cooling.has(assignmentId) || this.resuming.has(assignmentId) || this.stopping.has(ticketId) || !silent) {
+        this.watch(ticketId, assignmentId); return
+      }
       void this.background(Promise.resolve().then(() => {
         this.failed(ticketId, `The worker stopped without reporting for ${minutes} minutes. Retry the ticket or send it a message to continue.`)
       }))
@@ -635,6 +667,8 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
+      // A provider-wide cooldown holds the turn in place, under its own bounded backoff, without the ticket hearing of it.
+      if (coolingDown(error)) { this.coolUntil(ticket.id, assignment.id, agent, error); return }
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       const passing = transient(error)
       void this.background(Promise.resolve().then(() => {
@@ -708,6 +742,45 @@ export class DshExecutor implements Executor {
     if (tries >= this.host.store.settings().executor.prepareRetries) { this.transient.delete(key); return false }
     this.transient.set(key, tries + 1)
     return true
+  }
+  /**
+   * Holds a worker turn whose model provider is cooling down, and wakes it once the provider has had its backoff time: the
+   * ticket keeps its state and claim, and nothing of the failure reaches its people. The turn DSH failed goes on there, and
+   * a failure of it before that wake joins the wait. After `COOLDOWN_TRIES` waits without the provider taking the request
+   * again, the failure is reported as any other.
+   */
+  private coolUntil(ticketId: string, assignmentId: string, agent: Agent, error: unknown): void {
+    const waits = this.transient.get(`cool:${assignmentId}`) ?? 0
+    if (waits >= COOLDOWN_TRIES) { this.failed(ticketId, String(error), this.failure(agent, error, 1, 1)); return }
+    this.transient.set(`cool:${assignmentId}`, waits + 1)
+    if (!this.cooling.has(assignmentId)) {
+      const requestId = `cooldown:${assignmentId}:${waits + 1}`
+      this.cooling.set(assignmentId, requestId)
+      this.wakeLater(ticketId, assignmentId, requestId, RETRY_STEP, Math.min(COOLDOWN_BACKOFF_MS * 2 ** waits, COOLDOWN_BACKOFF_LIMIT_MS))
+    }
+  }
+  /**
+   * Wakes the worker of the running Assignment `assignmentId` with `text` once `backoff` passed, in a wake slot it waits for
+   * while processing is paused or no slot is free, and does nothing once the Assignment no longer runs.
+   */
+  private wakeLater(ticketId: string, assignmentId: string, requestId: string, text: string, backoff: number): void {
+    const go = () => {
+      if (this.host.closing()) return
+      const ticket = this.host.store.tickets.get(ticketId)
+      if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
+      if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
+      // The turn DSH failed may have ended long before its backoff, so waking its worker is no hand-off to a person, whose
+      // extra slot a person's own message keeps.
+      const waking = !this.running(ticket)
+      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+        if (!(failure instanceof Later)) throw failure
+        this.after(SLOT_WAIT_MS, go); return
+      }
+      this.cooling.delete(assignmentId)
+      const sent = this.host.sessions.prompt(workerSessionId(ticketId), requestId, text, 'queue')
+      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId) }))
+    }
+    this.after(backoff, go)
   }
   /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {

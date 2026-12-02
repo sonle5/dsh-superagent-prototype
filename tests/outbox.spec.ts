@@ -4,7 +4,7 @@ import { z } from 'zod'
 import type { OutboundMessage } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host } from './helpers/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })

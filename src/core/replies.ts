@@ -119,7 +119,13 @@ export class Replies extends EnginePart {
     // One notice per pull request head and verdict: a later result that changes neither repeats the same pointer.
     const head = typeof latest.meta.head === 'string' ? latest.meta.head : ''
     const verdict = ticketOutcome(ticket) ?? latestAssignment(ticket)?.report?.state ?? ''
+    // Only a run that completed has a canonical result to point at; a run that ended in a provider failure says so instead.
+    const report = latestAssignment(ticket)?.report
+    const failure = report?.state === 'failed' && report.failure?.stage === 'provider-cooldown'
+      ? ` The model provider ${report.failure.provider ? `${report.failure.provider} ` : ''}was cooling down (429 model_cooldown)`
+        + `${report.failure.model ? ` for ${report.failure.model}` : ''}, so the run ended before a result was ready.` : ''
     this.options.outbox.send({ id: key('result-followup', latest.key, head, verdict), channel,
-      text: `Completed. Canonical result and verification details: ${url}`, kind: 'notice', ticketId: ticket.id })
+      text: failure ? `Did not complete.${failure} The ticket is ${url}` : `Completed. Canonical result and verification details: ${url}`,
+      kind: 'notice', ticketId: ticket.id })
   }
 }

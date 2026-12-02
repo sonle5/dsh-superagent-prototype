@@ -23,6 +23,8 @@ export interface EffectPayloads {
   'result-fallback': ResultSettlement
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
+  /** Tell the main Session once that the deployment's model provider is cooling down; the key names the outage. */
+  outage: { provider_cooldown: { provider: string; model?: string; since: string; at: string }; note: string }
 }
 export type EffectKind = keyof EffectPayloads
 /** The worker report whose result must reach people even when the orchestrator omits a final reply. */

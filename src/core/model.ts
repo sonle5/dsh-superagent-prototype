@@ -59,6 +59,8 @@ export interface TriggerDisposition {
   acked?: string[]
   at: string
 }
+/** The latest model provider cooldown the deployment saw, which starts a new outage once it is an hour old. */
+export interface ProviderCooldown { since: string; at: string }
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
 export interface FollowupRecords {
   tickets: { get(id: string): Ticket | undefined }
