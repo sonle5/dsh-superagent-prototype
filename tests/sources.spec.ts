@@ -94,6 +94,8 @@ function github(h: ReturnType<typeof host>, routes: Record<string, unknown>): st
 /** The workflow declaration's path, which a repository without one answers with 404. */
 const NO_FLOW = 'contents/.github/superagent.yml'
 const bare = (reads: string[]) => reads.map(path => path.split('?')[0])
+/** Open Issues assigned to the agent and open PRs, which the request reconcile sweep lists; none here. */
+const NO_OPEN_REQUESTS = { issues: [], pulls: [] }
 describe('feishu source', () => {
   it('registers its kind without a bot, and names on its health what setup still needs', async () => {
     const run = async (overrides: Partial<SourceContextDeps>) => {
@@ -870,7 +872,7 @@ describe('github source', () => {
       request(4, 'agent-bot', 'agent-bot'), { id: 5, event: 'labeled', actor: { login: 'alice' }, created_at: '2026-09-09T00:00:00Z' }]
     const requestedPoll = async () => {
       h.store.set('github-since', '2026-09-08T00:00:00.000Z'); h.store.set('github-cursor:9', '2026-09-08T00:00:00.000Z')
-      github(h, { notifications: [{ ...notification(9, 'pulls'), reason: 'review_requested' }], 'pulls/9': pr, 'issues/9/events': events })
+      github(h, { notifications: [{ ...notification(9, 'pulls'), reason: 'review_requested' }], 'pulls/9': pr, 'issues/9/events': events, ...NO_OPEN_REQUESTS })
       await pollRound(h)
     }
     // Off by default: a review request is not read.
@@ -885,7 +887,7 @@ describe('github source', () => {
     // An allowed requester asks explicitly.
     expect(h.engine.candidate(requested[0]!.id)?.strength).toBe('explicit')
     // A notification for any other reason reads no review requests.
-    github(h, { notifications: [notification(9, 'pulls')], 'pulls/9': pr, 'issues/9/events': events })
+    github(h, { notifications: [notification(9, 'pulls')], 'pulls/9': pr, 'issues/9/events': events, ...NO_OPEN_REQUESTS })
     h.receive.mockClear()
     await pollRound(h)
     expect(h.receive.mock.calls.filter(([trigger]) => trigger.meta.kind === 'review_request')).toEqual([])
@@ -907,7 +909,7 @@ describe('github source', () => {
       h.store.set('github-since', '2026-09-08T00:00:00.000Z')
       for (const number of [7, 9]) h.store.set(`github-cursor:${number}`, '2026-09-08T00:00:00.000Z')
       github(h, { notifications: [{ ...notification(7), reason }, { ...notification(9, 'pulls'), reason }], 'issues/7': issue, 'pulls/9': pr,
-        'issues/7/events': events, 'issues/9/events': events })
+        'issues/7/events': events, 'issues/9/events': events, ...NO_OPEN_REQUESTS })
       h.receive.mockClear()
       await pollRound(h)
       return h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'assignment')
@@ -947,12 +949,52 @@ describe('github source', () => {
     for (const [reason, number, kind] of [['review_requested', 9, 'review_request'], ['assign', 11, 'assignment']] as const) {
       h.store.set('github-since', '2026-09-08T00:00:00.000Z'); h.store.set(`github-cursor:${number}`, '2026-09-08T00:00:00.000Z')
       github(h, { notifications: [{ ...notification(number, 'pulls'), reason }], [`pulls/${number}`]: { ...pr, number },
-        [`issues/${number}/events`]: events })
+        [`issues/${number}/events`]: events, ...NO_OPEN_REQUESTS })
       h.receive.mockClear()
       await pollRound(h)
       const [trigger] = h.receive.mock.calls.map(([item]) => item).filter(item => item.meta.kind === kind)
       expect(h.engine.candidate(trigger!.id)?.strength).toBe('explicit')
     }
+    h.store.close()
+  })
+  it('takes in open assignments and review requests that arrived without a notification, once per sweep interval', async () => {
+    const h = host()
+    const issue = { id: 7, number: 7, title: 'Brand residue', body: 'Remove the old name', state: 'open', user: { login: 'carol' },
+      created_at: '2026-08-01T00:00:00Z', html_url: 'https://github.com/acme/widgets/issues/7' }
+    const pull = (number: number, reviewer: string) => ({ ...issue, id: number, number, title: 'Fix the margin', body: 'Adds padding',
+      html_url: `https://github.com/acme/widgets/pull/${number}`, pull_request: { url: `https://api.github.com/repos/acme/widgets/pulls/${number}` },
+      requested_reviewers: [{ login: reviewer }] })
+    // A request older than any cursor, such as one GitHub delivered no notification for, is still read.
+    const at = '2026-08-02T00:00:00Z'
+    const assigned = { id: 3, event: 'assigned', actor: { login: 'agent-bot', type: 'User' }, created_at: at, assignee: { login: 'agent-bot' },
+      assigner: { login: 'alice', type: 'User' } }
+    const requested = { id: 4, event: 'review_requested', actor: { login: 'github-actions[bot]', type: 'Bot' }, created_at: at,
+      requested_reviewer: { login: 'agent-bot' } }
+    const routes = { notifications: [], issues: [issue], pulls: [pull(12, 'agent-bot'), pull(13, 'bob')],
+      'issues/7/events': [assigned], 'issues/12/events': [requested], 'issues/13/events': [requested] }
+    const kinds = () => h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'assignment' || trigger.meta.kind === 'review_request')
+    // Off by default: nothing is listed.
+    expect(bare(github(h, routes)).filter(path => path === 'issues' || path === 'pulls')).toEqual([])
+    await pollRound(h)
+    h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+      github: { enabled: true, config: { reviewRequests: true, assignments: true } } } })
+    let reads = github(h, routes)
+    await pollRound(h)
+    expect(reads).toContain('issues?assignee=agent-bot&state=open&per_page=100')
+    expect(bare(reads)).not.toContain('issues/13/events')
+    expect(kinds().map(trigger => trigger.id)).toEqual([key('github-assignment', '7', '3'), key('github-review-request', '12', '4')])
+    expect(kinds()[1]).toMatchObject({ actor: { source: 'github', id: 'github-actions[bot]' }, meta: { number: 12, isPr: true, kind: 'review_request' } })
+    // Within the sweep interval nothing is listed again.
+    reads = github(h, routes)
+    await pollRound(h)
+    expect(bare(reads).filter(path => path === 'issues' || path === 'pulls')).toEqual([])
+    // After it, the same requests are read again and are duplicates.
+    h.store.set('github-reconcile', '2026-09-01T00:00:00.000Z')
+    h.receive.mockClear()
+    reads = github(h, routes)
+    await pollRound(h)
+    expect(kinds()).toHaveLength(2)
+    expect(await Promise.all(h.receive.mock.results.map(result => result.value))).toEqual(['duplicate', 'duplicate'])
     h.store.close()
   })
   it('reads a subscribed default-branch CI Thread as no Issue, and keeps no poll error on it', async () => {

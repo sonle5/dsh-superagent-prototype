@@ -156,6 +156,8 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 The GitHub Source also sweeps each open pull request the agent opened for a live Ticket, at most once per `sweepSeconds` (default 3600). A conflict with the base branch is a Trigger asking the worker to merge or rebase the base and resolve it, once per head commit. A draft whose Ticket last reported `ready`, `waiting` or `dropped` at least `staleDraftSeconds` (default 3600) ago is a Trigger asking the worker to finish it or close it with a reason, once per report. A pull request approved at least `approvedSeconds` (default 3600) ago that is not merging, because auto-merge is off, the branch rules block it, or CI failed or is running without auto-merge, gets one notice naming why per head commit and approval; the sweep reports CI and does not retry it. The Source marks a draft pull request's Thread with `draft`, and a Ticket's result posts no completion notice on it.
 
+With `reviewRequests` or `assignments` on, the GitHub Source also lists, at most once per `sweepSeconds`, the open Issues and pull requests assigned to the agent and the open pull requests that request its review, and reads each one's request events whatever their age. A request GitHub sent no notification for, such as a review request made with a workflow's `GITHUB_TOKEN`, therefore still arrives. Trigger IDs make requests already taken in duplicates. A failed listing or read fails the round and is retried in the next round.
+
 ## Failure and recovery
 
 ### Executor blocked or failed
