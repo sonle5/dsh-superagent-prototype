@@ -54,8 +54,8 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'pollSeconds', type: 'number', advanced: true, min: 60, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' }, hint: { zh: 'GitHub 要求更长间隔时以 GitHub 为准。', en: 'A longer interval requested by GitHub wins.' } },
     { key: 'idlePollSeconds', type: 'number', advanced: true, min: 60, max: 86400, label: { zh: '空闲讨论的轮询间隔 / 秒', en: 'Idle Thread polling interval / seconds' },
       hint: { zh: '没有进行中工单的已订阅 Issue 和 PR 最多每隔这么久读一次；点名智能体的消息仍随通知每轮到达。', en: 'A subscribed Issue or PR with no live Ticket is read at most this often; messages that address the agent still arrive with notifications every round.' } },
-    { key: 'sweepSeconds', type: 'number', advanced: true, min: 60, max: 86400, label: { zh: '自己 PR 的巡检间隔 / 秒', en: 'Own pull request sweep interval / seconds' },
-      hint: { zh: '智能体为进行中工单开的 PR 最多每隔这么久检查一次：与目标分支冲突、工作停下后仍是草稿、已批准却没有合并。', en: 'A pull request the agent opened for a live Ticket is checked at most this often for a conflict with its base, a draft left after its work stopped, and an approval that does not merge.' } },
+    { key: 'sweepSeconds', type: 'number', advanced: true, min: 60, max: 86400, label: { zh: '巡检间隔 / 秒', en: 'Sweep interval / seconds' },
+      hint: { zh: '智能体为进行中工单开的 PR 最多每隔这么久检查一次：与目标分支冲突、工作停下后仍是草稿、已批准却没有合并。打开审查请求或指派时，也按这个间隔核对仍在等待智能体的请求。', en: 'A pull request the agent opened for a live Ticket is checked at most this often for a conflict with its base, a draft left after its work stopped, and an approval that does not merge. With review requests or assignments on, open requests to the agent are checked at this interval too.' } },
     { key: 'staleDraftSeconds', type: 'number', advanced: true, min: 0, max: 604800, label: { zh: '草稿 PR 停滞多久后提醒 / 秒', en: 'Draft pull request grace / seconds' },
       hint: { zh: '工单最后报告就绪、等待或放弃这么久后，它的 PR 仍是草稿时，提醒智能体完成或说明原因后关闭。', en: 'When a Ticket last reported ready, waiting or dropped this long ago and its pull request is still a draft, the agent is asked to finish it or close it with a reason.' } },
     { key: 'approvedSeconds', type: 'number', advanced: true, min: 0, max: 604800, label: { zh: '已批准未合并多久后说明 / 秒', en: 'Approved but not merging grace / seconds' },
@@ -72,9 +72,9 @@ export const githubKind: SourceKind<GithubConfig> = {
     { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
       hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy\'s admission table decides whether they become candidates.' } },
     { key: 'reviewRequests', type: 'switch', label: { zh: '把审查请求当作点名', en: 'Treat review requests as addressed' },
-      hint: { zh: '打开后，有人在 PR 上请求智能体审查时，算作点名智能体的请求，请求人是发送者。需要读取账号通知。', en: 'A request that the agent review a pull request addresses the agent, with the requester as its sender. Needs the account notification inbox.' } },
+      hint: { zh: '打开后，有人在 PR 上请求智能体审查时，算作点名智能体的请求，请求人是发送者。随通知到达，并且每个巡检间隔核对一次仍在等待的审查请求。', en: 'A request that the agent review a pull request addresses the agent, with the requester as its sender. It arrives with notifications, and open pull requests still requesting the agent\'s review are checked once per sweep interval.' } },
     { key: 'assignments', type: 'switch', label: { zh: '把指派当作点名', en: 'Treat assignments as addressed' },
-      hint: { zh: '打开后，有人把 Issue 或 PR 指派给智能体时，算作点名智能体的请求，指派人是发送者。需要读取账号通知。', en: 'Assigning the agent to an Issue or pull request addresses the agent, with the assigner as its sender. Needs the account notification inbox.' } }],
+      hint: { zh: '打开后，有人把 Issue 或 PR 指派给智能体时，算作点名智能体的请求，指派人是发送者。随通知到达，并且每个巡检间隔核对一次指派给智能体的未关闭 Issue 和 PR。', en: 'Assigning the agent to an Issue or pull request addresses the agent, with the assigner as its sender. It arrives with notifications, and open Issues and pull requests assigned to the agent are checked once per sweep interval.' } }],
   // What the Source observes across the repository it receives in full; elsewhere, only what addresses the agent.
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
@@ -301,7 +301,8 @@ async function pollBranchCi(ctx: SourceContext, round: Round): Promise<void> {
   ctx.state.set(KV.github.branchCi, { branch, failures: now, revision })
 }
 /**
- * One polling round: notifications, then observed repository streams, then the PRs of open tickets with their CI, then
+ * One polling round: notifications, then observed repository streams, then open requests to the agent, then the PRs of open
+ * tickets with their CI, then
  * subscribed Threads. Each step and each Issue, PR, or Thread fails independently so all steps run before the round fails.
  * Other read failures (including 404) fail the round toward the error threshold, whereas deleted (410) or abandoned
  * (24h+) threads are recorded only on the thread and in health detail.
@@ -314,6 +315,7 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     ? { value: { count: 0, interval: Math.max(60, config.pollSeconds) } }
     : await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   await pollRepository(ctx, round)
+  await reconcileRequests(ctx, round)
   await pollFlow(ctx, round)
   await pollTicketPulls(ctx, signal, round)
   await pollThreads(ctx, signal, round)
@@ -440,6 +442,46 @@ async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, 
       await ctx.receive(assignmentTrigger(opened, isPr, event))
     }
   }
+}
+const OpenRequestSchema = IssueSchema.extend({ requested_reviewers: z.array(z.looseObject({ login: z.string() })).nullish() })
+/**
+ * At most once per `sweepSeconds`, takes in the open Issues and PRs assigned to the agent and the open PRs requesting its
+ * review, for the switches that are on, so a request GitHub delivered no notification for still arrives. Every request
+ * event of each is read; Trigger IDs make repeats duplicates. A failed listing fails the round and is retried next round.
+ */
+async function reconcileRequests(ctx: SourceContext, round: Round): Promise<void> {
+  const config = ctx.config<GithubConfig>(SOURCE)
+  if (!config || (!config.reviewRequests && !config.assignments)) return
+  const now = Date.parse(round.started)
+  if (now - Date.parse(ctx.state.get(KV.github.reconcile) ?? '') < config.sweepSeconds * 1000) return
+  const { login } = ctx.deployment.github
+  const commands = ctx.commands.withSignal(round.signal)
+  const since = new Date(0).toISOString()
+  const items = new Map<number, { opened: Opened; retry: Retry }>()
+  try {
+    if (config.assignments) {
+      for (const issue of await commands.pages(OpenRequestSchema, `issues?assignee=${encodeURIComponent(login)}&state=open&per_page=100`, round.tally)) {
+        items.set(issue.number, { opened: issue, retry: { since, pr: !!issue.pull_request, assigned: true } })
+      }
+    }
+    if (config.reviewRequests) {
+      for (const pull of await commands.pages(OpenRequestSchema, 'pulls?state=open&per_page=100', round.tally)) {
+        if (!pull.requested_reviewers?.some(reviewer => sameName(reviewer.login, login))) continue
+        const retry = items.get(pull.number)?.retry
+        items.set(pull.number, { opened: pull, retry: { ...retry, since, pr: true, reviewRequested: true } })
+      }
+    }
+  } catch (error) {
+    if (!stopped(ctx, round)) round.failures.push(`open requests: ${String(error)}`)
+    return
+  }
+  let complete = true
+  for (const [number, { opened, retry }] of items) {
+    if (stopped(ctx, round)) return
+    try { await intakeRequests(ctx, round, opened, retry.pr, retry) }
+    catch (error) { complete = false; if (!stopped(ctx, round)) failed(ctx, round, number, error) }
+  }
+  if (complete) ctx.state.set(KV.github.reconcile, round.started)
 }
 /** Reads and observes a PR at most once per polling round. */
 function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
