@@ -172,9 +172,15 @@ policy, up to the same three retries. A failed prepare command, such as one that
 A provider-wide cooldown, an HTTP 429 whose body names `model_cooldown` (such as `All credentials for model … are cooling down`), is the provider's, not
 the Ticket's: the turn is held and resumed in place, its backoff doubling from 15 seconds up to 5 minutes, up to twelve times (about an hour) before
 the failure is reported as any other, with stage `provider-cooldown`. The Ticket keeps its state and claim meanwhile, and the silent-worker look below
-counts no such wait. The deployment tells the orchestrator of the outage once, in its Session, and no Ticket, Issue or pull request hears of it. The
-deployment does not re-route the turn to another provider on its own; a person changes the Eval or Executor model on the Settings page, or the
-deployment's default model, to end an outage sooner.
+counts no such wait. The deployment tells the orchestrator of the outage once, in its Session, and no Ticket, Issue or pull request hears of it; its
+`models` health entry stays `error` while a Session waits for the provider and until a managed Session calls the provider successfully, and the first
+cooldown of an outage (none within a day before it, and no successful call since) starts a new one. A hold lives in the service process: after a
+restart, the Assignment starts again and a provider still cooling down is recognized and held afresh, while the silent-worker look starts its timer
+over. The report that ends a run whose waits ran out counts the waits: `attempt` is the number allowed, and `maxAttempts` the same.
+The deployment does not re-route the turn to another provider on its own; a person changes the Eval or Executor model on the Settings page, or the
+deployment's default model, to end an outage sooner. A conversation that follows a pull request is told `Completed. Canonical result and
+verification details: …` only by a run that reported itself `ready`, by a Ticket that ended, or by one that left no report; any other report is
+named (`Did not complete.`, `Blocked.`, `Not completed yet: <report>.`).
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 

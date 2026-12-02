@@ -31,7 +31,7 @@ export const KV = {
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id'), /** The latest model provider cooldown, which makes one outage until an hour passes. */
+  runtime: { masterId: record<string>('master-id'), /** The latest model provider cooldown; later ones belong to the same outage until a day passed or a call succeeded. */
     modelCooldown: record<ProviderCooldown>('model-cooldown') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },

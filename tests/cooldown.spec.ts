@@ -90,6 +90,33 @@ describe('a model provider cooling down', () => {
     await h.runtime.idle()
     expect(outages()).toHaveLength(1)
   })
+  it('keeps the outage on the model health entry while it lasts, and ends it when every waiting Session is answered', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const sessions = (h.runtime as unknown as { sessions: { cooldown: (id: string, event: unknown) => void } }).sessions
+    const route = (model: string, provider = 'claude-sonle161290') => ({ type: 'llm/retry', time: Date.parse('2026-12-02T03:00:00Z'),
+      data: { failure: { status: 429, code: 'model_cooldown', message: `All credentials for model ${model} are cooling down`, provider } } })
+    const answered = (model = 'claude-opus-5-5') => ({ type: 'assistant/message', time: Date.parse('2026-12-02T03:01:00Z'),
+      data: { message: { content: [], source: { provider: 'claude-sonle161290', model } } } })
+    sessions.cooldown(one.sessionId, route('claude-opus-5-5'))
+    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('claude-sonle161290/claude-opus-5-5') })
+    // The other worker waits for another model of the same provider; a Session over its budget is named beside them.
+    sessions.cooldown(two.sessionId, route('claude-sonnet-5', 'one-nexus'))
+    expect(h.runtime.health.models).toMatchObject({ state: 'error',
+      detail: expect.stringMatching(/Sessions are waiting for .*claude-sonle161290\/claude-opus-5-5.*one-nexus\/claude-sonnet-5/) })
+    // One worker is answered: the entry stays in error for the other, and nothing says another outage began.
+    sessions.cooldown(one.sessionId, answered())
+    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('1 Session is waiting') })
+    expect(h.runtime.store.get(KV.runtime.modelCooldown)).toMatchObject({ since: '2026-12-02T03:00:00.000Z' })
+    // The last one is answered: no Session waits, and the next cooldown is a new outage.
+    sessions.cooldown(two.sessionId, answered('claude-sonnet-5'))
+    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('cooled down since') })
+    // The deployment already looks for a new outage: another cooldown belongs to it, and other events change nothing.
+    sessions.cooldown(one.sessionId, route('claude-opus-5-5'))
+    expect(h.runtime.store.get(KV.runtime.modelCooldown)).toMatchObject({ since: '2026-12-02T03:00:00.000Z' })
+    expect(h.runtime.health.models).toMatchObject({ state: 'error', detail: expect.stringContaining('1 Session is waiting') })
+    sessions.cooldown(one.sessionId, answered())
+  })
   it('ends one request per worker on the provider failure once the waits run out, and posts no completed result', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
@@ -127,7 +154,7 @@ describe('a model provider cooling down', () => {
     // publishes for the report, and DSH's retry of that waits for the orchestrator: with it idle, soon after.
     await vi.waitFor(() => expect(receipts().map(message => message.text).some(text => /^Could not complete:/.test(text))).toBe(true), { timeout: 5000 })
     // The failure names the provider route DSH ran the Session with, and the model the provider refused for.
-    expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'failed', failure: { stage: 'provider-cooldown', attempt: 1, maxAttempts: 1 } })
+    expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'failed', failure: { stage: 'provider-cooldown', attempt: 12, maxAttempts: 12 } })
     expect(latestAssignment(ticket())?.report?.summary).toContain('All credentials for model claude-opus-5-5 are cooling down')
     // The one notice it told the main Session of is the outage's, no result of the run either.
     expect(receipts().map(message => message.text).filter(text => /Completed|Did not complete/.test(text))).toEqual([])

@@ -59,7 +59,7 @@ export interface TriggerDisposition {
   acked?: string[]
   at: string
 }
-/** The latest model provider cooldown the deployment saw, which starts a new outage once it is an hour old. */
+/** The latest model provider cooldown the deployment saw; a later one belongs to the same outage until a day passed or a call succeeded. */
 export interface ProviderCooldown { since: string; at: string }
 /** What deciding a follow-up's owners reads: the stored tickets, Threads and dispositions, as the Store and the core keep them. */
 export interface FollowupRecords {
@@ -232,9 +232,12 @@ export interface AssignmentFailure {
   stage: string
   provider?: string
   model?: string
-  /** Executor attempt that failed, counting the initial attempt and its continuation retries. */
+  /** Executor attempt that failed, counting the initial attempt and its continuation retries; for `provider-cooldown`, the waits used. */
   attempt: number
-  /** Total Executor attempts allowed for this failure class. */
+  /**
+   * Total Executor attempts allowed for this failure class; for `provider-cooldown`, the waits for the provider it allowed
+   * (`attempt` counts them).
+   */
   maxAttempts: number
   /** Retries already spent inside the model provider before this Executor failure surfaced. */
   providerRetries?: number

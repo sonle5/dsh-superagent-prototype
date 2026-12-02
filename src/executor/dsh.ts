@@ -307,7 +307,8 @@ export class DshExecutor implements Executor {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /**
    * Assignment IDs whose worker turn is held for a model provider cooldown, mapped to the waiting worker's request ID, which
-   * the in-place retry ends. The watchdog counts no such wait, and the wait ends with the Assignment's stop.
+   * the in-place retry ends. The watchdog counts no such wait, and the wait ends with the Assignment's stop. A hold lives in
+   * this process: after a restart, the Assignment starts again, and a provider still cooling down is recognized and held afresh.
    */
   private readonly cooling = new Map<string, string>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
@@ -751,7 +752,7 @@ export class DshExecutor implements Executor {
    */
   private coolUntil(ticketId: string, assignmentId: string, agent: Agent, error: unknown): void {
     const waits = this.transient.get(`cool:${assignmentId}`) ?? 0
-    if (waits >= COOLDOWN_TRIES) { this.failed(ticketId, String(error), this.failure(agent, error, 1, 1)); return }
+    if (waits >= COOLDOWN_TRIES) { this.failed(ticketId, String(error), this.failure(agent, error, waits, COOLDOWN_TRIES)); return }
     this.transient.set(`cool:${assignmentId}`, waits + 1)
     if (!this.cooling.has(assignmentId)) {
       const requestId = `cooldown:${assignmentId}:${waits + 1}`

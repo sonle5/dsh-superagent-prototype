@@ -1185,7 +1185,11 @@ describe('replies', () => {
     h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })
     expect(h.outbox.filter(message => message.kind === 'notice')).toEqual([])
   })
-  it('posts a failure instead of a completion notice for a run that ended on a provider cooldown', () => {
+  /**
+   * A ticket from GitHub Issue 23 that follows pull request 25, then reports `report` and posts its result: the one notice
+   * the pull request's conversation gets, if any.
+   */
+  const followedNotice = (report: Parameters<ReturnType<typeof harness>['engine']['report']>[1]) => {
     const h = harness()
     const issue = (id: string, number: string) => trigger(id, { source: 'github', actor: { source: 'github', id: 'alice' },
       threads: [{ source: 'github', id: number }],
@@ -1195,15 +1199,28 @@ describe('replies', () => {
     const ticketId = h.decide(h.requests.at(-1)!, { kind: 'accept', title: 'Sync', scope: 'main', reason: 'requested' }).ticketId!
     h.engine.bindThread(ticketId, { source: 'github', id: '25' }, true)
     h.engine.receive(issue('2', '25'))
-    h.engine.report(ticketId, { state: 'failed', summary: 'All credentials for model claude-opus-5-5 are cooling down',
-      failure: { stage: 'provider-cooldown', provider: 'claude-sonle161290', model: 'claude-opus-5-5', attempt: 1, maxAttempts: 1 } })
-    h.engine.reply({ purpose: 'result', ticketId, text: 'Could not complete: the model provider was cooling down.' })
+    h.engine.report(ticketId, report)
+    h.engine.reply({ purpose: 'result', ticketId, text: report.summary })
     const notice = h.outbox.filter(message => message.kind === 'notice')
-    expect(notice).toHaveLength(1)
-    expect(notice[0]!.text).toContain('Did not complete.')
-    expect(notice[0]!.text).toContain('claude-sonle161290')
-    expect(notice[0]!.text).toContain('https://github.com/acme/widgets/issues/23')
-    expect(notice[0]!.text).not.toContain('Completed.')
+    expect(notice.length).toBeLessThanOrEqual(1)
+    return notice[0]?.text
+  }
+  it('tells a followed pull request that a ready run completed, pointing at the canonical result', () => {
+    expect(followedNotice({ state: 'ready', summary: 'Done' })).toBe('Completed. Canonical result and verification details: https://github.com/acme/widgets/issues/23')
+  })
+  it('names every other report instead of calling the run completed, whatever its failure', () => {
+    // A run that ended on a provider cooldown, any other failure, one that needs a person, and one still going.
+    for (const report of [
+      { state: 'failed' as const, summary: 'All credentials for model claude-opus-5-5 are cooling down',
+        failure: { stage: 'provider-cooldown', provider: 'claude-sonle161290', model: 'claude-opus-5-5', attempt: 12, maxAttempts: 12 } },
+      { state: 'failed' as const, summary: 'LlmError: Request timed out.', failure: { stage: 'timeout', attempt: 4, maxAttempts: 4 } },
+      { state: 'blocked' as const, summary: 'Needs a decision on the API shape' },
+    ]) {
+      const text = followedNotice(report)!
+      expect(text).not.toContain('Completed.')
+      expect(text).toContain('https://github.com/acme/widgets/issues/23')
+      expect(text.startsWith(report.state === 'failed' ? 'Did not complete.' : 'Blocked.')).toBe(true)
+    }
   })
 })
 describe('ticket commands', () => {
