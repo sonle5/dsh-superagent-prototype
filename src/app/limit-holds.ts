@@ -9,18 +9,18 @@ import type { Store } from './store.ts'
 const now = (): string => new Date().toISOString()
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 
-/** A model route as the settings name it: a provider and a model, with the credential the provider's profile uses. */
-export interface RouteIdentity { provider: string; model: string; credential?: string }
+/** A model route as the settings name it: a provider and a model, with the reasoning effort a Session runs it at. */
+export interface RouteIdentity { provider: string; model: string; reasoningEffort?: string }
 /**
- * A model route or GitHub token whose latest call failed a shared limit. `key` makes it unique and names the credential
- * reference, never its secret; `label` is what the panel shows.
+ * A model route or GitHub token whose latest call failed a shared limit. `key` makes it unique and names the route, never a
+ * secret; `label` is what the panel shows.
  */
 export interface Hold {
   kind: 'model' | 'github'
   key: string
   label: string
   provider: string
-  /** The model the call failed on (a GitHub login for a token); empty when the provider failed as a whole, as for a credential. */
+  /** The model the call failed on (a GitHub login for a token); empty when the provider failed as a whole. */
   model: string
   /** The error, one line, without a secret. */
   error: string
@@ -37,7 +37,10 @@ export interface Hold {
 export interface Budget { remaining: number; limit: number; resetAt?: string; at: string }
 /** First probe delay, its ceiling, and the part of a GitHub budget kept for queued writes, which reads never spend. */
 export const PROBE_FIRST_MS = 2 * 60_000, PROBE_MAX_MS = 15 * 60_000, GITHUB_RESERVE = 200
-/** What a probe asks the main Session: a spare turn, so it shows whether the route works without touching a ticket. */
+/**
+ * What a probe asks its Session: a spare turn on the held route, so it shows whether the route works without touching a
+ * Ticket. The Session it runs in is no Ticket's, so its tool guard refuses any work it might try.
+ */
 export const PROBE_TEXT = 'Spare turn for dsh-superagent: it checks that the model route the settings name works after a failing '
   + 'call. Take no action and record no work; end the turn at once.'
 
@@ -53,13 +56,26 @@ export function readPaused(budget: Budget | undefined, at = now()): boolean {
   if (!budget || budget.remaining >= GITHUB_RESERVE) return false
   return !budget.resetAt || new Date(budget.resetAt).toISOString() > at
 }
-/** True when `error` is a rejection for a spent shared limit: HTTP 429 or 401, a rate limit, a cooldown or an exhausted quota. */
+/**
+ * True when the error is a rejection for a spent shared limit that waiting may lift: an HTTP 429, a rate limit, a cooldown or
+ * an exhausted quota. A 401 or a credential that cannot be used is no such limit — waiting does not renew it — so it fails the
+ * Ticket and shows as Failing instead.
+ */
 export function limited(error: unknown): boolean {
   const failure = record(error) ? error : {}
-  if (typeof failure.status === 'number' && (failure.status === 429 || failure.status === 401)) return true
-  if (typeof failure.code === 'string' && /RATE_LIMIT|COOLDOWN|QUOTA|AUTH|CREDENTIAL/i.test(failure.code)) return true
+  if (typeof failure.status === 'number') return failure.status === 429
+  if (typeof failure.code === 'string' && /RATE_LIMIT|COOLDOWN|QUOTA/i.test(failure.code)) return true
   const text = error instanceof Error ? `${error.name} ${error.message}` : record(error) && typeof error.message === 'string' ? error.message : String(error)
   return /\b429\b|rate[ _-]?limit|cooldown|quota|too many requests/i.test(text)
+}
+/**
+ * True when the failure is a refusal of a request that spends nothing: a model cooldown or a rate limit refuses before the
+ * provider serves it. Any other failure, such as a 5xx or a timeout, may have spent what it sent.
+ */
+export function costsCredits(error: unknown): boolean {
+  const failure = record(error) ? error : {}
+  if (failure.status === 429) return true
+  return typeof failure.code === 'string' && /RATE_LIMIT|COOLDOWN|QUOTA/i.test(failure.code)
 }
 /** The soonest future time `error` or its causes state for a route: `Retry-After`, a cooldown, or a numeric reset time. */
 export function statedReset(error: unknown, at: number): string | undefined {
@@ -95,28 +111,38 @@ export interface LimitHoldsHost {
   readonly health: HealthEntry
   /** DSH Cordis context: one warning per held route. */
   readonly context: Context
+  /** The main Session, which probes a held route when no Ticket waits on it on that route. */
+  readonly masterId: string
   readonly lifetime: AbortSignal
   closing(): boolean
-  /** Prompts the main Session for a model route probe; a failed prompt is a failed probe. */
-  probe(text: string): Promise<void>
-  /** The open tickets that wait under a hold, each with the role whose next turn a hold keeps back. */
-  waiting(): { ticketId: string; role: 'executor' | 'eval' }[]
+  /**
+   * Probes `route` with one spare turn of `sessionId`, which runs on it: the promise resolves once that turn ended without a
+   * failure and rejects with the failure it ended on. An error of starting the probe is no result of the route.
+   */
+  probe(sessionId: string, route: RouteIdentity, text: string): Promise<void>
+  /** The Worker Session of open ticket `ticketId` and the route it runs on, while no hold keeps its next turn back. */
+  heldWorker(ticketId: string): { sessionId: string; route: RouteIdentity } | undefined
+  /** The open tickets any hold keeps from their next turn, as this process knows them. */
+  waiting(): { ticketId: string }[]
   /** Starts a ticket that waited under a hold again, on whatever route the settings name now. */
-  resumed(ticketId: string, role: 'executor' | 'eval'): void
+  resumed(ticketId: string): void
 }
 
 /**
  * Keeps the stored record of model routes and GitHub tokens whose latest call failed a shared limit and probes a held route
- * on its backoff, at a stated reset and when a person resumes it. A hold ends on whichever comes first: a probe that works,
- * a settings change that names another provider or model for the route, or a person's Resume now, which lifts every hold.
- * Once it ends, the tickets that waited on the route go on by themselves, on whatever route the settings name then.
+ * on its backoff, at a stated reset and when a person resumes it. A hold ends on whichever comes first: a probe turn that
+ * works, a settings change that names another provider or model for the route, or a person's Resume now, which lifts every
+ * hold. Once it ends, the tickets that waited on the route go on by themselves, on whatever route the settings name then.
  */
 export class LimitHolds {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   /** GitHub token budgets, which every response updates; a token linked again starts a new budget. */
   private readonly budgets = new Map<string, Budget>()
-  /** Whether a model route probe runs, so the one main Session runs one at a time. */
+  /** Whether a probe turn runs, so one Session runs one spare turn at a time. */
   private probing = false
+  /** The probe turn that runs, until its end or its next check settles it, and the timers of its next check. */
+  private turn?: { key: string; sessionId: string; route: RouteIdentity }
+  private readonly missed = new Set<ReturnType<typeof setTimeout>>()
   /** The tickets a hold's end started again, which a person's Resume now reports. */
   private lastStarted: string[] = []
   private disposed = false
@@ -128,7 +154,7 @@ export class LimitHolds {
   /** The hold on `provider`'s route to `model`. */
   modelHold(provider: string, model?: string): Hold | undefined {
     return this.list().find(hold => hold.kind === 'model' && hold.provider === provider
-      // A provider that failed as a whole, such as after a credential change, holds every model behind it.
+      // A provider that failed as a whole holds every model behind it.
       && (hold.model === '' || hold.model === model))
   }
   /** The hold on the GitHub token of `login`. */
@@ -151,15 +177,14 @@ export class LimitHolds {
   budget(login: string): Budget | undefined { return this.budgets.get(login) }
   /**
    * Records a failed call on a model route and holds it. `route.provider` is the provider, or a `provider/model` as a failure
-   * names it; a failure of the credential behind the provider holds every model it serves.
+   * names it, which holds that model; a failure that names no model holds every model behind its provider.
    */
-  holdModel(route: { provider?: string; model?: string }, error: unknown, at = now(), behind?: string): Hold | undefined {
+  holdModel(route: { provider?: string; model?: string }, error: unknown, at = now()): Hold | undefined {
     const named = route.provider ?? ''
     if (!named) return undefined
     const slash = named.indexOf('/'), provider = slash >= 0 ? named.slice(0, slash) : named
-    const model = error instanceof CredentialFailure ? '' : route.model ?? (slash >= 0 ? named.slice(slash + 1) : '')
-    return this.record({ kind: 'model', key: `model:${provider}:${model || '*'}`, label: `${provider} / ${model || 'all models'}`, provider, model },
-      error, at, behind)
+    const model = route.model ?? (slash >= 0 ? named.slice(slash + 1) : '')
+    return this.record({ kind: 'model', key: `model:${provider}:${model || '*'}`, label: `${provider} / ${model || 'all models'}`, provider, model }, error, at)
   }
   /** Ends a model route's hold once a call on it worked. */
   clearedModel(provider: string, model?: string): void {
@@ -178,8 +203,9 @@ export class LimitHolds {
     return { resumed: holds.length, tickets: this.lastStarted }
   }
   /**
-   * A settings save. Switching the deployment's provider, model or the credential behind them ends the holds on the old
-   * route at once, and the tickets that waited on it start again on the route the settings name now.
+   * A settings save. Switching the deployment's provider or model ends the holds on the old route at once, and the tickets
+   * that waited on it start again on the route the settings name now. A credential rotated through the provider's own profile
+   * is picked up by the next call, whose failure holds the route again.
    */
   settingsChanged(settings: Settings): void {
     // A deployment that names no route leaves its holds to their probes: no settings route can be the one they failed on.
@@ -187,10 +213,9 @@ export class LimitHolds {
     const stale = this.list().filter(hold => !this.named(hold, routes))
     if (stale.length) this.clear(...stale)
   }
-  /** Whether the deployment still names the model `hold` failed on, through the same provider behind it. */
+  /** Whether the deployment still names the model `hold` failed on, through the same provider. */
   private named(hold: Hold, routes: readonly { provider: string; model: string }[]): boolean {
     if (hold.kind !== 'model' || !routes.length) return true
-    // A provider that failed as a whole, such as for its credential, is named by any route through the provider.
     return routes.some(route => route.provider === hold.provider && (hold.model === '' || hold.model === route.model))
   }
   /** After a restart: its probes run again, and its health entry shows the holds it kept. */
@@ -217,9 +242,10 @@ export class LimitHolds {
   private stop(): void {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
+    this.replace()
   }
   /** Stores a failed call as a hold; a route already held keeps its first failure and takes the new reset time. */
-  private record(route: Omit<Hold, 'error' | 'at' | 'probes'>, error: unknown, at: string, behind?: string): Hold {
+  private record(route: Omit<Hold, 'error' | 'at' | 'probes'>, error: unknown, at: string): Hold {
     const previous = this.list().find(hold => hold.key === route.key)
     const reset = statedReset(error, Date.parse(at))
     const hold: Hold = { ...route, ...previous ? { at: previous.at, probes: previous.probes } : { at, probes: 0 }, error: this.shown(error),
@@ -248,63 +274,115 @@ export class LimitHolds {
     this.report()
     const started: string[] = []
     for (const item of this.host.waiting()) {
-      this.host.resumed(item.ticketId, item.role)
+      this.host.resumed(item.ticketId)
       started.push(item.ticketId)
     }
     this.lastStarted = started
   }
   private report(): void {
     const holds = this.list()
+    // A model route says when the provider expected it back and when the next check runs; a GitHub token is checked by its reads.
+    const lines = holds.map(hold => {
+      const parts = [`${hold.label} is held since ${hold.at}: ${hold.error}`]
+      if (hold.resetAt) parts.push(`the provider said it may work again at ${hold.resetAt}`)
+      if (hold.kind === 'model') parts.push(`the next check runs at ${nextProbe(hold)}`)
+      return parts.join('; ')
+    })
     const entry: Health = holds.length
-      ? { state: 'paused', detail: holds.map(hold => `${hold.label} is held since ${hold.at}: ${hold.error}`).join('; '),
-        at: holds.at(-1)!.probedAt ?? holds.at(-1)!.at }
+      ? { state: 'paused', at: holds.at(-1)!.probedAt ?? holds.at(-1)!.at, detail: lines.join('; ') }
       : { state: 'ready', detail: 'No model route or GitHub token is held' }
     this.host.health.set(entry)
   }
   /** The error a hold keeps: one line, at most 300 characters, with anything that looks like a secret taken out. */
   private shown(error: unknown): string {
     const name = error instanceof Error && error.name !== 'Error' ? `${error.name}: ` : ''
-    const shown = `${name}${error instanceof Error ? error.message : String(error)}`.replace(/\s+/g, ' ').trim().slice(0, 300)
-    return error instanceof CredentialFailure ? `The provider credential failed: ${shown}` : shown
+    return `${name}${error instanceof Error ? error.message : String(error)}`.replace(/\s+/g, ' ').trim().slice(0, 300)
   }
   /**
-   * Schedules the next probe of a held route on its backoff, and one more at a stated reset beyond it. Each wait is a
-   * timeout the platform holds itself (`PROBE_FIRST_MS`, a documented limit), since a wait of days or of an unstated reset
-   * overflows a timer a test's fake clock sets.
+   * Schedules the next probe of a held route on its backoff, and one more at a stated reset beyond it. Each wait is one
+   * timeout the platform holds itself, since a stated reset days away cannot be held exactly; every fired timeout is cleared
+   * again before the next, and the probe goes out once the next check time has come.
    */
   private schedule(hold: Hold): void {
     const previous = this.timers.get(hold.key)
     if (previous) clearTimeout(previous)
-    const wait = Math.min(Math.max(PROBE_FIRST_MS, Date.parse(nextProbe(hold)) - Date.now()), PROBE_MAX_MS)
-    const timer = setTimeout(() => { this.timers.delete(hold.key); this.probe(hold.key) }, wait)
+    const timer = setTimeout(() => {
+      if (this.timers.get(hold.key) !== timer) return
+      this.timers.delete(hold.key)
+      if (Date.now() < Date.parse(nextProbe(hold))) { this.schedule(hold); return }
+      this.probe(hold.key)
+    }, Math.min(Math.max(PROBE_FIRST_MS, Date.parse(nextProbe(hold)) - Date.now()), PROBE_MAX_MS))
     this.timers.set(hold.key, timer)
   }
   /**
-   * Probes a held model route with one spare turn of the main Session, which runs on the deployment's Eval route: a turn that
-   * works shows the route works again, whatever the stated reset time says, and ends the hold. A GitHub token is probed by
-   * the Source's own reads instead, and a failed probe never keeps a hold alive.
+   * Probes a held route with one spare turn on that route: in the Session of the first Ticket whose Session sits on it, or in
+   * the main Session, which runs on the deployment's Eval route, when no Ticket waits on it. The turn's own end settles the
+   * probe — a turn that failed holds the route again with the failure it ended on — so a probe that merely reached its
+   * Session proves nothing. A GitHub token is probed by the Source's own reads instead.
    */
   private probe(key: string): void {
     const hold = this.list().find(item => item.key === key)
     if (!hold || this.disposed || this.host.closing() || hold.kind !== 'model') return
-    // One spare turn at a time: a probe asked for while another runs, or before the Eval route is held, waits for its next one.
-    if (this.probing) { this.schedule({ ...hold, probes: hold.probes + 1, probedAt: now() }); return }
+    // One spare turn at a time, since a failing route would fail concurrent probes all the same: the wait for this one's check
+    // stays as it was, and the turn starts when it comes.
+    if (this.probing) return
+    const target = this.probeSession(hold)
+    // A route with no Session to probe in, such as an Eval route the deployment no longer names, keeps until a person resumes it.
+    if (!target) { this.failedProbe(hold); return }
+    const { sessionId, route } = target
     this.probing = true
-    this.host.probe(PROBE_TEXT).then(() => {
+    this.turn = { key, sessionId, route }
+    // A turn still running after the next check's time settles nothing: the check goes on without it. An error of starting
+    // the probe is no result of the route either — only the turn's own end is.
+    const missed = setTimeout(() => {
+      if (this.turn?.key !== key) return
+      this.replace()
       const current = this.list().find(item => item.key === key)
-      if (current) this.clear(current)
-    }, error => {
+      if (current) this.failedProbe(current)
+    }, Math.max(Date.parse(nextProbe(hold)) - Date.now(), PROBE_FIRST_MS))
+    this.missed.add(missed)
+    void this.host.probe(sessionId, route, PROBE_TEXT).catch(() => {
+      if (this.turn?.key !== key) return
+      this.replace()
       const current = this.list().find(item => item.key === key)
-      if (current) this.failedProbe(current, error)
-    }).then(() => { this.probing = false })
+      if (current) this.failedProbe(current)
+    })
+  }
+  /**
+   * Records how the probe turn ends: a turn that ended without a failure proves its route works and ends the hold; one that
+   * failed holds the route again with its failure.
+   */
+  probeEnded(failure?: unknown): void {
+    const turn = this.turn
+    if (!turn) return
+    this.replace()
+    const current = this.list().find(item => item.key === turn.key)
+    if (!current) return
+    if (failure === undefined) this.clear(current)
+    else this.failedProbe(current, failure)
+  }
+  /** Takes the running probe, if any, out of the way, with its next-check timer. */
+  private replace(): void {
+    this.turn = undefined
+    this.probing = false
+    for (const timer of this.missed) clearTimeout(timer)
+    this.missed.clear()
+  }
+  /** The Session and route to probe a held route with: the first waiting Ticket's Session on that route, or the main Session on the Eval route. */
+  private probeSession(hold: Hold): { sessionId: string; route: RouteIdentity } | undefined {
+    for (const item of this.host.waiting()) {
+      const worker = this.host.heldWorker(item.ticketId)
+      if (worker && worker.route.provider === hold.provider && (hold.model === '' || hold.model === worker.route.model)) return worker
+    }
+    const evalRoute = this.host.store.settings().eval.model
+    return evalRoute ? { sessionId: this.host.masterId, route: { ...evalRoute } } : undefined
   }
   /** Counts a failed probe and schedules the next on the backoff, which a stated reset time only postpones past. */
   private failedProbe(hold: Hold, error?: unknown): void {
     const at = now(), reset = error === undefined ? undefined : statedReset(error, Date.parse(at))
-    const next: Hold = { ...hold, probes: hold.probes + 1, probedAt: at, ...reset === undefined ? {} : { resetAt: reset } }
+    const next: Hold = { ...hold, probes: hold.probes + 1, probedAt: at, error: error === undefined ? hold.error : this.shown(error),
+      ...reset === undefined ? {} : { resetAt: reset } }
     this.put(next)
     this.schedule(next)
   }
 }
-/** An error for a credential that no longer works, which holds every model behind its provider. */
-export class CredentialFailure extends Error {}

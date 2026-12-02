@@ -19,7 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
-import { limited as limitFailure, type LimitHolds } from '../app/limit-holds.ts'
+import { costsCredits, limited, type LimitHolds } from '../app/limit-holds.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -56,16 +56,16 @@ class PrepareFailed extends Error {
   constructor(message: string, readonly cleared: boolean) { super(message) }
 }
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
-  'network error', 'overloaded', '\\b(?:408|500|501|502|503|504)\\b',
-  '\\b(?:EMPTY_RESPONSE|MAX_TOKENS|SERVER|TIMEOUT|TRANSPORT)\\b'].join('|'), 'i')
+  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b',
+  '\\b(?:EMPTY_RESPONSE|MAX_TOKENS|RATE_LIMIT|SERVER|TIMEOUT|TRANSPORT)\\b'].join('|'), 'i')
 /**
- * True when an error represents a transient network or model-provider failure: an HTTP 408 or 5xx status, or a connection
- * that was refused, reset, timed out, or could not resolve its host. A spent shared limit, an HTTP 429, a rate limit or a
- * cooldown, is no passing failure: it holds its route until the route works again (see `LimitHolds`).
+ * True when an error represents a transient network or model-provider failure: an HTTP 408, 429 or 5xx status, or a
+ * connection that was refused, reset, timed out, or could not resolve its host. A spent shared limit on a named route holds
+ * that route instead (see `LimitHolds`); one that names no route keeps the passing retries below.
  */
 export function transient(error: unknown): boolean {
   const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status >= 500
+  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
@@ -103,11 +103,12 @@ function failureStage(error: unknown): string {
   return 'provider'
 }
 /** Current provider route and model from the Session's latest request header. */
-function modelRoute(agent: Agent): { provider?: string; model?: string } {
+function modelRoute(agent: Agent): { provider?: string; model?: string; reasoningEffort?: string } {
   const config = agent.session.requestHeader()?.config
   return {
     ...(typeof config?.provider === 'string' ? { provider: config.provider } : {}),
     ...(typeof config?.model === 'string' ? { model: config.model } : {}),
+    ...(typeof config?.reasoningEffort === 'string' ? { reasoningEffort: config.reasoningEffort } : {}),
   }
 }
 /** Provider retry counters from the latest model retry event for one failed step. */
@@ -687,7 +688,7 @@ export class DshExecutor implements Executor {
       if (coolingDown(error)) { this.coolUntil(ticket.id, assignment.id, agent, error); return }
       // Any other spent shared limit holds the route instead of failing the ticket: its turn is cut off, the ticket keeps the
       // assignment, and it goes on by itself once the hold ends.
-      if (limitFailure(error) && this.onHold(ticket, assignment, agent, error)) return
+      if (limited(error) && this.onHold(ticket, assignment, agent, error)) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       const passing = transient(error)
       void this.background(Promise.resolve().then(() => {
@@ -735,7 +736,8 @@ export class DshExecutor implements Executor {
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
-        // A worker under a hold has no turn to resume: it goes on once the hold ends.
+        // A worker under a hold has no turn to resume: it goes on once the hold ends. The hold itself is stored, so a
+        // restart brings its worker back into the wait too.
         if (this.host.limits.executorWaiting()) this.held.set(ticket.id, running.id)
       }
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
@@ -837,16 +839,27 @@ export class DshExecutor implements Executor {
   private onHold(ticket: Ticket, assignment: Assignment, worker: Agent, error: unknown): boolean {
     const route = modelRoute(worker)
     const provider = route.provider ?? (record(error) && typeof error.provider === 'string' ? error.provider : undefined)
+    // A limit no route names is no hold: it keeps the passing retries, which a 429 already had.
     if (!provider) return false
+    // The route is held for the tickets that need it; this turn spent nothing, so its passing retries start afresh.
+    if (costsCredits(error)) this.transient.delete(assignment.id)
     this.held.set(ticket.id, assignment.id)
     this.host.limits.holdModel({ provider, ...route.provider ? { model: route.model } : {} }, error)
     // Later, outside the event's own handling, so the cut-off turn's end is seen as a turn that ended, not as a stop.
     setImmediate(() => { worker.cancel({ kind: 'user' }, { keepInbox: true }) })
     return true
   }
-  /** The tickets whose turn a hold cut off, with their assignments, which the next free worker slot resumes. */
-  heldTickets(): { ticketId: string; role: 'executor' | 'eval' }[] {
-    return [...this.held.keys()].map(ticketId => ({ ticketId, role: 'executor' as const }))
+  /** The tickets whose turn a hold cut off, which the next free worker slot resumes. */
+  heldTickets(): { ticketId: string }[] {
+    return [...this.held.keys()].map(ticketId => ({ ticketId }))
+  }
+  /** The Worker Session of `ticketId` and the route it runs on, when this process holds the ticket. */
+  heldWorker(ticketId: string): { sessionId: string; route: { provider: string; model: string; reasoningEffort?: string } } | undefined {
+    const agent = this.held.has(ticketId) ? this.host.context.agents.get(workerSessionId(ticketId) as SessionId) : undefined
+    if (!agent) return undefined
+    const { provider, model, reasoningEffort } = modelRoute(agent)
+    if (!provider || !model) return undefined
+    return { sessionId: agent.id, route: { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } }
   }
   /** Starts a ticket that waited under a hold again, as its last message in its own Session, on the route the settings name now. */
   resumeHeld(ticketId: string): void {

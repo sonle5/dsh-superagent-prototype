@@ -111,9 +111,10 @@ export class Runtime extends Service implements SourceHost {
       // The token's login comes from the deployment; a GitHub read waits while its hold or its budget keeps reads back, and
       // every response's rate-limit headers show in its budget. Holds exist before the Commands that report to them.
       const limits = this.limits = new LimitHolds({ store, context: ctx, health: board.claim('limits'), lifetime: this.lifetime,
-        closing: () => this.closing(),
-        // A probe is one spare turn of the main Session, which runs on the deployment's Eval route.
-        probe: text => this.sessions.probe(text),
+        closing: () => this.closing(), masterId,
+        // A probe is one spare turn on the held route, in a waiting worker's own Session or in the main Session.
+        probe: (sessionId, route, text) => this.sessions.probe(sessionId, route, text),
+        heldWorker: ticketId => this.executor.heldWorker(ticketId),
         waiting: () => this.executor.heldTickets(),
         // A hold's end, or a person's Resume now, starts the ticket again on whatever route the settings name then.
         resumed: ticketId => this.executor.resumeHeld(ticketId) })

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { LimitHolds, budgetOf, limited, nextProbe, readPaused, statedReset } from '../src/app/limit-holds.ts'
+import { LimitHolds, budgetOf, costsCredits, limited, nextProbe, readPaused, statedReset, type RouteIdentity } from '../src/app/limit-holds.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -13,108 +13,140 @@ let directory: string
 let store: Store
 let limits: LimitHolds
 let health: HealthBoard
-let probe: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>
-let waiting: { ticketId: string; role: 'executor' | 'eval' }[]
+/** The probes asked for, each a spare turn to settle: resolving it works, rejecting it fails. */
+let probes: { sessionId: string; route: RouteIdentity; text: string; done: PromiseWithResolvers<void> }[]
+let workers: Record<string, { sessionId: string; route: RouteIdentity }>
 let resumed: string[]
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'limits-'))
   store = new Store(join(directory, 'db.sqlite'))
   health = new HealthBoard()
-  probe = vi.fn(async () => {})
-  waiting = []
+  probes = []
+  workers = {}
   resumed = []
+  store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: { provider: 'one-nexus', model: 'dsv41f' } } }))
   limits = new LimitHolds({ store, health: health.claim('limits'), context: { logger: { warn: () => {} } } as never,
-    lifetime: new AbortController().signal, closing: () => false, probe, waiting: () => waiting, resumed: ticketId => { resumed.push(ticketId) } })
+    lifetime: new AbortController().signal, closing: () => false, masterId: 'master',
+    probe: (sessionId: string, route: RouteIdentity, text: string) => {
+      const done = Promise.withResolvers<void>()
+      probes.push({ sessionId, route, text, done })
+      return done.promise
+    },
+    heldWorker: ticketId => workers[ticketId], waiting: () => Object.keys(workers).map(ticketId => ({ ticketId })),
+    resumed: ticketId => { resumed.push(ticketId) } })
 })
 afterEach(() => { limits.dispose(); vi.useRealTimers(); store.close(); rmSync(directory, { recursive: true, force: true }) })
 /** A numeric reset time, as the headers state it. */
 const RESET = String(Math.floor(Date.now() / 1000) + 3_600)
 /** A time relative to now, such as a failure's; a fake timer makes real time stand still while a probe waits. */
 const before = (ms: number): string => new Date(Date.now() - ms).toISOString()
-/** Lets a probe's own promise run, which a fake timer's advance leaves for the next turn. */
-const settle = async (): Promise<void> => { for (let tick = 0; tick < 3; tick++) await new Promise<void>(resolve => setImmediate(resolve)) }
-
+/** The software clock and its timers alone, which each probe test installs before it starts a hold. */
+const hardTimers = (): void => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }) }
+/**
+ * Runs the holds' next timer, whatever its wait, and the probe turn it may start. A fake clock cannot see a timer a Session
+ * took before it was installed, so a by-time walk skips those; the next-timer walk runs them one at a time, which is how the
+ * route's waits are counted out here.
+ */
+const settleTurn = async (): Promise<void> => {
+  await vi.advanceTimersToNextTimerAsync()
+  for (let tick = 0; tick < 3; tick++) await new Promise<void>(resolve => setImmediate(resolve))
+}
+/** Runs `count` of the holds' waits, for a stated reset that a single next-timer walk only shortens. */
+const settleTurns = async (count: number): Promise<void> => { for (let turn = 0; turn < count; turn++) await settleTurn() }
+/** The route one-nexus serves, and a failure of it: a 429 with a model cooldown. */
+const route = { provider: 'one-nexus', model: 'dsv41f' }
+const failure = (): Error => Object.assign(new Error('429 model_cooldown'), { status: 429 })
 
 it('records a failed model call as a hold on its route, with the stated cooldown and one entry per route', () => {
   const error = Object.assign(new Error('model_cooldown: the Claude credential is cooling down'), { status: 429, providerRetryAfterMs: 93 * 3_600_000 })
   const at = before(5 * 60_000), reset = new Date(Date.parse(at) + 93 * 3_600_000).toISOString()
-  expect(limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, at)).toMatchObject({ kind: 'model', provider: 'one-nexus', model: 'dsv41f',
-    at, resetAt: reset, probes: 0, error: expect.stringContaining('model_cooldown') })
-  limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, before(1))
+  expect(limits.holdModel(route, error, at)).toMatchObject({ kind: 'model', provider: 'one-nexus', model: 'dsv41f', at, resetAt: reset, probes: 0 })
+  limits.holdModel(route, error, at)
   expect(limits.list()).toHaveLength(1)
   expect(limits.list()[0]).toMatchObject({ at, error: expect.stringContaining('model_cooldown') })
-  expect(health.all.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining('one-nexus / dsv41f') })
-  expect(limits.modelHold('one-nexus', 'dsv41f')).toBeDefined()
+  // The health entry names the route, its last error, the cooldown the provider stated and the next check.
+  expect(health.all.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining(`one-nexus / dsv41f is held since ${at}`) })
+  expect(health.all.limits!.detail).toContain(`the provider said it may work again at ${reset}`)
+  expect(health.all.limits!.detail).toContain(`the next check runs at ${nextProbe(limits.list()[0]!)}`)
 })
 
 it('keeps holds separate per route, so a held worker route leaves another route alone', () => {
-  limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429 }), before(5 * 60_000))
+  limits.holdModel(route, failure(), before(5 * 60_000))
   store.saveSettings(SettingsSchema.parse({ ...store.settings(),
     executor: { model: { provider: 'one-nexus', model: 'dsv41f' } }, eval: { model: { provider: 'claude', model: 'claude-opus-5-5' } } }))
   expect(limits.executorWaiting()).toBe(true)
   expect(limits.modelHold('claude', 'claude-opus-5-5')).toBeUndefined()
-  // A credential that failed holds every model behind its provider.
-  limits.holdModel({ provider: 'claude' }, Object.assign(new Error('auth expired'), { status: 401 }), before(5 * 60_000))
-  expect(limits.modelHold('claude', 'claude-opus-5-5')).toBeDefined()
 })
 
-it('probes a held route before a stated cooldown ends, and ends the hold once the probe works', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-  // A cooldown 93 hours long: the backoff probes before it, and the probe that works ends the hold well before the reset.
-  limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429, providerRetryAfterMs: 93 * 3_600_000 }),
-    new Date().toISOString())
-  waiting = [{ ticketId: 'ticket-a', role: 'executor' }]
-  let probes = 0
-  probe.mockImplementation(async () => { probes++ })
-  // The holds' waits run to the probe that works, and end: a probe that cleared the route leaves no wait behind.
-  await vi.runAllTimersAsync()
-  expect(probes).toBe(1)
-  expect(probe).toHaveBeenCalledTimes(1)
+it('probes the held route itself, in the waiting worker\'s Session, and only the turn\'s end clears the hold', async () => {
+  hardTimers()
+  limits.holdModel(route, failure(), new Date().toISOString())
+  workers.ticketA = { sessionId: 'worker-a', route }
+  // The first probe goes out after two minutes, and its turn works.
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  expect(probes[0]).toMatchObject({ sessionId: 'worker-a', route: { provider: 'one-nexus', model: 'dsv41f' } })
+  // A probe sent, and a Session that took it, prove nothing: the hold is still there until the turn ends.
+  expect(limits.list()).toHaveLength(1)
+  probes[0]!.done.resolve()
+  limits.probeEnded()
+  await settleTurn()
   expect(limits.list()).toEqual([])
-  expect(resumed).toEqual(['ticket-a'])
+  expect(resumed).toEqual(['ticketA'])
   // Nothing probes a route that is no longer held.
-  await vi.advanceTimersByTimeAsync(60 * 60_000); await settle()
-  expect(probe).toHaveBeenCalledTimes(1)
+  await vi.runOnlyPendingTimersAsync()
+  await settleTurns(3)
+  expect(probes).toHaveLength(1)
+})
+it('keeps the turn that failed a hold, and backs off, until a later probe works', async () => {
+  hardTimers()
+  limits.holdModel(route, failure(), new Date().toISOString())
+  // The first probe goes out on the first wait, and its turn fails: the hold keeps that failure and counts the probe.
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  const failureOfTurn = Object.assign(new Error('still cooling down'), { status: 429 })
+  probes[0]!.done.reject(failureOfTurn)
+  limits.probeEnded(failureOfTurn)
+  expect(limits.list()[0]).toMatchObject({ probes: 1, error: expect.stringContaining('still cooling down') })
+  // The next probe waits twice as long, and its turn ends without a failure: the route works, and the hold ends.
+  await settleTurn()
+  expect(probes).toHaveLength(2)
+  probes[1]!.done.resolve()
+  limits.probeEnded()
+  expect(limits.list()).toEqual([])
+  // Nothing probes a route that is no longer held.
+  await settleTurns(3)
+  expect(probes).toHaveLength(2)
 })
 
-it('keeps probing a held route on backoff while its probe fails, ending a hold only once a probe works', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-  const failure = Object.assign(new Error('still cooling down'), { status: 429 })
-  let probes = 0
-  probe.mockImplementation(async () => { probes++; throw failure })
-  limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429 }), new Date().toISOString())
-  /** Lets the probe run, and sets the next wait, without the run of waits that never ends while the probe fails. */
-  const turn = async (minutes: number): Promise<void> => {
-    await vi.advanceTimersByTimeAsync(minutes * 60_000)
-    await new Promise<void>(resolve => setImmediate(resolve))
-    await new Promise<void>(resolve => setImmediate(resolve))
-  }
-  await turn(2)
-  // The failed probe is counted, and the same route failing again while it waits does not start its count over.
+it('probes the Eval route from the main Session when no worker waits on it, and reports a turn DSH never ends as no result', async () => {
+  hardTimers()
+  // The Eval route, which the main Session runs on, failed: no worker waits yet, so the main Session probes it.
+  store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: { provider: 'claude', model: 'claude-opus-5-5' } } }))
+  limits.holdModel({ provider: 'claude', model: 'claude-opus-5-5' }, failure(), new Date().toISOString())
+  await settleTurn()
+  expect(probes[0]).toMatchObject({ sessionId: 'master', route: { provider: 'claude', model: 'claude-opus-5-5' } })
+  // The turn never ends, as a hung Session's would not: once its next check time passed, the check goes on without it, and
+  // its turn no longer blocks the next probe, which the hold needs: the route is still held, and its probe is counted.
+  await vi.advanceTimersByTimeAsync(4 * 60_000)
+  await settleTurn()
+  expect(probes).toHaveLength(2)
   expect(limits.list()[0]).toMatchObject({ probes: 1 })
-  expect(probes).toBe(1)
-  // The next probe waits twice as long, and then no longer than 15 minutes.
-  await turn(4)
-  expect(probes).toBe(2)
-  await turn(8)
-  expect(probes).toBe(3)
-  await turn(15)
-  expect(probes).toBe(4)
-  await turn(15)
-  expect(probes).toBe(5)
-  expect(limits.list()[0]).toMatchObject({ probes: 5 })
-  // Once a probe works, the hold ends and nothing probes again.
-  probe.mockImplementation(async () => { probes++ })
-  await turn(15)
-  expect(probes).toBe(6)
-  expect(limits.list()).toEqual([])
-  await turn(60)
-  expect(probes).toBe(6)
+})
+
+it('measures a cooldown the provider states in the failure it sends', () => {
+  const cooling = Object.assign(new Error('All credentials for model claude-opus-5-5 are cooling down'), { status: 429, code: 'model_cooldown',
+    cooldownUntil: new Date(Date.now() + 93 * 3_600_000).toISOString() })
+  const hold = limits.holdModel({ provider: 'claude', model: 'claude-opus-5-5' }, cooling)!
+  expect(hold.resetAt).toBe(cooling.cooldownUntil)
+  expect(health.all.limits!.detail).toContain(`the provider said it may work again at ${cooling.cooldownUntil}`)
 })
 
 it('ends the holds of a provider the settings switch away from, and keeps those of the route they name now', () => {
+  // The deployment runs its Eval on one-nexus, which is the route both holds below are measured against.
+  store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: null } }))
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429 }), before(5 * 60_000))
-  limits.holdModel({ provider: 'claude', model: 'claude-opus-5-5' }, Object.assign(new Error('430 overloaded'), { status: 430 }), before(5 * 60_000))
+  limits.holdModel({ provider: 'claude', model: 'claude-opus-5-5' }, Object.assign(new Error('503 overloaded'), { status: 503 }), before(5 * 60_000))
   const was = store.settings()
   const settings = SettingsSchema.parse({ ...was, executor: { ...was.executor, model: { provider: 'claude', model: 'claude-opus-5-5' } } })
   limits.settingsChanged(settings)
@@ -124,21 +156,22 @@ it('ends the holds of a provider the settings switch away from, and keeps those 
 })
 
 it('starts the tickets that waited once the switch leaves no route of theirs held', () => {
+  store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: null } }))
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, Object.assign(new Error('429'), { status: 429 }), before(5 * 60_000))
-  waiting = [{ ticketId: 'ticket-a', role: 'executor' }]
+  workers.ticketA = { sessionId: 'worker-a', route }
   const was = store.settings()
   const settings = SettingsSchema.parse({ ...was, executor: { ...was.executor, model: { provider: 'claude', model: 'claude-opus-5-5' } } })
   limits.settingsChanged(settings)
   expect(limits.list()).toEqual([])
-  expect(resumed).toEqual(['ticket-a'])
+  expect(resumed).toEqual(['ticketA'])
 })
 
 it('Resume now lifts every hold, and a route that still fails holds again on its next call', () => {
   const error = Object.assign(new Error('429 rate limit'), { status: 429 })
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, before(5 * 60_000))
   limits.holdGithub('onenexus-superagent', error, before(5 * 60_000))
-  waiting = [{ ticketId: 'ticket-a', role: 'executor' }]
-  expect(limits.resumeAll()).toEqual({ resumed: 2, tickets: ['ticket-a'] })
+  workers.ticketA = { sessionId: 'worker-a', route }
+  expect(limits.resumeAll()).toEqual({ resumed: 2, tickets: ['ticketA'] })
   expect(limits.list()).toEqual([])
   expect(health.all.limits).toMatchObject({ state: 'ready' })
   limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, error, before(60_000))
@@ -174,6 +207,13 @@ it('tells a spent shared limit from another failure and reads its stated reset f
   expect(limited(Object.assign(new Error('x'), { status: 403 }))).toBe(false)
   expect(limited(Object.assign(new Error('x'), { code: 'RATE_LIMIT' }))).toBe(true)
   expect(limited({ message: 'model_cooldown until later' })).toBe(true)
+  // A 401 or a credential that cannot be used does not come back by waiting: it is no hold, and the ticket fails instead.
+  expect(limited(Object.assign(new Error('x'), { status: 401 }))).toBe(false)
+  expect(limited(Object.assign(new Error('invalid api key'), { code: 'INVALID_CREDENTIAL' }))).toBe(false)
+  // A cooldown or a rate limit refuses the request before spending it; a 5xx may have spent what it sent.
+  expect(costsCredits({ status: 429 })).toBe(true)
+  expect(costsCredits({ code: 'QUOTA' })).toBe(true)
+  expect(costsCredits({ status: 503 })).toBe(false)
   expect(limited(new Error('context window exceeded'))).toBe(false)
   const at = Date.now()
   expect(statedReset(Object.assign(new Error('x'), { providerRetryAfterMs: 90_000 }), at)).toBe(new Date(at + 90_000).toISOString())

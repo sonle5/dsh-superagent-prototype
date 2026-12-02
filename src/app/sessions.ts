@@ -46,8 +46,8 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
-  /** Records the model route a probe turn checked: one that worked ends the route's hold, one that failed holds it again. */
-  readonly limits: Pick<LimitHolds, 'clearedModel' | 'holdModel'>
+  /** Records how a probe turn's route stood: a turn that worked ends the route's hold, one that failed holds it again. */
+  readonly limits: Pick<LimitHolds, 'probeEnded'>
 }
 
 /**
@@ -107,6 +107,13 @@ export class Sessions {
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /**
+   * The probe turn each Session runs, until DSH reports the end of a turn: the route it probes, and whether the Session took
+   * the message that carries it. The turn's end needs no turn number, which a merged steer or a person's own message would
+   * make ambiguous; a turn that was already running when the probe arrived ends first, and is no probe's.
+   */
+  private readonly probing = new Map<string, { route: RouteIdentity; requestId: string; accepted: boolean; done: PromiseWithResolvers<void>
+    ceiling: ReturnType<typeof setTimeout> }>()
   /** Workers currently held for a model provider cooldown, and the provider and model each waits for, until a turn ends. */
   private readonly cooling = new Map<string, { provider: string; model?: string }>()
   /** The time of the latest `models` health write, which DSH records with the entry. */
@@ -114,8 +121,6 @@ export class Sessions {
   /** When the ongoing outage saw its latest cooldown, and when it began; 0 while no outage is on. */
   private outageAt = 0
   private outageSince = ''
-  /** The turn that probes the deployment's Eval route, by Session, and the route it probes, until that turn reports. */
-  private readonly probing = new Map<string, { turn: string; route: RouteIdentity }>()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -149,10 +154,17 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-      // The turn a probe started ends here with what its route did: the Session says so before its agent goes idle.
-      if (session.id !== this.host.masterId || event.type !== 'turn/end') return
-      const data = event.data as { turn?: unknown; reason?: { kind?: unknown; error?: unknown } }
-      this.probeEnded(data.turn, data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined)
+      // The turn that carried a probe ends here with what its route did. DSH says the Session's turn ended before other
+      // messages reach it, so the first end after a delivered probe is that probe's turn.
+      if (event.type !== 'turn/end' || this.probing.get(session.id)?.accepted !== true) return
+      const data = event.data as { reason?: { kind?: unknown; error?: unknown } }
+      const probe = this.probing.get(session.id)!
+      this.probing.delete(session.id)
+      clearTimeout(probe.ceiling)
+      const failure = data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined
+      this.host.limits.probeEnded(failure)
+      if (failure === undefined) probe.done.resolve()
+      else probe.done.reject(failure)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -229,40 +241,34 @@ export class Sessions {
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
   /**
-   * A probe of the deployment's Eval route: its next turn runs on the route the settings name now, whatever a person selected
-   * in the Session, and the turn's end is recorded with the holds. A failed probe rejects with the model's error.
+   * Probes `route` with one spare turn of `sessionId`: the turn runs on that route, whatever the Session ran on before, and
+   * the promise resolves when the turn ends. It rejects with the error the turn ended on, so a route that still fails settles
+   * as failed, or with the error of starting the probe, which settles no turn.
    */
-  async probe(text: string): Promise<void> {
+  async probe(sessionId: string, route: RouteIdentity, text: string): Promise<void> {
     const { context: ctx, masterId } = this.host
-    const settings = this.host.store.settings()
-    const result = await ctx.sessionController.resolveAgent(masterId as SessionId)
+    const result = await ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
     const { agent } = result
-    const route = settings.eval.model
-    this.probing.set(masterId, { turn: this.attestation(agent), route: route ? { ...route } : { provider: '', model: '' } })
+    const requestId = `probe:${new Date().toISOString()}`
+    // A turn DSH never reports the end of frees the Session's place for the next probe after a conservative while: an hour
+    // is longer than a spare turn takes, and the route's own hold keeps the ticket waiting meanwhile.
+    const entry = { route: { ...route }, requestId, accepted: false, done: Promise.withResolvers<void>(),
+      ceiling: setTimeout(() => { if (this.probing.get(sessionId) === entry) this.probing.delete(sessionId) }, PROBE_CEILING_MS) }
+    ;(entry.ceiling as { unref?: () => void }).unref?.()
+    // One spare turn per Session: a probe still out, such as one DSH never reported the end of, gives up its place first.
+    this.probing.set(sessionId, entry)
     try {
-      await applyAgentRoleModel(ctx, agent, settings.eval.model)
-      await this.prompt(masterId, `probe:${new Date().toISOString()}`, text, 'steer')
+      await applyAgentRoleModel(ctx, agent, probeRole(route))
+      await this.prompt(sessionId, requestId, text, 'steer', undefined, () => { entry.accepted = true })
     } catch (error) {
-      this.probing.delete(masterId)
+      if (this.probing.get(sessionId) === entry) this.probing.delete(sessionId)
+      entry.done.reject(error)
       throw error
     }
-  }
-  /** The id DSH gives the turn `agent` starts next, from the turn counter its Session last recorded. */
-  private attestation(agent: Agent): string {
-    const turns = agent.session.snapshotEvents().flatMap(event => {
-      const data = (event as { data?: { turn?: unknown } }).data
-      return typeof data?.turn === 'number' ? [data.turn] : []
-    })
-    return String(Math.max(-1, ...turns) + 1)
-  }
-  /** Reports how a turn that ended as `turn` stands: the main Session's probe turn records its route with the holds. */
-  private probeEnded(turn: unknown, error?: unknown): void {
-    const probe = this.probing.get(this.host.masterId)
-    if (!probe || probe.turn !== String(turn)) return
-    this.probing.delete(this.host.masterId)
-    if (error !== undefined) this.host.limits.holdModel(probe.route, error)
-    else if (probe.route.provider) this.host.limits.clearedModel(probe.route.provider, probe.route.model)
+    await entry.done.promise
+    // The main Session runs on the deployment's Eval route, which a probe of another route left it on: it goes back.
+    if (sessionId === masterId) await applyAgentRoleModel(ctx, agent, this.host.store.settings().eval.model).catch(() => { /* Retargeted at its next turn. */ })
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
@@ -511,3 +517,8 @@ export class Sessions {
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
 }
+/** How long a probe waits for DSH to report its turn's end before the Session is free to probe again. */
+const PROBE_CEILING_MS = 60 * 60_000
+/** A probe's role model: the route's provider and model, with its reasoning effort when it has one. */
+const probeRole = (route: RouteIdentity): RoleModel => ({ provider: route.provider, model: route.model,
+  ...route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {} })

@@ -959,12 +959,16 @@ it('tells a passing failure of the provider or the network from one that a later
     Object.assign(new Error('empty'), { code: 'EMPTY_RESPONSE' })]) {
     expect(transient(error)).toBe(true)
   }
-  // A spent shared limit is no passing failure: it holds its route until the route works again, so no retry counts against it.
+  // A 401 or a credential that cannot be used does not come back by waiting: it is no passing failure, and it is no hold either.
   for (const error of [Object.assign(new Error('x'), { status: 400 }), Object.assign(new Error('x'), { status: 401 }), new Error('context too long'),
-    'LlmError: offline', Object.assign(new Error('x'), { status: 429 }), Object.assign(new Error('x'), { code: 'RATE_LIMIT' }),
-    new Error('model_cooldown: the Claude credential is cooling down')]) {
+    'LlmError: offline', Object.assign(new Error('invalid api key'), { code: 'INVALID_CREDENTIAL' })]) {
     expect(transient(error)).toBe(false)
   }
+  // A 429 that no route holds keeps its passing retries, as it had before holds existed.
+  expect(transient(Object.assign(new Error('x'), { status: 429 }))).toBe(true)
+  expect(transient(new Error('429 Too Many Requests'))).toBe(true)
+  // A cooldown a route holds is no retry: the route waits for the next check instead.
+  expect(transient(new Error('model_cooldown: the Claude credential is cooling down'))).toBe(false)
 })
 it('reports a worker waiting when its turn ends after a person answered its blocked report', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1186,6 +1190,45 @@ describe('a spent shared limit', () => {
     const assignments = h.runtime.store.tickets.get(one.ticket.id)!.assignments
     expect(assignments.at(-1)).toMatchObject({ id: assignment.id })
     expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
+  })
+  it('fails a 401 or a credential that cannot be used instead of holding it', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    fail(one.sessionId, Object.assign(new Error('invalid api key'), { status: 401, code: 'INVALID_CREDENTIAL' }))
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('failed'))
+    // Waiting does not renew a credential: no hold keeps the ticket, and the failure names the stage for the panel.
+    expect(h.runtime.limits.list()).toEqual([])
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.summary).toContain('invalid api key')
+    expect(h.runtime.limits.executorWaiting()).toBe(false)
+  })
+  it('retries a 429 no route names as a passing failure, where it did before', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    // No provider is named anywhere: the Session reports no route, and the failure names none either.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      fail(one.sessionId, Object.assign(new Error('Too Many Requests'), { status: 429 }))
+      await vi.advanceTimersByTimeAsync(15_000)
+      await h.runtime.idle()
+    } finally { vi.useRealTimers() }
+    expect(h.runtime.limits.list()).toEqual([])
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
+    expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === one.sessionId)
+      .some(call => call.text.includes('Your last turn failed for a passing reason'))).toBe(true)
+  })
+  it('brings a held ticket back into the wait from the stored hold after a restart', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    fail(one.sessionId, cooldown())
+    await waitUntil(() => h.runtime.limits.list().length === 1)
+    await h.runtime.idle()
+    const held = h.runtime.executor.heldTickets().map(item => item.ticketId)
+    expect(held).toEqual([one.ticket.id])
+    // A restart of this process holds the same workers again from the stored hold, so their tickets keep waiting.
+    h.runtime.executor.resume()
+    await h.runtime.idle()
+    expect(h.runtime.executor.heldTickets().map(item => item.ticketId)).toEqual([one.ticket.id])
+    expect(h.runtime.executor.heldWorker(one.ticket.id)).toMatchObject({ sessionId: one.sessionId, route: { provider: 'one-nexus', model: 'dsv41f' } })
+    expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(false)
   })
   it('Resume now lifts every hold at once', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

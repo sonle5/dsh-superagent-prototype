@@ -191,15 +191,17 @@ attempt and the provider retry count, so the panel can distinguish a provider ou
 
 ### Shared limits hold work instead of failing it
 
-A call that fails for a spent shared limit — HTTP 429 or 401, a rate limit, a model cooldown or an exhausted quota — does not fail its Ticket. The Executor records a **hold** on the route that failed (provider and model, or the GitHub token), and the Ticket stays open and claimed. A held Executor route keeps launches, turn continuations and Input delivery back: the pre-step route falls through to the next provider, which fails in turn, and the worker's turn is cut off without a Report. The silence rule does not count time spent under a hold.
+A call that fails for a spent shared limit — an HTTP 429, a rate limit, a model cooldown or an exhausted quota — does not fail its Ticket. The Executor records a **hold** on the route that failed (provider and model, or the GitHub token), and the Ticket stays open and claimed. A held Executor route keeps launches and Input delivery back, and the worker's turn is cut off without a Report. The silence rule does not count time spent under a hold.
+
+A 401, or a credential that cannot be used, is no such limit: waiting does not renew it, so it fails the Ticket and shows on its account as **Failing**. A 429 that names no route either keeps the passing retries below, as it had before holds existed.
 
 A hold ends on whichever comes first:
 
-1. **The settings change the route.** A save that switches the deployment's provider or model, or moves the provider behind a new credential such as the protected proxy, ends its holds at once through `Settings`' save listeners.
-2. **A probe succeeds.** The deployment's Eval route is probed with one spare turn of the main Session, first after 2 minutes and then at most every 15 minutes, with one more probe at a stated reset time (`Retry-After`, a cooldown, `x-ratelimit-reset`), and one probe at a time. The stated time never keeps a hold alive.
+1. **The settings change the route.** A save that switches the deployment's provider or model ends the holds on the old route at once through `Settings`' save listeners. A credential rotated through the provider's own profile is picked up by the next call, whose failure holds the route again.
+2. **A probe turn works.** The held route is probed with one spare turn that runs on it: in the Session of the first Ticket its hold keeps back, or in the main Session, which runs on the deployment's Eval route and then returns to it. The turn goes out on a backoff of 2 minutes doubling to 15, one spare turn at a time; a stated reset (`Retry-After`, a cooldown, `x-ratelimit-reset`) names one more check at that time and never keeps a hold alive. Only the turn's own end settles the probe: a turn that fails holds the route again with its failure, and a turn DSH never reports the end of settles nothing.
 3. **A person resumes it.** `POST limits/resume`, or **Resume now** in the panel, lifts every hold.
 
-When a hold ends, the tickets that waited go on by themselves, on whatever route the settings name then.
+The `limits` health entry names each held route, its last error, the reset the provider stated and the next check. When a hold ends, the tickets that waited go on by themselves, on whatever route the settings name then.
 
 GitHub follows the same rule. Every `gh` response's rate-limit headers update its token's budget, and the deployment keeps that budget in the state directory for the GitHub Source's reads; a token down to the 200 requests kept for queued writes, or held after a secondary rate limit or a 429, pauses GitHub reads, which the Source reports as a paused state, while comments, reviews and merges still go out. Linking a token again starts a new budget.
 
