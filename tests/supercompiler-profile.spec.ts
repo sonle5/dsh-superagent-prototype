@@ -67,13 +67,13 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5 })
 })
 
-it('prepare resumes a Ticket on its pushed branch and starts a new one from the fork\'s default branch', { timeout: 30_000 }, () => {
+it('prepare resumes a Ticket on its pushed branch and starts a new one from the fork\'s base branch', { timeout: 30_000 }, () => {
   const fetches = (log: string) => log.split('\n').filter(line => / fetch /.test(line))
   const resumed = runPrepare(issue('2.5'))
   expect(fetches(resumed.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:refs\/dsh-superagent\/t1$/)])
   const fresh = runPrepare(issue('2.5'), { pushed: false })
   expect(fresh.status).toBe(0)
-  expect(fetches(fresh.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:/), expect.stringMatching(/\+HEAD:refs\/dsh-superagent\/t1$/)])
+  expect(fetches(fresh.log)).toEqual([expect.stringMatching(/\+refs\/heads\/agent\/tune-1:/), expect.stringMatching(/\+refs\/heads\/compiler\/base-2815eed4:refs\/dsh-superagent\/t1$/)])
 })
 
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {

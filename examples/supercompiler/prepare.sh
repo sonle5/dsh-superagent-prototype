@@ -20,10 +20,11 @@ awk -v b="$BUDGET" 'BEGIN { exit !(b > 0) }' || fail "issue #$N: the GPU-hour bu
 [ -n "$START" ] || fail "issue #$N has no start root (the lock.json directory)"
 case "$START" in *[!A-Za-z0-9._/-]*) fail "issue #$N: the start root must be a plain path" ;; esac
 # The Ticket worktree on the branch the Ticket's pull request binds to: the fork's copy when a resumed Ticket pushed it,
-# the fork's default branch otherwise.
+# otherwise the fork's base branch, the baseline engine's SGLang commit (2815eed4) with compiler_adapter (nexus-compiler #487).
 REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET URL=https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git
+BASE=${SC_BASE_BRANCH:-compiler/base-2815eed4}
 git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/agent/$DSH_SUPERAGENT_NAME:$REF" 2>/dev/null ||
-  git -C "$FORK" fetch --no-tags "$URL" "+HEAD:$REF"
+  git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/$BASE:$REF" || fail "the fork has no base branch $BASE"
 git -C "$FORK" worktree prune
 git -C "$FORK" worktree add -B "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "$REF"
 # Turn 0 books the session's GPUs through the platform runner, boots the engine and outlives this command's ten

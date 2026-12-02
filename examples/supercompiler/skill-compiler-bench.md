@@ -19,7 +19,7 @@ Turn 0 boots the stock engine and measures the baseline and its noise floor; it 
 Every turn submits exactly three things: the setup image by digest, the launch command, and the candidate.
 
 1. Commit your engine change on the Ticket branch `agent/$DSH_SUPERAGENT_NAME` and push it to the fork.
-2. You cannot run the builder. Ask a person on the issue, once per commit, to build that commit with the builder (`build.sh <commit> <name>`) and to reply with the image digest `ghcr.io/sonle5/<name>@sha256:…`. Wait for the reply; a turn that only changes the launch or the candidate reuses the last digest.
+2. Request its setup image with `cb build --root "$ROOT" "$COMMIT"` (the full 40-hex commit). It returns at once with `state`: `running`, `done` with `image` (`ghcr.io/sonle5/sglang-compiler@sha256:…`, the digest to submit), or `failed` with `log_tail`. Call it again to read the state; a commit already running or done is not built twice. A build takes a while: keep submitting launch and candidate turns on the last digest meanwhile. After a failure, fix the cause (a commit not pushed, a compile error in `log_tail`), push a new commit and request that; `--retry` rebuilds the same commit only when the cause was outside it. A turn that only changes the launch or the candidate reuses the last digest.
 3. Submit, with the launch as a JSON argv array and the candidate forward file on stdin (omit `--forward` for the stock forward):
 
 ```sh
@@ -46,7 +46,7 @@ Each subagent:
 
 The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same engine take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest.
 
-A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and any builder request, and you post the comment or the request and pass the digest back. Only you run `cb final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
+A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and you post the comment. A subagent runs `cb build` for its own commits itself and tells the others the image when it is done. Only you run `cb final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
 
 ## Budget and the end
 
