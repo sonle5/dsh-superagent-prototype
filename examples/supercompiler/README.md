@@ -31,20 +31,11 @@ Turn 0 books the session's GPUs through the platform runner, boots the engine an
 Steps marked **user** are for a person; the agent never does them.
 
 1. **user**: Choose the agent account. `onenexus-supercompiler` does not exist yet; creating it is a person's step. The existing `onenexus-superagent` can stand in once it is invited to the fork with push access. Accept the invitation as that account.
-2. **user**: Turn on issues on the fork, then merge the issue-template pull request:
+2. Done: issues are on for the fork, and `.github/ISSUE_TEMPLATE/agentic-compiler.yml` is merged (sonle5/sglang#3, #4).
+3. Done: the fork's `main` is protected so only a reviewed pull request reaches it (one approving review, stale reviews dismissed, no force-push or deletion; `enforce_admins` is off, so an admin can still merge). Check it with:
 
    ```sh
-   gh api -X PATCH repos/sonle5/sglang -F has_issues=true
-   ```
-
-3. **user**: Protect the fork's `main` so only a reviewed pull request reaches it:
-
-   ```sh
-   gh api -X PUT repos/sonle5/sglang/branches/main/protection --input - <<'EOF'
-   {"required_status_checks": null, "enforce_admins": true,
-    "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": true},
-    "restrictions": null, "allow_force_pushes": false, "allow_deletions": false}
-   EOF
+   gh api repos/sonle5/sglang/branches/main/protection --jq '{admins: .enforce_admins.enabled, reviews: .required_pull_request_reviews.required_approving_review_count}'
    ```
 
 4. **user**: Rotate the provider keys that leaked on the Droplet before any route to the model opens.
@@ -56,9 +47,10 @@ Steps marked **user** are for a person; the agent never does them.
    ```
 
    Set `SC_FORK_CLONE` in the prepare command if the clone lives elsewhere. The agent CLI must also be able to push `agent/*` branches to it.
-7. Operator: Roll the `nexus-compiler` controller pod in namespace `supercompiler` onto an image built from nexus-compiler `main` at or after cfc281d (#489). An older image such as b1ace32 has `compiler-bench zero|submit|final` but no `build`, and its `zero` refuses `--commit`, `--start-commit` and `--retry`; prepare's detached turn 0 would then fail only inside zero.log. Also apply the cluster record's `builder.pending` (the Role `nexus-compiler-build` and the builder ConfigMap), without which `build` and turn 0's build are refused. Then check that the pod is named `nexus-compiler`, since the agent's Role names that pod, and that both of these work as `dsh-sonle5`:
+7. **user** (a cluster apply, R22): Roll the `nexus-compiler` compiler pod in namespace `supercompiler`, and apply the cluster record's `builder.pending` (the Role `nexus-compiler-build` and the builder ConfigMap), both from one nexus-compiler commit: f3d8ee3 (#491) or later. The compiler calls `build.sh <repo> <containerfile> <commit> <name>` with the recipe its engine file names, and an older `build.sh` takes `<commit> <name>`; a compiler and a ConfigMap from different commits fail every `build`, turn 0's included, with only a usage line in `log_tail`. An older image such as b1ace32 has `compiler-bench zero|submit|final` but no `build`, and its `zero` refuses `--commit`, `--start-commit` and `--retry`; prepare's detached turn 0 would then fail only inside zero.log. Without the Role a build reads `failed`, with the exec error in `log_tail`. Then check that the pod is named `nexus-compiler`, since the agent's Role names that pod; that the ConfigMap's `build.sh` is that commit's (its sha256 equals that of `build.sh` in `platform/builder*.yaml` at the commit, 0728efd0… at f3d8ee3); and that both `compiler-bench` checks work as `dsh-sonle5`:
 
    ```sh
+   kubectl get configmap -n nexus-compiler-builder nexus-compiler-builder -o jsonpath='{.data.build\.sh}' | sha256sum
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero --help | grep -- --commit
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench build --help
    ```

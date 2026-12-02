@@ -72,6 +72,8 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
   expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
   expect(run.log).toContain('--commit "$4" --task "$2/task.json"')
+  // Detached in the pod: prepare returns while turn 0 runs on, and the exec ending does not stop it.
+  expect(run.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1"')
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })
@@ -111,7 +113,14 @@ it('a retried prepare keeps the start commit turn 0 is building when the fork\'s
 it('the skill keeps every turn type with the agent and names compiler-bench build everywhere the profile lists its commands', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   expect(skill).toContain('cb build --root "$ROOT"')
-  expect(skill).toContain('zero.log ends in a line starting `error:`')
+  // A failed short baseline leaves turn0.json behind, so failure is read from zero.log alone, and it reruns without a build.
+  expect(skill).toContain('the last line of zero.log starts with `error:`, whether or not turn0.json exists')
+  expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
+  expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
+  for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
+  for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
+  // Subagents have no wait tool: they end their turn and a message wakes them.
+  expect(skill).not.toContain('wait_agent')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --task "\$START\/task.json"/)
   for (const refusal of ['--hours is needed', 'rerun zero with --task', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
   expect(skill).toContain('promotion')
