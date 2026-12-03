@@ -43,8 +43,8 @@ export class Replies extends EnginePart {
   /**
    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where that person's message was
    * written, attention where the message that raised the question was (or to the ticket's starting conversation), and a
-   * result to the conversation where the ticket started (`result` is allowed only for a ticket in `ready`, `blocked`,
-   * `failed`, `completed`, `merged`, or `dropped`). Each message is queued at most once (idempotent). An acknowledgement,
+   * result to the conversation where the ticket started (`result` is allowed only for a ticket in `waiting`, `ready`,
+   * `blocked`, `failed`, `completed`, `merged`, or `dropped`). Each message is queued at most once (idempotent). An acknowledgement,
    * even one already queued, records that the ticket's worker took the message up.
    * @throws UserError when the ticket or trigger is unknown or the purpose's rule refuses it, such as a result of a ticket
    * that is not ready, completed, merged, or dropped.
@@ -85,7 +85,9 @@ export class Replies extends EnginePart {
     if (request.purpose === 'result') {
       const outcome = ticket && ticketOutcome(ticket)
       const reportState = ticket ? latestAssignment(ticket)?.report?.state : undefined
-      const reported = !!ticket && liveTicket(ticket) && (reportState === 'ready' || reportState === 'blocked' || reportState === 'failed')
+      // A turn that went quiet left its ticket open to a person, as a `ready`, `blocked` or `failed` report does.
+      const reported = !!ticket && liveTicket(ticket)
+        && (reportState === 'waiting' || reportState === 'ready' || reportState === 'blocked' || reportState === 'failed')
       const ready = outcome === 'merged' || outcome === 'completed' || outcome === 'dropped' || reported
       if (!ticket || !ready) throw new UserError('notReady')
     }
