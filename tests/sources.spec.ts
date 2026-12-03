@@ -603,6 +603,76 @@ describe('github source', () => {
     expect(h.store.tickets.get('t9')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
+  it('reports a PR\'s CI when its failing checks change or its checks finish on a head, not on each running check', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+      subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+    const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+      user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+    const run = (name: string, conclusion: string | null) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion })
+    const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+      'commits/abc/check-runs': { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', 'success')] } }
+    github(h, routes)
+    const texts = () => h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci).map(trigger => trigger.text.split('\n')[0])
+    await pollRound(h)
+    // A new head whose checks are still running, with the same failing check, reports nothing while more checks finish.
+    routes['pulls/9'] = pr('def')
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', null), run('test', null)] }
+    await pollRound(h)
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', null)] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    expect(h.store.threads.get('github:9')!.meta.facts).toMatchObject({ ci: { value: '1' } })
+    // The head's checks finishing is reported once, even though the failing checks are the same as on the previous head.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI failed 1/3 on PR #9 at def: gate'])
+    // A newly failing check is reported while other checks still run.
+    routes['pulls/9'] = pr('fed')
+    routes['commits/fed/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'failure'), run('test', null)] }
+    await pollRound(h)
+    expect(texts()).toHaveLength(2)
+    expect(texts()[1]).toMatch(/^CI failed 2\/3 on PR #9 at fed: gate, lint; still running: test/)
+    h.store.close()
+  })
+  it('reports a head once its checks finish when none failed, including a head first seen before its checks started', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+      subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+    const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+      user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+    const run = (name: string, conclusion: string | null) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion })
+    const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+      'commits/abc/check-runs': { check_runs: [run('gate', 'success')] } }
+    github(h, routes)
+    const texts = () => h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci).map(trigger => trigger.text.split('\n')[0])
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // The next head is seen before its checks start: the read is empty, so it is not reported yet.
+    routes['pulls/9'] = pr('def')
+    routes['commits/def/check-runs'] = { check_runs: [] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // Its checks start running, still with nothing failed.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', null), run('lint', null)] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // Its checks all pass: one message for that head, and none on the next poll.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'success'), run('lint', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI passed 2/2 on PR #9 at def'])
+    // A later head whose checks pass first time is reported once as well, though no failure was ever reported.
+    routes['pulls/9'] = pr('fed')
+    routes['commits/fed/check-runs'] = { check_runs: [run('gate', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI passed 2/2 on PR #9 at def', 'CI passed 1/1 on PR #9 at fed'])
+    h.store.close()
+  })
   describe('sweep of the agent\'s own pull requests', () => {
     const LONG_AGO = '2026-01-01T00:00:00.000Z'
     /** A live ticket that opened agent PR #9 on its branch and last reported `report`, with the sweep switched on. */
