@@ -154,6 +154,9 @@ describe('agent git configuration', () => {
     expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('agent-bot <7+agent-bot@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
     await git('-C', 'repo', 'commit', '--allow-empty', '-q', '--author', 'Alice <1+alice@users.noreply.github.com>', '-m', 'for a person')
     expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <1+alice@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
+    // An amend keeps the commit's author and takes the committer from the agent identity.
+    await git('-C', 'repo', 'commit', '--amend', '--allow-empty', '--no-edit', '-q')
+    expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <1+alice@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
     // Without the agent identity, git refuses to commit rather than guess one.
     const anonymous = workerEnv({ ...operator, ...agentVariables(dir) })
     await expect(exec('git', ['-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'without identity'], { cwd: dir, env: anonymous })).rejects.toMatchObject({ stderr: expect.stringContaining('no email was given') })
