@@ -87,17 +87,23 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  * - a `body=` or `comments[][body]=` field of `gh api`, given by `-f`, `--raw-field`, `-F` or `--field`, separate or attached
  *   (`-F body=@file` is read here).
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, gets
- * the marker as its body. A body file that cannot be read stops the command.
+ * the marker as its body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text.
  */
 const markWrites = [
   `mark=${shellQuote(WORKER_MARKER)}`,
-  `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
+  // gh posts `--body @file` as the text `@file`; a body that is only `@` and a path names a file the worker meant to post.
+  'marked() {',
+  `  case "$1" in *[[:space:]]*) ;; @/*|@.*|@~*|@*.md|@*.txt) printf 'gh: the body is only the file name %s; pass the file with --body-file, or with -F body=%s in gh api.\\n' "\${1#@}" "$1" >&2; return 1;; esac`,
+  `  if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi`,
+  '}',
   // `field <field|raw> <name=value>` prints the argument with a body field's value marked; `-F` reads a value of `@file`.
   'field() {',
   '  name=${2%%=*}; value=${2#*=}',
   `  case "$2:$name" in *=*:body|*=*:'comments[][body]') ;; *) printf '%s' "$2"; return;; esac`,
   '  case "$1:$value" in field:@*) value=$(cat -- "${value#@}") || return 1;; esac',
-  `  printf '%s=%s' "$name" "$(marked "$value")"`,
+  '  value=$(marked "$value") || return 1',
+  `  printf '%s=%s' "$name" "$value"`,
   '}',
   'case "$1 $2" in',
   "  'pr review'|'pr comment'|'issue comment') mode=$2;;",
@@ -111,8 +117,8 @@ const markWrites = [
   '    arg=$1; shift; n=$((n - 1))',
   '    if [ -n "$pending" ]; then',
   '      case "$pending:$arg" in',
-  '        body:*) arg=$(marked "$arg");;',
-  '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; arg=$(marked "$text");;',
+  '        body:*) arg=$(marked "$arg") || exit 1;;',
+  '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; arg=$(marked "$text") || exit 1;;',
   '        field:*|raw:*) arg=$(field "$pending" "$arg") || exit 1;;',
   '      esac',
   '      pending=',
@@ -120,12 +126,12 @@ const markWrites = [
   '      case "$mode:$arg" in',
   '        review:-b|review:--body|comment:-b|comment:--body|close:-c|close:--comment) pending=body; seen=1;;',
   '        review:-F|review:--body-file|comment:-F|comment:--body-file) pending=file; seen=1; continue;;',
-  `        review:--body=*|comment:--body=*) arg="--body=$(marked "\${arg#--body=}")"; seen=1;;`,
-  `        review:-b?*|comment:-b?*) arg="-b$(marked "\${arg#-b}")"; seen=1;;`,
-  `        close:--comment=*) arg="--comment=$(marked "\${arg#--comment=}")";;`,
-  `        close:-c?*) arg="-c$(marked "\${arg#-c}")";;`,
-  `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
-  `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
+  `        review:--body=*|comment:--body=*) arg="--body=$(marked "\${arg#--body=}")" || exit 1; seen=1;;`,
+  `        review:-b?*|comment:-b?*) arg="-b$(marked "\${arg#-b}")" || exit 1; seen=1;;`,
+  `        close:--comment=*) arg="--comment=$(marked "\${arg#--comment=}")" || exit 1;;`,
+  `        close:-c?*) arg="-c$(marked "\${arg#-c}")" || exit 1;;`,
+  `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; arg=$(marked "$text") || exit 1; seen=1;;`,
+  `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; arg=$(marked "$text") || exit 1; seen=1;;`,
   '        api:-F|api:--field) pending=field;;',
   '        api:-f|api:--raw-field) pending=raw;;',
   `        api:--field=*) arg="--field=$(field field "\${arg#--field=}")" || exit 1;;`,

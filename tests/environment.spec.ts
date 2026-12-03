@@ -88,6 +88,18 @@ describe('worker shims', () => {
     expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
     expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
   })
+  it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
+    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    const shim = join(workerBin(dir), 'gh')
+    for (const args of [['pr', 'comment', '7', '--body', '@/tmp/reply.md'], ['issue', 'comment', '7', '-b@/tmp/reply.md'], ['pr', 'review', '7', '--body=@reply.md'],
+      ['issue', 'close', '5', '-c', '@./reply.txt'], ['api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-f', 'body=@/tmp/reply.md']]) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('only the file name') })
+    }
+    const run = async (...args: string[]) => (await exec(shim, args)).stdout.split('|').slice(0, -1)
+    expect(await run('pr', 'comment', '7', '--body', '@sonle5')).toEqual(['pr', 'comment', '7', '--body', `@sonle5\n\n${WORKER_MARKER}`])
+    expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
+  })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
