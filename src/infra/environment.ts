@@ -156,9 +156,10 @@ const markWrites = [
  * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
  * The command also stops when the head commit cannot be read.
  * @param github - The agent's CLI and login.
+ * @param guarded - Shell lines that run the agent's CLI as `guarded lookup <command>`, under the shim directory.
  * @returns The shell lines.
  */
-function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>): string {
+function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, guarded: string): string {
   return [
     'if [ "$1 $2" = "pr review" ]; then',
     '  approving=; pr=; repo=; take=; skip=',
@@ -171,14 +172,15 @@ function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>):
     '      --repo=*) repo=${arg#--repo=};;',
     '      -R?*) repo=${arg#-R};;',
     '      -b|--body|-F|--body-file) skip=1;;',
+    '      --body=*|-b?*|--body-file=*|-F?*) ;;',
     '      -*|pr|review) ;;',
     '      *) [ -n "$pr" ] || pr=$arg;;',
     '    esac',
     '  done',
     '  if [ -n "$approving" ]; then',
-    `    head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
+    `    head=$(guarded lookup pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
     `    url=\${head% *} && path=\${url#https://*/} &&`,
-    `    authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
+    `    authors=$(guarded lookup api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
     `      echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
     `    if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
     `      echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
@@ -221,7 +223,10 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${refuseOwnApproval(github)}\n${markWrites}\n${run(github.cli)}`)
+  // The approval check's head lookup runs the agent's CLI under the shim directory, first in PATH. A CLI that runs `gh` by
+  // name with the shim directory back on PATH reaches the shim and meets its guard, rather than running the command twice.
+  const guarded = `guarded() { shift; (cd ${shellQuote(dir)}; PATH=.${'${PATH:+'}$PATH}; export PATH; exec ${shellQuote(github.cli)} "$@"); }`
+  await shim('gh', `${guarded}\n${refuseOwnApproval(github, guarded)}\n${markWrites}\n${run(github.cli)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))

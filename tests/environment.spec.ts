@@ -17,7 +17,8 @@ const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
 /** Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins and echoes every other call. */
-const headOf = (author: string, committer: string): string => `case "$*" in\n  "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;\n  "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;\n  *) for arg; do printf "%s|" "$arg"; done;;\nesac`
+const headOf = (author: string, committer: string): string => ['case "$*" in', "  'pr view '*'--json url,headRefOid'*) echo 'https://github.com/o/r/pull/7 abc123';;",
+  "  'api repos/o/r/commits/'*) printf '%s\\n%s\\n' " + author + ' ' + committer + ';;', '  *) for arg; do printf "%s|" "$arg"; done;;', 'esac'].join('\n')
 /** Worker shell environment after DSH strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
@@ -93,19 +94,38 @@ describe('worker shims', () => {
   it('refuse an approval of a pull request whose head commit the agent account authored or committed', async () => {
     const log = join(dir, 'gh.log')
     const shim = join(workerBin(dir), 'gh')
-    const setup = async (author: string, committer: string) => {
-      const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, committer)}`)
-      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    const setup = async (author: string, committer: string, cli = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, committer)}`)) => {
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli }, feishu: undefined }), [])
     }
     for (const [author, committer] of [['agent-bot', 'web-flow'], ['alice', 'Agent-Bot']] as const) {
       await setup(author, committer)
-      for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'], ['pr', 'review', '--repo=o/r', '7', '-a']]) {
+      for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'], ['pr', 'review', '--repo=o/r', '7', '-a'],
+        ['pr', 'review', '7', '--approve', '-bLooks good'], ['pr', 'review', '7', '--approve', '--body-file', join(dir, 'body.md')]]) {
         await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
       }
     }
     expect(readFileSync(log, 'utf8')).toContain('pr view 7 --repo o/r --json url,headRefOid')
     expect(readFileSync(log, 'utf8')).toContain('api repos/o/r/commits/abc123')
     expect(readFileSync(log, 'utf8')).not.toContain('pr review')
+    // The agent's CLI is often a wrapper around gh that puts the shim directory back on PATH for it, so the head lookup
+    // must reach the shim before the approval does.
+    const wrapper = join(dir, 'gh-wrapper'), wrapperPath = { PATH: [workerBin(dir), join(dir, 'real'), process.env.PATH].join(':') }
+    program(wrapper, `GH_CONFIG_DIR=${dir}/agent-config exec gh "$@"`)
+    const realGh = (author: string) => program(join(dir, 'real', 'gh'), `echo "$*" >> ${log}\n${headOf(author, 'web-flow')}`)
+    realGh('agent-bot')
+    const head = async (expected: string): Promise<void> => {
+      let text: string
+      try { text = (await exec(shim, ['pr', 'review', '7', '--approve'], { env: wrapperPath })).stdout }
+      catch (error) { text = String((error as { stderr?: string }).stderr) }
+      expect(text).toContain(expected)
+    }
+    await setup('agent-bot', 'web-flow', wrapper)
+    await head('agent-bot authored or committed the head commit')
+    expect(readFileSync(log, 'utf8')).not.toContain('pr review')
+    writeFileSync(log, '')
+    realGh('alice')
+    await setup('alice', 'web-flow', wrapper)
+    await head('pr|review|7|--approve|')
     await setup('alice', 'web-flow')
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
