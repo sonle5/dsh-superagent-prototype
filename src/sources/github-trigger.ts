@@ -108,10 +108,11 @@ export type GithubIssueEvent = z.infer<typeof IssueEventSchema>
 export const eventSender = (event: GithubIssueEvent): { login: string; type?: string } => event.assigner ?? event.actor
 /**
  * Builds the trigger for a request that the agent review a PR; the requester is its actor and the request addresses the agent.
- * The ID names the request event, so requesting the agent again produces a new Trigger. `head` is the commit it asked about.
+ * The ID names the request event and `head`, the commit it asked about when known, so requesting the agent again or pushing
+ * to the PR while the request is pending produces a new Trigger.
  */
 export function reviewRequestTrigger(pull: Opened, request: GithubIssueEvent, head?: string): Trigger {
-  return { id: key('github-review-request', String(pull.number), String(request.id)), source: SOURCE,
+  return { id: key('github-review-request', String(pull.number), String(request.id), ...head ? [head] : []), source: SOURCE,
     threads: [{ source: SOURCE, id: String(pull.number) }], ...author(request.actor), at: request.created_at,
     text: `@${request.actor.login} requested your review of this pull request.\n\n${pull.title}\n\n${pull.body ?? ''}`.trimEnd(),
     addressed: 'mention', channel: githubChannel(pull.number, pull.html_url), url: pull.html_url,
