@@ -574,8 +574,9 @@ async function pollFlow(ctx: SourceContext, round: Round): Promise<void> {
 }
 /**
  * Polls a PR's CI checks. After the first observation, a Trigger reports a change in the failing checks, or the checks of a head
- * finishing, once per head; progress of running checks is not reported. While checks run and none fail, the failures of the
- * previous observation are kept, so a new head repeats no failure it shares with the previous head until its checks finish.
+ * finishing, once per head even when none failed; progress of running checks is not reported. While checks run and none fail,
+ * the failures of the previous observation are kept, so a new head repeats no failure it shares with the previous head until its
+ * checks finish.
  * @returns the checks read.
  */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<CiSnapshot> {
@@ -588,11 +589,13 @@ async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: 
   // State written before `failures` was recorded is a baseline, like no state.
   const known = previous?.failures
   const now = failures.length || !counts.running ? failures : known ?? []
-  const finished = counts.running ? previous?.finished : pr.head.sha
+  // A head is finished once its checks ran and all passed or failed, so a head first seen with no checks is reported once they finish.
+  const total = snapshot.checks.length + snapshot.statuses.length
+  const finished = counts.running || total === 0 ? previous?.finished : pr.head.sha
   let revision = previous?.revision ?? 0
   if (known && (JSON.stringify(now) !== JSON.stringify(known) || finished !== previous?.finished)) {
     revision += 1
-    await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`)))
+    await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`), finished === pr.head.sha))
   }
   ctx.state.set(KV.github.ci(number), { fingerprint, revision, failures: now, ...finished ? { finished } : {} })
   ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(counts) } })
