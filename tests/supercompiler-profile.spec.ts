@@ -122,7 +122,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
   expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
   expect(skill).toContain("--image <published image>")
-  for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node']) expect(skill).not.toContain(removed)
+  for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
+  // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
+  for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
   // #498's decision rules: no engine patch, no rerun of a refused launch, a ruling from an allow-listed person only.
   for (const rule of ['Never patch the engine to accept a removed or renamed flag', 'A rejection with no ruled launch is not a go: report blocked', 'do not rerun it or change it', 'only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
