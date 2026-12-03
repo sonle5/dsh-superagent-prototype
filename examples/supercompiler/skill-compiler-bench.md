@@ -18,7 +18,7 @@ Turn 0 failed when zero.log ends in an `error:` message, whether or not turn0.js
 
 - `turn 0's build of <commit> failed`: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
 - `the baseline ran in <image>, turn 0 serves the start build <image>: rerun zero with --task`: the build is done but its reproduction did not finish; rerun as below (it has `--task`).
-- `--hours is needed: the lock records no reproduction window to book from`: rerun with `--hours H` only when the issue or a person gives H; never compute it yourself (sonle5/nexus-compiler#524). If neither does, comment on the issue quoting the message and wait for a person's H.
+- `--hours is needed: the lock records no reproduction window to book from`: rerun with `--hours H` only when the issue or a person gives H; never compute it yourself. If neither does, comment on the issue quoting the message and wait for a person's H.
 - `the session's GPU-hour budget is recorded: a rerun of turn 0 may not change it`: rerun with `BUDGET` exactly as `.compiler-bench.json` has it.
 - `the session is past turn 0`: turn 0 is done; do not rerun it, go on to the turns.
 - turn0.json exists but zero.log still ends in `error:` (for example `turn 0's short runs need every one scored`): the build, the reproduction and turn0.json are recorded and only the short-window baseline failed. Rerun with the second command below: the same budget, and no `--commit` or `--task`.
