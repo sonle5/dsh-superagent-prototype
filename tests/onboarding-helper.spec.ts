@@ -45,6 +45,8 @@ it('plans a person and deployment with derived server paths', async () => {
     healthUnit: '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.service',
     recoverUnit: '/etc/systemd/system/dsh-superagent-person-alice-widgets-recover.service',
     healthTimer: '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.timer',
+    tmpDir: `${baseDir}/people/alice/deployments/widgets/tmp`,
+    tmpfiles: '/etc/tmpfiles.d/dsh-superagent-person-alice-widgets.conf',
   })
 
   const credentials = await run({
@@ -83,6 +85,23 @@ it('plans a person and deployment with derived server paths', async () => {
   expect(JSON.parse(logs.stdout)).toEqual({
     id: 'widgets', state: 'unchanged', unit: 'dsh-superagent-person-alice-widgets.service', tail: '',
   })
+})
+
+it('keeps a deployment\'s temporary files on its state disk and removes them after a day unused', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    "state = Path('/var/lib/people/alice/deployments/widgets')",
+    "sys.stdout.write(json.dumps([module['env_content']('superagent-widgets', 'http://127.0.0.1:3083', state, "
+      + "Path('/var/lib/people/alice/artifacts'), Path('/var/lib/people/alice/dsh-home')), module['tmpfiles_content'](state)]))",
+  ].join('\n')], { encoding: 'utf8' })
+  const [env, tmpfiles] = JSON.parse(output) as [string, string]
+  expect(env.split('\n')).toEqual(expect.arrayContaining([
+    'TMPDIR=/var/lib/people/alice/deployments/widgets/tmp',
+    'NODE_COMPILE_CACHE=/var/lib/people/alice/deployments/widgets/tmp/node-compile-cache',
+  ]))
+  expect(tmpfiles).toBe('e /var/lib/people/alice/deployments/widgets/tmp - - - 1d\n')
 })
 
 it('keeps the detached deployment alive when recovery finishes', () => {
@@ -137,9 +156,9 @@ it('plans worker grants as the person, without following symbolic links, and non
   const baseDir = mkdtempSync(join(tmpdir(), 'dsh-onboard-worker-'))
   const home = `${baseDir}/people/alice`
   const state = `${home}/deployments/widgets`
-  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/dsh-home`, `${state}/work/ticket`, `${state}/worker-bin`])
+  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/dsh-home`, `${state}/work/ticket`, `${state}/worker-bin`, `${state}/tmp`])
   execFileSync('touch', [`${home}/bin/agent-widgets`, `${home}/bin/other`, `${home}/.kube/nexus-compiler-agent`,
-    `${home}/dsh-home/session`, `${state}/work/ticket/file`, `${state}/worker-bin/gh`, `${state}/orchestrator.sqlite`])
+    `${home}/dsh-home/session`, `${state}/work/ticket/file`, `${state}/worker-bin/gh`, `${state}/tmp/file`, `${state}/orchestrator.sqlite`])
   const outside = mkdtempSync(join(tmpdir(), 'dsh-onboard-outside-'))
   execFileSync('touch', [`${outside}/shadow`])
   execFileSync('ln', ['-s', `${outside}/shadow`, `${home}/.kube/config`])
@@ -179,6 +198,8 @@ it('plans worker grants as the person, without following symbolic links, and non
     [`${state}/work/ticket/file`]: 'u:dsh-alice-w:rwX',
     [`${state}/worker-bin`]: 'u:dsh-alice-w:rX,d:u:dsh-alice-w:rX',
     [`${state}/worker-bin/gh`]: 'u:dsh-alice-w:rX',
+    [`${state}/tmp`]: 'u:dsh-alice-w:rwX,d:u:dsh-alice-w:rwX,d:u:dsh-alice:rwX',
+    [`${state}/tmp/file`]: 'u:dsh-alice-w:rwX',
   })
 
   const long = await run({ operation: 'worker', login: 'a'.repeat(39), gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })

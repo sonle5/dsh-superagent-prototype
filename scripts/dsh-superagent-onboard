@@ -178,6 +178,8 @@ def worker_grants(user, person_user, person_home):
             commands.append(tree(state / "work", edit))
         if real(state / "worker-bin"):
             commands.append(tree(state / "worker-bin", read))
+        if real(state / "tmp"):
+            commands.append(tree(state / "tmp", edit))
     return commands
 
 
@@ -387,12 +389,22 @@ def profile_has_bundle(profile_dir, bundle):
 
 
 def env_content(profile, url, state_dir, artifacts, dsh_home):
+    """The deployment's environment file. Temporary files and the Node compile cache go to the deployment's tmp directory
+    on the state disk instead of /tmp on the root disk."""
     return f"""DSH_HOME={dsh_home}
 DSH_SUPERAGENT_PROFILE={profile}
 DSH_SUPERAGENT_URL={url}
 DSH_SUPERAGENT_STATE_DIR={state_dir}
 DSH_SUPERAGENT_ARTIFACTS={artifacts}
+TMPDIR={state_dir / "tmp"}
+NODE_COMPILE_CACHE={state_dir / "tmp" / "node-compile-cache"}
 """
+
+
+def tmpfiles_content(state_dir):
+    """A systemd-tmpfiles rule that removes what the deployment's tmp directory holds once it is unused for a day.
+    `e` leaves the directory, its owner, mode, and ACLs as they are."""
+    return f"e {state_dir / 'tmp'} - - - 1d\n"
 
 
 def unit_content(user, checkout, env_path, profile, url, state_dir):
@@ -1290,6 +1302,7 @@ def deployment(request, dry):
     health_unit_path = Path("/etc/systemd/system") / health_unit_name
     recover_unit_path = Path("/etc/systemd/system") / recover_unit_name
     health_timer_path = Path("/etc/systemd/system") / health_timer_name
+    tmpfiles_path = Path("/etc/tmpfiles.d") / f"dsh-superagent-person-{login}-{deployment_id}.conf"
     env_path = Path("/etc/dsh-superagent/deployments") / f"person-{login}-{deployment_id}.env"
     patch_path = person_home / "dsh-home" / "profiles" / profile / "cordis.patch.yml"
     url = f"http://127.0.0.1:{port}"
@@ -1299,9 +1312,10 @@ def deployment(request, dry):
             "profileTemplate": PROFILE_TEMPLATE,
             "stateDir": str(state_dir), "workspace": str(workspace), "tokenDir": str(token_dir), "unit": str(unit_path),
         "healthUnit": str(health_unit_path), "recoverUnit": str(recover_unit_path), "healthTimer": str(health_timer_path),
+        "tmpDir": str(state_dir / "tmp"), "tmpfiles": str(tmpfiles_path),
         }
     create_person(login, base, False)
-    for path in [state_dir, workspace, artifacts]:
+    for path in [state_dir, state_dir / "tmp", workspace, artifacts]:
         path.mkdir(parents=True, exist_ok=True)
         shutil.chown(path, user=person_user, group=person_user)
     profile_dir = person_home / "dsh-home" / "profiles" / profile
@@ -1320,6 +1334,7 @@ def deployment(request, dry):
           mode=0o644)
     write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir), mode=0o644)
     write(health_timer_path, timer_unit_content(health_unit_name), mode=0o644)
+    write(tmpfiles_path, tmpfiles_content(state_dir), mode=0o644)
     run_checked(["systemctl", "daemon-reload"])
     run_checked(["systemctl", "enable", "--now", unit_name])
     run_checked(["systemctl", "enable", "--now", health_timer_name])
