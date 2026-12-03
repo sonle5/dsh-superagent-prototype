@@ -114,7 +114,10 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   expect(skill).toContain('cb build --root "$ROOT"')
   // A failed short baseline leaves turn0.json behind, so failure is read from zero.log alone, and it reruns without a build.
-  expect(skill).toContain('the last line of zero.log starts with `error:`, whether or not turn0.json exists')
+  expect(skill).toContain('zero.log ends in an `error:` message, whether or not turn0.json exists')
+  // #497: the log tail follows the error: line; #498: a ruled launch reruns turn 0 through --launch and --ruling.
+  expect(skill).toContain('the lines after `error:` are part of it')
+  expect(skill).toContain('[--launch "$LAUNCH_JSON" --ruling "$RULING_URL"]')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
