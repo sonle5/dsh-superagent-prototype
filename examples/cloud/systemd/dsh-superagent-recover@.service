@@ -4,9 +4,9 @@ After=dsh-superagent-health@%i.service
 
 [Service]
 Type=oneshot
-KillMode=process
 User=<fleet-user>
 Group=<fleet-group>
 EnvironmentFile=/etc/dsh-superagent/deployments/%i.env
 WorkingDirectory=/opt/dsh-superagent
-ExecStart=/opt/dsh-superagent/scripts/dsh-superagent-recover --profile ${DSH_SUPERAGENT_PROFILE} --url ${DSH_SUPERAGENT_URL} --state-dir ${DSH_SUPERAGENT_STATE_DIR}
+ExecCondition=/opt/dsh-superagent/scripts/dsh-superagent-recover --profile ${DSH_SUPERAGENT_PROFILE} --url ${DSH_SUPERAGENT_URL} --state-dir ${DSH_SUPERAGENT_STATE_DIR}
+ExecStart=+systemctl restart dsh-superagent@%i.service

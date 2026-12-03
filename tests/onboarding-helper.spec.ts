@@ -85,14 +85,19 @@ it('plans a person and deployment with derived server paths', async () => {
   })
 })
 
-it('keeps the detached deployment alive when recovery finishes', () => {
+it('checks as the person and restarts the deployment through its own unit when recovery may help', () => {
   const unit = execFileSync('python3', ['-c', [
     'import runpy, sys',
     `module = runpy.run_path(${JSON.stringify(script)})`,
     "sys.stdout.write(module['recover_unit_content']('dsh-alice', '/opt/dsh-superagent', '/etc/example.env', "
-      + "'superagent-widgets', 'http://127.0.0.1:3083', '/var/lib/widgets'))",
+      + "'superagent-widgets', 'http://127.0.0.1:3083', '/var/lib/widgets', "
+      + "'dsh-superagent-person-alice-widgets.service'))",
   ].join('\n')], { encoding: 'utf8' })
-  expect(unit).toContain('KillMode=process')
+  expect(unit).toContain('User=dsh-alice\n')
+  expect(unit).toContain('ExecCondition=/opt/dsh-superagent/scripts/dsh-superagent-recover --profile superagent-widgets '
+    + '--url http://127.0.0.1:3083 --state-dir /var/lib/widgets\n')
+  expect(unit).toContain('ExecStart=+systemctl restart dsh-superagent-person-alice-widgets.service\n')
+  expect(unit).not.toContain('KillMode=')
 })
 
 it('allows stop and restart to outlive the launcher graceful-stop budget', () => {

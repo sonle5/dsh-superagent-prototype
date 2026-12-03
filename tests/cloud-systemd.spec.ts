@@ -22,10 +22,12 @@ it('lets the unprivileged gateway bind TLS and run its fixed sudo helper', () =>
     'CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE')
 })
 
-it('does not tear down a recovered deployment when the recovery oneshot exits', () => {
+it('restarts a recovered deployment through its own unit, so the service stays out of the recovery unit\'s cgroup', () => {
   const unit = readFileSync(join(import.meta.dirname, '..', 'examples', 'cloud', 'systemd',
     'dsh-superagent-recover@.service'), 'utf8')
-  expect(unit).toContain('KillMode=process')
+  expect(unit).toContain('ExecCondition=/opt/dsh-superagent/scripts/dsh-superagent-recover ')
+  expect(unit).toContain('ExecStart=+systemctl restart dsh-superagent@%i.service\n')
+  expect(unit).not.toContain('KillMode=')
 })
 
 it('keeps deployment shutdown inside ordered service, helper, and gateway timeouts', () => {
