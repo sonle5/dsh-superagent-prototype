@@ -1087,10 +1087,11 @@ it('writes worker shims and the agent environment from the configuration only, a
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
   expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
   expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
-  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
+  expect(process.env).toMatchObject({ GIT_AUTHOR_NAME: 'agent-bot', GIT_COMMITTER_EMAIL: '7+agent-bot@users.noreply.github.com' })
   expect(process.env.PATH?.split(':')[0]).toBe(bin)
   await next.stop()
   expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
+  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
   expect(process.env.PATH?.split(':')).not.toContain(bin)
 })
 
