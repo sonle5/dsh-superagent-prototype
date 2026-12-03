@@ -121,7 +121,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('cb resolve --root "$ROOT" --start-root "$START" --launch')
   expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
   expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
-  expect(skill).toContain("--image <published image>")
+  // #522: the published launch resolves in its own env and image; #521: derived or absent values are named.
+  for (const read of ['cb resolve --root "$ROOT" --start-root "$START" --published', '`world_size_source`, `attn_dp_source`, `kv_bytes_source`']) expect(skill).toContain(read)
+  for (const removed of ['--image <published image>', "resolves both argvs in the lock's launch environment"]) expect(skill).not.toContain(removed)
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
   for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
