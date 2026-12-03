@@ -414,7 +414,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
       await ctx.receive(pullTrigger(opened, login))
     }
     await intakeRequests(ctx, round, { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at ?? '',
-      html_url: pr.html_url }, true, item)
+      html_url: pr.html_url }, true, item, pr.head.sha)
     const ref = { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }
     await intakeComments(ctx, ref, since, round)
     await intakeExactComment(ctx, round, ref, item.comment)
@@ -427,7 +427,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
  * Takes in each request since the item's cursor that the agent review the PR or take the Issue or PR, with the requester or
  * assigner as its actor, for the notified reasons whose switches are on; the agent's own requests are skipped.
  */
-async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, isPr: boolean, item: Retry): Promise<void> {
+async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, isPr: boolean, item: Retry, head?: string): Promise<void> {
   const config = ctx.config<GithubConfig>(SOURCE)
   const review = isPr && !!item.reviewRequested && !!config?.reviewRequests
   const assign = !!item.assigned && !!config?.assignments
@@ -437,7 +437,7 @@ async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, 
   for (const event of events) {
     if (Date.parse(event.created_at) < Date.parse(item.since) - OPENED_GRACE_MS || sameName(eventSender(event).login, login)) continue
     if (review && event.event === 'review_requested' && event.requested_reviewer && sameName(event.requested_reviewer.login, login)) {
-      await ctx.receive(reviewRequestTrigger(opened, event))
+      await ctx.receive(reviewRequestTrigger(opened, event, head))
     } else if (assign && event.event === 'assigned' && event.assignee && sameName(event.assignee.login, login)) {
       await ctx.receive(assignmentTrigger(opened, isPr, event))
     }
@@ -478,7 +478,8 @@ async function reconcileRequests(ctx: SourceContext, round: Round): Promise<void
   let complete = true
   for (const [number, { opened, retry }] of items) {
     if (stopped(ctx, round)) return
-    try { await intakeRequests(ctx, round, opened, retry.pr, retry) }
+    const head = retry.reviewRequested && retry.pr ? await pull(ctx, round, number).then(pr => pr.head.sha).catch((): undefined => undefined) : undefined
+    try { await intakeRequests(ctx, round, opened, retry.pr, retry, head) }
     catch (error) { complete = false; if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
   if (complete) ctx.state.set(KV.github.reconcile, round.started)
