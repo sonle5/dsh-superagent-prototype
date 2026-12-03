@@ -1606,6 +1606,40 @@ describe('follow-up review: turn ends', () => {
     h.engine.report(ticketId, { state: 'dropped', summary: 'Nothing more to do' })
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
   })
+  it('ends a ticket whose close it deferred as the close did when its worker then waits with nothing to ask', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+    h.tick(1); h.engine.receive(trigger('2')); h.settle()
+    h.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: '2', text: 'On it' })
+    merge(h)
+    h.tick(1); h.engine.report(ticketId, { state: 'waiting', summary: 'Checked: the PR merged, nothing left to do' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
+  })
+  it('keeps a ticket whose close it deferred open while its waiting worker asks a person a question', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+    h.tick(1); h.engine.receive(trigger('2')); h.settle()
+    h.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: '2', text: 'On it' })
+    merge(h)
+    h.tick(1); h.engine.report(ticketId, { state: 'waiting', summary: 'Need a decision', question: 'Port the fix to main too?' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
+  })
+  it('ends a ticket a person\'s message resumed after its Threads closed when its worker then waits with nothing to ask', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-9' }, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'PR ready' })
+    merge(h)
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
+    h.tick(1); h.engine.receive(trigger('2')); h.settle()
+    expect(h.repo.tickets.get(ticketId)!.ended).toBeUndefined()
+    h.tick(1); h.engine.report(ticketId, { state: 'waiting', summary: 'The PR merged; this message needed no action' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
+  })
   it('sends a message another ticket handed back to Eval when a stop on it ends the ticket that kept it', () => {
     const h = harness()
     const first = accepted(h).ticketId!
