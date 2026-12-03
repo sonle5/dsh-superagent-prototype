@@ -1477,6 +1477,25 @@ it('records a report, the PR it binds and its relay together, or none of them', 
   expect(relays(runtime.masterId)).toEqual([])
 })
 
+it('refuses a ready report of a review request until the agent account has submitted a review on the head commit', async () => {
+  const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
+  const { ticket, sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  let reviews: object[] = [{ id: 1, user: { login: 'Agent-Bot' }, state: 'CHANGES_REQUESTED', commit_id: 'old-head' }, { id: 2, user: { login: 'agent-bot' }, state: 'PENDING', commit_id: 'head-64' }]
+  vi.mocked(Commands.prototype.gh).mockImplementation(async args => args[1]?.endsWith('/reviews?per_page=100') ? [reviews]
+    : args[1]?.includes('/pulls/') ? { state: args[1].endsWith('/64') ? 'open' : 'closed', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64', head: { ref: 'feature/x', sha: 'head-64', repo: { full_name: 'acme/widgets' } } }
+      : { default_branch: 'master', permissions: { push: true } })
+  // A review on an older head, or one still pending, is not a review of this head.
+  await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })).rejects.toThrow('agent-bot has submitted no review on #64 at its head head-64')
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).not.toHaveProperty('report')
+  await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Cannot submit the review.' })
+  reviews = [...reviews, { id: 3, user: { login: 'agent-bot' }, state: 'CHANGES_REQUESTED', commit_id: 'head-64' }]
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })
+  // A closed PR needs no review.
+  const other = await acceptedTicket({ ...comment, id: 'review-request-65', threads: [{ source: 'github', id: '65' }], meta: { number: 65, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  reviews = []
+  await runTool(other.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Closed before review.' })
+})
+
 it('tells the main Session of each requeue of the same Trigger', async () => {
   const stranger = commentTrigger({ id: 4, body: 'still wrong', user: { login: 'someone' }, html_url: 'https://github.com/acme/widgets/pull/8#issuecomment-4', created_at: '2026-09-09T00:00:00Z' },
     { number: 8, isPr: true, url: 'https://github.com/acme/widgets/pull/8' }, 'conversation', 'agent-bot')
