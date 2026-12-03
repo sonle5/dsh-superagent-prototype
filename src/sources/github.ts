@@ -572,16 +572,30 @@ async function pollFlow(ctx: SourceContext, round: Round): Promise<void> {
     if (round.flow) await runFlow(ctx, commands, round.flow, round.tally)
   } catch (error) { if (!stopped(ctx, round)) round.failures.push(`${FLOW_PATH}: ${String(error)}`) }
 }
-/** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. @returns the checks read. */
+/**
+ * Polls a PR's CI checks. After the first observation, a Trigger reports a change in the failing checks, or the checks of a head
+ * finishing, once per head; progress of running checks is not reported. While checks run and none fail, the failures of the
+ * previous observation are kept, so a new head repeats no failure it shares with the previous head until its checks finish.
+ * @returns the checks read.
+ */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<CiSnapshot> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
   const fingerprint = key(JSON.stringify(snapshot))
   const previous = ctx.state.get(KV.github.ci(number))
   if (previous?.fingerprint === fingerprint) return snapshot
-  const revision = previous ? previous.revision + 1 : 0
-  if (previous) await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`)))
-  ctx.state.set(KV.github.ci(number), { fingerprint, revision })
-  ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(ciCounts(snapshot)) } })
+  const counts = ciCounts(snapshot)
+  const failures = ciFailures(snapshot)
+  // State written before `failures` was recorded is a baseline, like no state.
+  const known = previous?.failures
+  const now = failures.length || !counts.running ? failures : known ?? []
+  const finished = counts.running ? previous?.finished : pr.head.sha
+  let revision = previous?.revision ?? 0
+  if (known && (JSON.stringify(now) !== JSON.stringify(known) || finished !== previous?.finished)) {
+    revision += 1
+    await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`)))
+  }
+  ctx.state.set(KV.github.ci(number), { fingerprint, revision, failures: now, ...finished ? { finished } : {} })
+  ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(counts) } })
   return snapshot
 }
 function nameThread(ctx: SourceContext, number: number, title: string): void {
