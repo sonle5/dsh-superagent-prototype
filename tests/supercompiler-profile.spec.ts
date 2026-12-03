@@ -118,6 +118,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #497: the log tail follows the error: line; #498: a ruled launch reruns turn 0 through --launch and --ruling.
   expect(skill).toContain('the lines after `error:` are part of it')
   expect(skill).toContain('[--launch "$LAUNCH_JSON" --ruling "$RULING_URL"]')
+  // #498's decision rules: no engine patch, no rerun of a refused launch, a ruling from an allow-listed person only.
+  for (const rule of ['Never patch the engine to accept a removed or renamed flag', 'A rejection with no ruled launch is not a go: report blocked', 'do not rerun it or change it', 'only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
