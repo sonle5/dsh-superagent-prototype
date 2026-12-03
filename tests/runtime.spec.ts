@@ -1477,7 +1477,7 @@ it('records a report, the PR it binds and its relay together, or none of them', 
   expect(relays(runtime.masterId)).toEqual([])
 })
 
-it('refuses a ready report of a review request until the agent account has submitted a review on the head commit', async () => {
+it('refuses a ready or dropped report of a review request until the agent account has submitted a review on the head commit', async () => {
   const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
   const { ticket, sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
   let reviews: object[] = [{ id: 1, user: { login: 'Agent-Bot' }, state: 'CHANGES_REQUESTED', commit_id: 'old-head' }, { id: 2, user: { login: 'agent-bot' }, state: 'PENDING', commit_id: 'head-64' }]
@@ -1487,6 +1487,7 @@ it('refuses a ready report of a review request until the agent account has submi
   // A review on an older head, or one still pending, is not a review of this head.
   await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })).rejects.toThrow('agent-bot has submitted no review on #64 at commit head-64')
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).not.toHaveProperty('report')
+  await expect(runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Follow-up needs nothing.' })).rejects.toThrow('has submitted no review on #64')
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Cannot submit the review.' })
   reviews = [...reviews, { id: 3, user: { login: 'agent-bot' }, state: 'CHANGES_REQUESTED', commit_id: 'head-64' }]
   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })

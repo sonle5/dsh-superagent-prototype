@@ -38,7 +38,7 @@ export const conflicted = (pr: Pick<Pull, 'mergeable' | 'mergeable_state'>): boo
 const SUBMITTED = new Set(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'])
 
 /**
- * For a ticket that a review request started, returns why its `ready` report is refused while the agent account has submitted no
+ * For a ticket that a review request started, returns why its `ready` or `dropped` report is refused while the agent account has submitted no
  * review on the commit the request was for or on the requested PR's current head; returns undefined for other tickets, once such a
  * review exists, or after the PR closed. A pending (unsubmitted) review does not count, since nobody else can see it. An agent
  * that reviewed an earlier head and found nothing to change keeps that review when the author pushes or requests it afresh.
@@ -55,7 +55,7 @@ export async function missingReview(ctx: SourceContext, ticket: Pick<Ticket, 'or
   const heads = new Set([pull.head.sha, ...asked ? [asked] : []])
   if (reviews.some(review => sameName(review.user.login, login) && SUBMITTED.has(review.state ?? '') && heads.has(review.commit_id ?? ''))) return undefined
   return `${login} has submitted no review on #${number} at commit ${pull.head.sha.slice(0, 7)}. Submit it with \`gh pr review ${number} --approve\` `
-    + `or \`--request-changes\`, then report ready; report blocked or failed if you cannot`
+    + `or \`--request-changes\`, then report again; report blocked or failed if you cannot`
 }
 /**
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, enforcing that one PR binds to at most one open ticket.

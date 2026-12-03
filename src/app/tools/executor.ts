@@ -86,7 +86,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
-        const unreviewed = args.state === 'ready' ? await missingReview(host.github, current, signal) : undefined
+        const unreviewed = args.state === 'ready' || args.state === 'dropped' ? await missingReview(host.github, current, signal) : undefined
         if (unreviewed) throw new Error(unreviewed)
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
