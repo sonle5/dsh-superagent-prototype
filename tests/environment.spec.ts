@@ -16,6 +16,8 @@ vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
+/** Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins and echoes every other call. */
+const headOf = (author: string, committer: string): string => `case "$*" in\n  "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;\n  "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;\n  *) for arg; do printf "%s|" "$arg"; done;;\nesac`
 /** Worker shell environment after DSH strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
@@ -62,7 +64,7 @@ describe('worker shims', () => {
     expect(readdirSync(bin)).not.toContain('git')
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
-    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
+    const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
     const run = async (...args: string[]) => (await exec(join(workerBin(dir), 'gh'), args)).stdout.split('|').slice(0, -1)
     const marked = (body: string) => body ? `${body}\n\n${WORKER_MARKER}` : WORKER_MARKER
@@ -87,6 +89,29 @@ describe('worker shims', () => {
     await expect(exec(join(workerBin(dir), 'gh'), ['api', 'x', `--field=body=@${join(dir, 'missing.md')}`])).rejects.toMatchObject({ code: 1 })
     expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
     expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
+  })
+  it('refuse an approval of a pull request whose head commit the agent account authored or committed', async () => {
+    const log = join(dir, 'gh.log')
+    const shim = join(workerBin(dir), 'gh')
+    const setup = async (author: string, committer: string) => {
+      const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, committer)}`)
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    }
+    for (const [author, committer] of [['agent-bot', 'web-flow'], ['alice', 'Agent-Bot']] as const) {
+      await setup(author, committer)
+      for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'], ['pr', 'review', '--repo=o/r', '7', '-a']]) {
+        await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
+      }
+    }
+    expect(readFileSync(log, 'utf8')).toContain('pr view 7 --repo o/r --json url,headRefOid')
+    expect(readFileSync(log, 'utf8')).toContain('api repos/o/r/commits/abc123')
+    expect(readFileSync(log, 'utf8')).not.toContain('pr review')
+    await setup('alice', 'web-flow')
+    expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    const broken = program(join(dir, 'gh-agent'), 'case "$1 $2" in "pr view") exit 1;; esac\nfor arg; do printf "%s|" "$arg"; done')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [])
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
   it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
     const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')

@@ -152,6 +152,43 @@ const markWrites = [
 ].join('\n')
 
 /**
+ * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
+ * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
+ * The command also stops when the head commit cannot be read.
+ * @param github - The agent's CLI and login.
+ * @returns The shell lines.
+ */
+function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>): string {
+  return [
+    'if [ "$1 $2" = "pr review" ]; then',
+    '  approving=; pr=; repo=; take=; skip=',
+    '  for arg in "$@"; do',
+    '    if [ -n "$skip" ]; then skip=; continue; fi',
+    '    if [ -n "$take" ]; then repo=$arg; take=; continue; fi',
+    '    case "$arg" in',
+    '      -a|--approve) approving=1;;',
+    '      -R|--repo) take=1;;',
+    '      --repo=*) repo=${arg#--repo=};;',
+    '      -R?*) repo=${arg#-R};;',
+    '      -b|--body|-F|--body-file) skip=1;;',
+    '      -*|pr|review) ;;',
+    '      *) [ -n "$pr" ] || pr=$arg;;',
+    '    esac',
+    '  done',
+    '  if [ -n "$approving" ]; then',
+    `    head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
+    `    url=\${head% *} && path=\${url#https://*/} &&`,
+    `    authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
+    `      echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
+    `    if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
+    `      echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
+    '    fi',
+    '  fi',
+    'fi',
+  ].join('\n')
+}
+
+/**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
  * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
@@ -184,7 +221,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${run(github.cli)}`)
+  await shim('gh', `${refuseOwnApproval(github)}\n${markWrites}\n${run(github.cli)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
