@@ -76,7 +76,8 @@ export class Tickets extends EnginePart {
   }
   /**
    * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
-   * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
+   * work has not finished (see `unfinished`); such work ends the ticket once it reports ready, dropped, or waiting with
+   * nothing to ask.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     const closed = threadKey(thread)

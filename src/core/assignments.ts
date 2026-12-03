@@ -94,7 +94,8 @@ export class Assignments extends EnginePart {
   }
   /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
-   * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
+   * inputs, and ending the ticket when `dropped`, when `ready` and not waiting on followed threads (`followsDone`), or when
+   * `waiting` once `followsDone` holds, with no question for a person and no input on its way.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,
    * or a question/answer referencing a non-human or unreached trigger.
    */
@@ -129,8 +130,11 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
-    // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
-    const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
+    // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells. So does a
+    // waiting report with no question for a person and no input on its way: the closed Threads leave nothing to wait for.
+    const idle = report.state === 'waiting' && !attention && !ticket.undelivered.length
+    const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped'
+      : report.state === 'ready' ? ready : idle ? this.tickets.followsDone(ticket)?.outcome : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
   }

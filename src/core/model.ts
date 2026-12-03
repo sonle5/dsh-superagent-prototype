@@ -321,7 +321,7 @@ export interface Ticket {
   /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
-   * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
+   * `Tickets.unfinished`), and then its next `ready`, `dropped`, or idle `waiting` report ends it.
    */
   follows?: Follow[]
   /** People's questions the worker answered, whose answers the main Session may send. */
