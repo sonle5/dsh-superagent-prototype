@@ -32,6 +32,21 @@ describe('worker shims', () => {
     const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: path }, timeout: 10_000 })
     expect(JSON.parse(stdout)).toEqual({ login: 'agent-bot', config: `${dir}/agent-config`, path: [join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':') })
   })
+  it('strip the shim directory from PATH under another spelling, and fail instead of running again when PATH still reaches it', async () => {
+    program(join(dir, 'real', 'gh'), 'echo real')
+    const wrapper = program(join(dir, 'gh-agent'), 'exec gh "$@"')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    const bin = workerBin(dir)
+    symlinkSync(bin, join(dir, 'bin-link'))
+    for (const spelling of [`${bin}/`, join(dir, 'bin-link')]) {
+      const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: [spelling, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 })
+      expect(stdout).toBe('real\n')
+    }
+    // A wrapper that puts the shim directory back on PATH would otherwise exec the shim and itself without end.
+    program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
+    await expect(exec(join(bin, 'gh'), ['api', 'user'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 }))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('reached itself again') })
+  })
   it('make `lark-cli` fail without a Feishu bot and each blocked command fail with the agent\'s login', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), ['personal-gh'])
     const bin = workerBin(dir)
