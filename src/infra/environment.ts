@@ -154,7 +154,8 @@ const markWrites = [
 /**
  * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
  * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
- * The command also stops when the head commit cannot be read.
+ * The command also stops when the head commit cannot be read. A login GitHub could not link to the commit reads as `null`
+ * and matches no account, so such a head is not refused.
  * @param github - The agent's CLI and login.
  * @returns The shell lines.
  */
@@ -221,7 +222,8 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${refuseOwnApproval(github)}\n${markWrites}\n${run(github.cli)}`)
+  // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
+  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))

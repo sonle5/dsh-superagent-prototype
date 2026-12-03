@@ -113,6 +113,20 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [])
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
+  it('read the head commit of an approval through a wrapper that calls `gh` by name once, and refuse the approval when the wrapper reaches the shim again', async () => {
+    const log = join(dir, 'gh.log')
+    program(join(dir, 'real', 'gh'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow')}`)
+    const wrapper = program(join(dir, 'gh-agent'), `echo wrapper >> ${log}\nexec gh "$@"`)
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    const bin = workerBin(dir)
+    const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
+    expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
+    // Each of the two lookups and the review runs the wrapper once; none passes through the shim again.
+    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(3)
+    program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
+    await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
+      .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
+  })
   it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
     const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
