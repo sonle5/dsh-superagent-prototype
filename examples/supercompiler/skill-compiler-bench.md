@@ -14,7 +14,7 @@ ROOT=$(python3 -c 'import json; print(json.load(open(".compiler-bench.json"))["r
 
 Turn 0 builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
 
-Turn 0 failed when the last line of zero.log starts with `error:`, whether or not turn0.json exists (compiler-bench prints one `error:` line, not a traceback). Read the lines above it and recover it yourself; every case below is yours, not a person's:
+Turn 0 failed when the last line of zero.log starts with `error:`, whether or not turn0.json exists (compiler-bench prints one `error:` line, not a traceback). Read the lines above it and recover it yourself; every case below is yours, not a person's, except a launch refused at startup:
 
 - `turn 0's build of <commit> failed`: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
 - `the baseline ran in <image>, turn 0 serves the start build <image>: rerun zero with --task`: the build is done but its reproduction did not finish; rerun as below (it has `--task`).
@@ -22,7 +22,10 @@ Turn 0 failed when the last line of zero.log starts with `error:`, whether or no
 - `the session's GPU-hour budget is recorded: a rerun of turn 0 may not change it`: rerun with `BUDGET` exactly as `.compiler-bench.json` has it.
 - `the session is past turn 0`: turn 0 is done; do not rerun it, go on to the turns.
 - turn0.json exists but zero.log still ends in `error:` (for example `turn 0's short runs need every one scored`): the build, the reproduction and turn0.json are recorded and only the short-window baseline failed. Rerun with the second command below: the same budget, and no `--commit` or `--task`.
-- Anything else, or the same error after one rerun: report blocked on the issue with the last lines of zero.log.
+- The launch refused at startup: an argument-parser error (for example `--enable-dp-attention was removed in SGLang 1.0; use --attn-dp-size <N>`), or the server exiting within seconds of starting. Do not rerun: the same launch fails the same way. Propose a restated launch on the issue instead (below), then wait for a person to rule and edit the issue's launch command before rerunning turn 0.
+- Anything else (for example `not ready in N s`): before any rerun, comment on the issue quoting the `error:` line and the pod log tail compiler-bench returned with it (sonle5/nexus-compiler#497), and say you are rerunning once. If the log tail shows a launch refused at startup, it is the case above instead. The same error after that one rerun: report blocked on the issue with the last lines of zero.log.
+
+The restated-launch proposal (sonle5/nexus-compiler#498) shows, in one comment: the published launch (the issue's launch command), the proposed launch, the parser's message quoted verbatim, and the parsed layout of both, side by side: TP, attention DP, EP, MoE scheme and MTP. The proposal keeps the published layout; if no restatement keeps it, say which part changes. A person rules on the baseline: they accept, amend or reject it and edit the issue's launch command; only then rerun turn 0, on the edited launch. Never patch the engine to accept a removed or renamed flag.
 
 The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, `START` the issue's "Start root", and `FIX` your fix (`START_COMMIT` itself for `--retry` or a plain rerun). It runs detached in the pod like the first turn 0, keeps the failed log as `zero.<time>.log` and writes a new zero.log; wait for it the same way:
 
@@ -51,6 +54,8 @@ cb submit --root "$ROOT" --digest "$DIGEST" --commit "$COMMIT" --launch "$LAUNCH
 ```
 
 A submit waits in the GPU queue and then runs the scoring window; run it in the background and wait for its JSON.
+
+A submit whose `error` this skill does not explain (for example `not ready in N s`) gets the same treatment as in turn 0: before any rerun, comment on the issue quoting the error and the pod log tail compiler-bench returned with it, and say you are resubmitting once. If it is a launch refused at startup and the launch is the issue's own, do not resubmit: propose a restated launch as in turn 0 and wait for the ruling. A refused launch that is your own change is yours to fix.
 
 ## Reading the feedback
 
