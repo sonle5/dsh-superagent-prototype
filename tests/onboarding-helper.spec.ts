@@ -98,9 +98,11 @@ it('keeps a deployment\'s temporary files on its state disk and removes them aft
   ].join('\n')], { encoding: 'utf8' })
   const [env, tmpfiles] = JSON.parse(output) as [string, string]
   expect(env.split('\n')).toEqual(expect.arrayContaining([
-    'TMPDIR=/var/lib/people/alice/deployments/widgets/tmp',
-    'NODE_COMPILE_CACHE=/var/lib/people/alice/deployments/widgets/tmp/node-compile-cache',
+    'TMPDIR="/var/lib/people/alice/deployments/widgets/tmp"',
+    'NODE_COMPILE_CACHE="/var/lib/people/alice/deployments/widgets/tmp/node-compile-cache"',
   ]))
+  // systemd reads the file as a shell would: a quoted path keeps a space in it part of the value.
+  expect(execFileSync('sh', ['-c', `${env}printf '%s' "$TMPDIR"`], { encoding: 'utf8' })).toBe('/var/lib/people/alice/deployments/widgets/tmp')
   expect(tmpfiles).toBe('e /var/lib/people/alice/deployments/widgets/tmp - - - 1d\n')
 })
 

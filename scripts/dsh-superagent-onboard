@@ -391,13 +391,13 @@ def profile_has_bundle(profile_dir, bundle):
 def env_content(profile, url, state_dir, artifacts, dsh_home):
     """The deployment's environment file. Temporary files and the Node compile cache go to the deployment's tmp directory
     on the state disk instead of /tmp on the root disk."""
-    return f"""DSH_HOME={dsh_home}
-DSH_SUPERAGENT_PROFILE={profile}
-DSH_SUPERAGENT_URL={url}
-DSH_SUPERAGENT_STATE_DIR={state_dir}
-DSH_SUPERAGENT_ARTIFACTS={artifacts}
-TMPDIR={state_dir / "tmp"}
-NODE_COMPILE_CACHE={state_dir / "tmp" / "node-compile-cache"}
+    return f"""DSH_HOME="{dsh_home}"
+DSH_SUPERAGENT_PROFILE="{profile}"
+DSH_SUPERAGENT_URL="{url}"
+DSH_SUPERAGENT_STATE_DIR="{state_dir}"
+DSH_SUPERAGENT_ARTIFACTS="{artifacts}"
+TMPDIR="{state_dir / "tmp"}"
+NODE_COMPILE_CACHE="{state_dir / "tmp" / "node-compile-cache"}"
 """
 
 
