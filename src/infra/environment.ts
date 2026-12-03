@@ -12,6 +12,8 @@ import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
 const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
+/** Variable a worker shim exports before running the real command; a shim that starts with it set refuses to run. */
+const SHIM_GUARD = 'DSH_SUPERAGENT_IN_SHIM'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
 /** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
@@ -140,7 +142,8 @@ const markWrites = [
 
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
- * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
+ * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
+ * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
  */
 export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
@@ -156,9 +159,16 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await rename(temporary, join(dir, name))
     kept.add(name)
   }
+  // PATH entries are compared by physical path, so `dir/` or a symlink to `dir` is removed too. A program that puts the
+  // shim directory back on PATH and runs the command again reaches a shim with SHIM_GUARD set, which fails instead of
+  // starting another copy of itself.
   const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
+    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
+    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`,
+    `self=${shellQuote(realpathSync(dir))}`, 'rest=', 'IFS=:', 'set -f',
+    'for entry in $PATH; do',
+    '  [ -d "$entry" ] && [ "$(cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$self" ] || rest="${rest:+$rest:}$entry"',
+    'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
