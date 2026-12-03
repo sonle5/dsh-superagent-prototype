@@ -34,10 +34,14 @@ const CONFLICT: ThreadFact = { value: { zh: '与目标分支冲突', en: 'Confli
 /** True when GitHub reports that the pull request cannot merge into its base without resolving conflicts. */
 export const conflicted = (pr: Pick<Pull, 'mergeable' | 'mergeable_state'>): boolean => pr.mergeable === false || pr.mergeable_state === 'dirty'
 
+/** The review verdicts a person can see; GitHub keeps `PENDING` (and the draft a review comment starts as) to its author. */
+const SUBMITTED = new Set(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'])
+
 /**
  * For a ticket that a review request started, returns why its `ready` report is refused while the agent account has submitted no
- * review on the requested PR's head commit; returns undefined for other tickets, once such a review exists, or after the PR closed.
- * A pending (unsubmitted) review does not count, since nobody else can see it.
+ * review on the commit the request was for or on the requested PR's current head; returns undefined for other tickets, once such a
+ * review exists, or after the PR closed. A pending (unsubmitted) review does not count, since nobody else can see it. An agent
+ * that reviewed an earlier head and found nothing to change keeps that review when the author pushes or requests it afresh.
  */
 export async function missingReview(ctx: SourceContext, ticket: Pick<Ticket, 'origin'>, signal?: AbortSignal): Promise<string | undefined> {
   const source = ctx.triggers.get(ticket.origin.triggerId)
@@ -47,9 +51,10 @@ export async function missingReview(ctx: SourceContext, ticket: Pick<Ticket, 'or
   if (pull.state !== 'open') return undefined
   const { login } = ctx.deployment.github
   const reviews = await ctx.commands.withSignal(signal).pages(CommentSchema, `pulls/${number}/reviews?per_page=100`)
-  const head = pull.head.sha
-  if (reviews.some(review => sameName(review.user.login, login) && review.commit_id === head && review.state !== 'PENDING')) return undefined
-  return `${login} has submitted no review on #${number} at its head ${head.slice(0, 7)}. Submit it with \`gh pr review ${number} --approve\` `
+  const asked = typeof source.meta.head === 'string' ? source.meta.head : undefined
+  const heads = new Set([pull.head.sha, ...asked ? [asked] : []])
+  if (reviews.some(review => sameName(review.user.login, login) && SUBMITTED.has(review.state ?? '') && heads.has(review.commit_id ?? ''))) return undefined
+  return `${login} has submitted no review on #${number} at commit ${pull.head.sha.slice(0, 7)}. Submit it with \`gh pr review ${number} --approve\` `
     + `or \`--request-changes\`, then report ready; report blocked or failed if you cannot`
 }
 /**

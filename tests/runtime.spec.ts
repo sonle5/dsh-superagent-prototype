@@ -1485,7 +1485,7 @@ it('refuses a ready report of a review request until the agent account has submi
     : args[1]?.includes('/pulls/') ? { state: args[1].endsWith('/64') ? 'open' : 'closed', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64', head: { ref: 'feature/x', sha: 'head-64', repo: { full_name: 'acme/widgets' } } }
       : { default_branch: 'master', permissions: { push: true } })
   // A review on an older head, or one still pending, is not a review of this head.
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })).rejects.toThrow('agent-bot has submitted no review on #64 at its head head-64')
+  await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })).rejects.toThrow('agent-bot has submitted no review on #64 at commit head-64')
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).not.toHaveProperty('report')
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Cannot submit the review.' })
   reviews = [...reviews, { id: 3, user: { login: 'agent-bot' }, state: 'CHANGES_REQUESTED', commit_id: 'head-64' }]
@@ -1494,6 +1494,10 @@ it('refuses a ready report of a review request until the agent account has submi
   const other = await acceptedTicket({ ...comment, id: 'review-request-65', threads: [{ source: 'github', id: '65' }], meta: { number: 65, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
   reviews = []
   await runTool(other.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Closed before review.' })
+  // A review of the commit an earlier head still names counts when the author pushes and requests the review again.
+  const again = await acceptedTicket({ ...comment, id: 'review-request-66', threads: [{ source: 'github', id: '66' }], meta: { number: 66, isPr: true, prAuthor: 'alice', kind: 'review_request', head: 'old-head' } })
+  reviews = [{ id: 4, user: { login: 'agent-bot' }, state: 'COMMENTED', commit_id: 'old-head' }]
+  await runTool(again.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Left findings on #66 at old-head.' })
 })
 
 it('tells the main Session of each requeue of the same Trigger', async () => {

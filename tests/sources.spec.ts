@@ -953,7 +953,7 @@ describe('github source', () => {
     const requested = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'review_request')
     expect(requested).toEqual([expect.objectContaining({ id: key('github-review-request', '9', '3'), addressed: 'mention',
       actor: { source: 'github', id: 'alice' }, human: true, text: '@alice requested your review of this pull request.\n\nFix the margin\n\nAdds padding',
-      meta: { number: 9, isPr: true, prAuthor: 'carol', kind: 'review_request' } })])
+      meta: { number: 9, isPr: true, prAuthor: 'carol', kind: 'review_request', head: 'abc' } })])
     // An allowed requester asks explicitly.
     expect(h.engine.candidate(requested[0]!.id)?.strength).toBe('explicit')
     // A notification for any other reason reads no review requests.
