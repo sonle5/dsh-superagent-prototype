@@ -54,9 +54,19 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
     // When the credential helper has no answer, git must fail rather than prompt; `GIT_ASKPASS: ''` also overrides `core.askPass` and `SSH_ASKPASS`.
     GIT_ASKPASS: '', SSH_ASKPASS: undefined, GIT_TERMINAL_PROMPT: '0',
-    // Clear operator commit identity variables; prompts specify commit identity and operator env vars would override what a worker sets.
+    // Clear operator commit identity variables; `agentIdentity` sets them once the agent account is known.
     GIT_AUTHOR_NAME: undefined, GIT_COMMITTER_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined,
   }
+}
+
+/**
+ * Returns git identity variables that make the agent account the author and committer of every worker commit.
+ * `git commit --author` still names another author; the committer stays the agent account.
+ * @param github - The resolved agent account.
+ * @returns `GIT_AUTHOR_*` and `GIT_COMMITTER_*` set to the account login and its no-reply email.
+ */
+export function agentIdentity(github: Pick<Deployment['github'], 'login' | 'noreply'>): Record<string, string> {
+  return { GIT_AUTHOR_NAME: github.login, GIT_AUTHOR_EMAIL: github.noreply, GIT_COMMITTER_NAME: github.login, GIT_COMMITTER_EMAIL: github.noreply }
 }
 
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
@@ -192,7 +202,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   await own(workerGitConfig(stateDir), [
     MARKER,
-    // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
+    // Make git refuse to commit without the identity from `agentIdentity` instead of guessing from the operator's OS user.
     '[user]', '\tuseConfigOnly = true',
     '[credential]', '\thelper =',
     '[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`,
