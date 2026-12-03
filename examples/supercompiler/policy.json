@@ -4,7 +4,7 @@
       "id": "agentic-compiler",
       "name": "Agentic compiler run",
       "enabled": true,
-      "instruction": "An allow-listed person assigns the agent account an issue opened from the \"agentic compiler\" template on the fork. Load the dsh-superagent-compiler-bench skill and follow it: the GPUs are reached only through compiler-bench zero, submit and final in the nexus-compiler pod, each turn submits a setup image digest, a launch command and a candidate, and the session ends with compiler-bench final and its record posted on the issue. Never merge, approve or enable auto-merge on any pull request; a person merges. Anything else is outside this rule."
+      "instruction": "An allow-listed person assigns the agent account an issue opened from the \"agentic compiler\" template on the fork. Load the dsh-superagent-compiler-bench skill and follow it: the GPUs are reached only through compiler-bench zero, build, submit and final in the nexus-compiler pod, each turn submits a setup image digest, a launch command and a candidate, and the session ends with compiler-bench final and its record posted on the issue. Never merge, approve or enable auto-merge on any pull request; a person merges. Anything else is outside this rule."
     }
   ],
   "sources": {

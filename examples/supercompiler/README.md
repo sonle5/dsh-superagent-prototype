@@ -1,8 +1,8 @@
 # onenexus-supercompiler profile
 
-This is the Superagent deployment profile for agentic compiler runs (nexus-compiler PROPOSAL Revision 7, build step 6). A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the GPU-hour budget and start root from the issue. It then creates the Ticket worktree on the fork and starts `compiler-bench zero` in the nexus-compiler pod. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
+This is the Superagent deployment profile for nexus-compiler's agentic compiler runs. A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the GPU-hour budget and start root from the issue. It creates the Ticket worktree on the fork (from the Ticket's pushed `agent/<ticket name>` branch, otherwise from the fork's default branch) and starts turn 0, `compiler-bench zero`, in the nexus-compiler pod on the fork's default-branch commit. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
 
-The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero|submit|final`, with the kubeconfig `$HOME/.kube/nexus-compiler-agent`. That kubeconfig grants `pods/exec` on `nexus-compiler` and nothing else. No profile file merges anything: the delivery section names no merge CLI, the policy rule forbids merges and auto-merge, and only a person merges on the fork's `main`.
+The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero|build|submit|final`, with the kubeconfig `$HOME/.kube/nexus-compiler-agent`. That kubeconfig grants `pods/exec` on `nexus-compiler` and nothing else. No profile file merges anything: the delivery section names no merge CLI, the policy rule forbids merges and auto-merge, and only a person merges on the fork's `main`.
 
 | File | Settings block |
 | --- | --- |
@@ -24,45 +24,35 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
-Turn 0 books the session's GPUs through the platform runner, boots the engine and runs longer than prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare does not start a second turn 0.
+Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and does not start a second turn 0.
 
 ## Applying it on `dsh-superagent-cloud`
 
 Steps marked **user** are for a person; the agent never does them.
 
-1. **user**: Choose the agent account. `onenexus-supercompiler` does not exist yet; creating it is a person's step. The existing `onenexus-superagent` can stand in once it is invited to the fork with push access. Accept the invitation as that account.
-2. **user**: Turn on issues on the fork, then merge the issue-template pull request:
+Before these steps, the outside pieces must be in place. Each is set up outside this repository:
 
-   ```sh
-   gh api -X PATCH repos/sonle5/sglang -F has_issues=true
-   ```
+- the agent account, invited to the fork with push access, and the invitation accepted;
+- the fork's issue template, and branch protection on its `main`;
+- the Droplet's leaked provider keys, rotated before any route to the model opens;
+- the cluster side, from nexus-compiler's `platform/` docs: the route to the cluster, the `nexus-compiler-agent` kubeconfig installed for `dsh-sonle5`, and the compiler pod and builder rolled from one nexus-compiler commit that has `compiler-bench build` and `zero --start-commit`. A builder from another commit, or a missing builder Role, fails every `build`, turn 0's included, with only `failed` and a short `log_tail`; check the builder as nexus-compiler's `platform/builder.md` describes.
 
-3. **user**: Protect the fork's `main` so only a reviewed pull request reaches it:
-
-   ```sh
-   gh api -X PUT repos/sonle5/sglang/branches/main/protection --input - <<'EOF'
-   {"required_status_checks": null, "enforce_admins": true,
-    "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": true},
-    "restrictions": null, "allow_force_pushes": false, "allow_deletions": false}
-   EOF
-   ```
-
-4. **user**: Rotate the provider keys that leaked on the Droplet before any route to the model opens.
-5. **user**: Create the deployment, for example `person-sonle5-supercompiler`, from Desktop onboarding. Give it its own port, its state directory `/var/lib/dsh-superagent/people/sonle5/deployments/supercompiler`, and repository `sonle5/sglang`. In Settings → Access, sign the agent account's GitHub CLI in with a classic token or OAuth. Note the CLI's name for `source-github.json`.
-6. **user** or operator: Clone the fork for the worker as `dsh-sonle5`:
+1. **user**: Create the deployment, for example `person-sonle5-supercompiler`, from Desktop onboarding. Give it its own port, its state directory `/var/lib/dsh-superagent/people/sonle5/deployments/supercompiler`, and repository `sonle5/sglang`. In Settings → Access, sign the agent account's GitHub CLI in with a classic token or OAuth. Note the CLI's name for `source-github.json`.
+2. **user** or operator: Clone the fork for the worker as `dsh-sonle5`:
 
    ```sh
    git clone https://github.com/sonle5/sglang.git /var/lib/dsh-superagent/people/sonle5/worktrees/sglang-fork
    ```
 
    Set `SC_FORK_CLONE` in the prepare command if the clone lives elsewhere. The agent CLI must also be able to push `agent/*` branches to it.
-7. Operator: Roll the `nexus-compiler` controller pod in namespace `supercompiler` onto an image built from nexus-compiler `main`, after #439 and #446 merge. The live image has `lock`, `check` and `engine` but not `compiler-bench`. Then check that the pod is named `nexus-compiler`, since the agent's Role names that pod, and that this works as `dsh-sonle5`:
+3. **user**: Check, as `dsh-sonle5`, that the compiler pod this profile calls answers both commands it needs:
 
    ```sh
-   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench --help
+   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero --help | grep -- --start-commit
+   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench build --help
    ```
 
-8. Apply the settings through the Management API of the new deployment, as in [006 Deployment](../../docs/006-deployment.md). Run this on the Droplet as the deployment's user, with `port` and `state` set to the deployment's values:
+4. Apply the settings through the Management API of the new deployment, as in [006 Deployment](../../docs/006-deployment.md). Run this on the Droplet as the deployment's user, with `port` and `state` set to the deployment's values:
 
    ```sh
    cd examples/supercompiler
@@ -78,6 +68,6 @@ Steps marked **user** are for a person; the agent never does them.
    jq -c --argjson base "$base" '{config: ., baseRevision: $base}' prompts.json | curl -s -X PUT "${h[@]}" $api/prompts -d @-
    ```
 
-   Saving the source runs the push check for the agent CLI on `sonle5/sglang`, which fails until step 1's invitation is accepted. Set `executor.model` to the deployment's provider and model; the file copies the `sglang` deployment's.
+   Saving the source runs the push check for the agent CLI on `sonle5/sglang`, which fails until the agent account's invitation is accepted. Set `executor.model` to the deployment's provider and model; the file copies the `sglang` deployment's.
 
-9. **user**: Run Stage 1.5. Open an agentic compiler issue with a tiny GPU-hour budget and assign it to the agent account. Watch turn 0, one submit and `final` arrive on the issue, then review and merge the resulting pull requests yourself.
+5. **user**: Run a first session. Open an agentic compiler issue with a tiny GPU-hour budget and assign it to the agent account. Watch turn 0, one submit and `final` arrive on the issue, then review and merge the resulting pull requests yourself.
