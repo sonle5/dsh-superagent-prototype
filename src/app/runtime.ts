@@ -13,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
+import { z } from 'zod'
 import { Engine, key, latestAssignment, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -114,6 +115,8 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(), masterId,
         // A probe is one spare turn on the held route, in a waiting worker's own Session or in the main Session.
         probe: (sessionId, route, text) => this.sessions.probe(sessionId, route, text),
+        // A held token's probe is a read of its own, which the hold does not keep back: `gh api rate_limit` shows its budget.
+        probeGithub: () => this.probeGithubToken(),
         // The main Session probes only while it has no work of its own; otherwise a spare probe Session does.
         mainBusy: () => this.ctx.agents.get(masterId as SessionId)?.status === 'running',
         waiting: () => this.executor.heldTickets(),
@@ -253,12 +256,23 @@ export class Runtime extends Service implements SourceHost {
       // A token whose budget is spent resets on its own: its reads wait until a response shows the budget again.
       if (readPaused(budget)) return
     }
-    // A 401, a 429 or a secondary rate limit is no spendable budget: waiting may not lift the first, and none states when
-    // the others end, so the token is held and its reads go again on backoff.
+    // A 429 or a secondary rate limit is no spendable budget, and nothing states when it ends: the token is held, and its
+    // probe reads it again on backoff. A 401 is no hold — waiting does not renew a credential — so it fails the read as
+    // before, and the account's own status is where a person sees it.
     const status = Number(headers.status ?? 0), message = headers.message ?? ''
-    if (status === 401 || status === 429 || /secondary rate limit|abuse detection|API rate limit exceeded/i.test(message)) {
+    if (status === 429 || (status === 403 && /secondary rate limit|abuse detection|API rate limit exceeded/i.test(message))
+      || /secondary rate limit|abuse detection/i.test(message)) {
       this.limits.holdGithub(login, `${status || 403} ${message || 'rate limited'}`)
     }
+  }
+  /**
+   * Probes the agent's GitHub token with one read of its own — `gh api rate_limit` — whatever hold may keep the Source's reads
+   * back. A response shows the token's budget again, which ends its hold; a refusal is the probe's failure, and its status
+   * and message are recorded as any other response's would be.
+   */
+  private async probeGithubToken(): Promise<void> {
+    if (!this.setup.configured()) throw new Error('The GitHub token is not resolved yet')
+    await this.commands.user(z.unknown(), 'rate_limit')
   }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }

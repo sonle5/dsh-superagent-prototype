@@ -159,7 +159,8 @@ export class Commands {
   /** Calls the GitHub API on the agent account rather than the repository, for its own budget, such as `rate_limit`. */
   async user<T>(schema: z.ZodType<T>, path: string): Promise<T> {
     if (/^\/|^[a-z]+:/.test(path)) throw new Error('GitHub calls are restricted to the configured repository')
-    return schema.parse(await this.gh(['api', path]))
+    // Through `run`, so the rate-limit headers of a probe of the token's own reach the same budget as every other response.
+    return schema.parse(JSON.parse(await this.run(this.deployment.github.cli, ['api', path])))
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)

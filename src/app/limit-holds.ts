@@ -145,6 +145,11 @@ export interface LimitHoldsHost {
    * deployment has not yet, such as a spare probe Session, is created on the way.
    */
   probe(sessionId: string, route: RouteIdentity, text: string): Promise<void>
+  /**
+   * Reads `login`'s GitHub token once, whatever its hold, as `gh api rate_limit` does, and settles with whether the token
+   * works: a resolved call shows its budget again, and a refusal rejects. A read a hold keeps back is no probe.
+   */
+  probeGithub(login: string): Promise<void>
   /** The open tickets any hold keeps from their next turn, as this process knows them. */
   waiting(): { ticketId: string }[]
   /** Starts a ticket that waited under a hold again, on whatever route the settings name now. */
@@ -214,7 +219,10 @@ export class LimitHolds {
     const hold = this.modelHold(provider, model)
     if (hold) this.clear(hold)
   }
-  /** Records a failed GitHub call on `login`'s token: a secondary rate limit or a 429. */
+  /**
+   * Records a failed GitHub call on `login`'s token — a secondary rate limit or a 429 — and probes it on backoff: nothing
+   * else would tell when the limit lifted, since every read the hold keeps back waits for a response it never sees.
+   */
   holdGithub(login: string, error: unknown, at = now()): Hold {
     return this.record({ kind: 'github', key: `github:${login}`, label: `github / @${login}`, provider: 'github', model: login }, error, at)
   }
@@ -243,7 +251,7 @@ export class LimitHolds {
   }
   /** After a restart: its probes run again, and its health entry shows the holds it kept. */
   restore(): void {
-    for (const hold of this.list()) if (hold.kind === 'model') this.schedule(hold)
+    for (const hold of this.list()) this.schedule(hold)
     this.report()
   }
   /** Reads the GitHub budgets the Source reports: every response it makes updates its token's budget there. */
@@ -276,7 +284,7 @@ export class LimitHolds {
     this.put(hold)
     // One warning per held route, not one per ticket that failed on it.
     if (!previous) this.host.context.logger.warn('dsh-superagent: %s is held after a failing call: %s', hold.label, hold.error)
-    if (hold.kind === 'model') this.schedule(hold)
+    this.schedule(hold)
     return hold
   }
   private put(hold: Hold): void {
@@ -310,7 +318,7 @@ export class LimitHolds {
     const lines = holds.map(hold => {
       const parts = [`${hold.label} is held since ${hold.at}: ${hold.error}`]
       if (hold.resetAt) parts.push(`the provider said it may work again at ${hold.resetAt}`)
-      if (hold.kind === 'model') parts.push(`the next check runs at ${nextProbe(hold)}`)
+      parts.push(`the next check runs at ${nextProbe(hold)}`)
       return parts.join('; ')
     })
     const entry: Health = holds.length
@@ -347,7 +355,9 @@ export class LimitHolds {
    */
   private probe(key: string): void {
     const hold = this.list().find(item => item.key === key)
-    if (!hold || this.disposed || this.host.closing() || hold.kind !== 'model') return
+    if (!hold || this.disposed || this.host.closing()) return
+    // A token is probed with a read of its own, which the hold does not keep back: a response that works shows its budget.
+    if (hold.kind === 'github') { this.probeGithub(hold); return }
     // One spare turn at a time, since a failing route would fail concurrent probes all the same: the wait for this one's check
     // stays as it was, and the turn starts when it comes.
     if (this.probing) return
@@ -406,6 +416,21 @@ export class LimitHolds {
       return { sessionId: this.host.masterId, route }
     }
     return { sessionId: probeSessionId(hold.key), route }
+  }
+  /**
+   * Probes a held GitHub token with one read of its own: a call that works shows the token back within its budget and ends the
+   * hold; a refusal counts as a failed probe and the next one waits on the backoff. The host's probe bypasses the hold, so a
+   * held token can always be told when its limit lifted.
+   */
+  private probeGithub(hold: Hold): void {
+    const key = hold.key
+    void this.host.probeGithub(hold.model).then(() => {
+      const current = this.list().find(item => item.key === key)
+      if (current) this.clear(current)
+    }, () => {
+      const current = this.list().find(item => item.key === key)
+      if (current) this.failedProbe(current)
+    })
   }
   /** Counts a failed probe and schedules the next on the backoff, which a stated reset time only postpones past. */
   private failedProbe(hold: Hold, error?: unknown): void {

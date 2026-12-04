@@ -17,6 +17,8 @@ let health: HealthBoard
 let probes: { sessionId: string; route: RouteIdentity; text: string; done: PromiseWithResolvers<void> }[]
 /** Whether the main Session is busy with work of its own, so no spare turn of it probes. */
 let busy: boolean
+/** A held GitHub token's probe: a working read, unless a test makes it fail. */
+let githubProbe: ReturnType<typeof vi.fn<() => Promise<void>>>
 let resumed: string[]
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'limits-'))
@@ -24,6 +26,7 @@ beforeEach(() => {
   health = new HealthBoard()
   probes = []
   busy = false
+  githubProbe = vi.fn(async () => {})
   resumed = []
   store.saveSettings(SettingsSchema.parse({ ...store.settings(), eval: { model: { provider: 'one-nexus', model: 'dsv41f' } } }))
   limits = new LimitHolds({ store, health: health.claim('limits'), context: { logger: { warn: () => {} } } as never,
@@ -33,7 +36,7 @@ beforeEach(() => {
       probes.push({ sessionId, route, text, done })
       return done.promise
     },
-    mainBusy: () => busy, waiting: () => [],
+    mainBusy: () => busy, waiting: () => [], probeGithub: () => githubProbe(),
     resumed: ticketId => { resumed.push(ticketId) } })
 })
 afterEach(() => { limits.dispose(); vi.useRealTimers(); store.close(); rmSync(directory, { recursive: true, force: true }) })
@@ -257,3 +260,19 @@ it('starts no ticket while the Executor route itself is still held', () => {
   expect(limits.resumeAll()).toMatchObject({ resumed: 2, tickets: [] })
 })
 
+it('probes a held GitHub token on backoff, so its hold ends without a person resuming it', async () => {
+  hardTimers()
+  limits.holdGithub('agent-bot', Object.assign(new Error('403 secondary rate limit'), { status: 403 }), new Date().toISOString())
+  expect(limits.githubWaiting('agent-bot')).toBe(true)
+  githubProbe.mockRejectedValueOnce(Object.assign(new Error('still limited'), { status: 429 }))
+  // The first probe is refused: the token is still held, and its probe is counted for the next one.
+  await settleTurn()
+  expect(githubProbe).toHaveBeenCalledTimes(1)
+  expect(limits.list()[0]).toMatchObject({ kind: 'github', probes: 1 })
+  expect(limits.githubWaiting('agent-bot')).toBe(true)
+  // The next probe reads the token again and works: the hold ends, and reads go on without Resume now.
+  await settleTurn()
+  expect(githubProbe).toHaveBeenCalledTimes(2)
+  expect(limits.list()).toEqual([])
+  expect(limits.githubWaiting('agent-bot')).toBe(false)
+})
