@@ -31,7 +31,8 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   notifications: z.boolean().default(true), reviewRequests: z.boolean().default(false), assignments: z.boolean().default(false),
   observeIssues: z.boolean().default(false), observePulls: z.boolean().default(false), observeComments: z.boolean().default(false),
   observeCi: z.boolean().default(false), sweepSeconds: z.number().int().min(60).max(86400).default(3600),
-  staleDraftSeconds: z.number().int().min(0).max(604800).default(3600), approvedSeconds: z.number().int().min(0).max(604800).default(3600) }).strict()
+  staleDraftSeconds: z.number().int().min(0).max(604800).default(3600), approvedSeconds: z.number().int().min(0).max(604800).default(3600),
+  reviewGates: z.array(z.object({ name: z.string().min(1) }).strict()).default([]) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
@@ -60,6 +61,9 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '工单最后报告就绪、等待或放弃这么久后，它的 PR 仍是草稿时，提醒智能体完成或说明原因后关闭。', en: 'When a Ticket last reported ready, waiting or dropped this long ago and its pull request is still a draft, the agent is asked to finish it or close it with a reason.' } },
     { key: 'approvedSeconds', type: 'number', advanced: true, min: 0, max: 604800, label: { zh: '已批准未合并多久后说明 / 秒', en: 'Approved but not merging grace / seconds' },
       hint: { zh: '批准这么久后 PR 仍未在合并时，在 PR 上说明一次原因；每个提交最多一次。', en: 'When a pull request was approved this long ago and is not merging, the reason is posted on it once per commit.' } },
+    { key: 'reviewGates', type: 'rows', advanced: true, label: { zh: '等待审查的检查', en: 'Checks that wait on a review' },
+      columns: [{ key: 'name', type: 'text', label: { zh: '提交状态或检查名', en: 'Commit status or check name' } }],
+      hint: { zh: '每行一个提交状态或检查名，例如 weighted approval。它们等待的审查要由 CI 完成的报告唤醒，所以只剩它们未完成时，PR 的 CI 就算完成。', en: 'One commit status or check name per line, such as weighted approval. The review they wait on is woken by the finished-CI report, so a pull request\'s CI counts as finished when only these are still pending.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'notifications', type: 'switch', advanced: true, label: { zh: '读取账号通知', en: 'Read the account notification inbox' },
       hint: { zh: '回流账号的通知会带来较早的提及和订阅事件。细粒度令牌不支持此接口；关闭时请同时打开仓库级 Issue、PR 和评论轮询。', en: 'The account notification inbox supplies earlier mention and subscription events. Fine-grained tokens do not support this endpoint; when it is off, enable repository Issue, pull request and comment polling.' } },
@@ -592,7 +596,10 @@ async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: 
   const now = failures.length || !counts.running ? failures : known ?? []
   // A head is finished once its checks ran and all passed or failed, so a head first seen with no checks is reported once they finish.
   const total = snapshot.checks.length + snapshot.statuses.length
-  const finished = counts.running || total === 0 ? previous?.finished : pr.head.sha
+  const gates = new Set(ctx.config<GithubConfig>(SOURCE)?.reviewGates.map(gate => gate.name))
+  const awaited = ciCounts({ ...snapshot, checks: snapshot.checks.filter(check => !gates.has(check.name)),
+    statuses: snapshot.statuses.filter(status => !gates.has(status.context)) }).running
+  const finished = awaited || total === 0 ? previous?.finished : pr.head.sha
   let revision = previous?.revision ?? 0
   if (known && (JSON.stringify(now) !== JSON.stringify(known) || finished !== previous?.finished)) {
     revision += 1

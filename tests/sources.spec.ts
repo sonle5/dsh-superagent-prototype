@@ -673,6 +673,35 @@ describe('github source', () => {
     expect(texts()).toEqual(['CI passed 2/2 on PR #9 at def', 'CI passed 1/1 on PR #9 at fed'])
     h.store.close()
   })
+  it('reports a head\'s checks finished while only a configured review gate is pending', async () => {
+    const reported = async (reviewGates?: { name: string }[]) => {
+      const h = host()
+      h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+        github: { enabled: true, config: reviewGates ? { reviewGates } : {} } } })
+      h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+      h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+        subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+      const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+        user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+      const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+        'commits/abc/check-runs': { check_runs: [{ name: 'gate', status: 'completed', conclusion: 'success' }] } }
+      github(h, routes)
+      await pollRound(h)
+      routes['pulls/9'] = pr('def')
+      routes['commits/def/check-runs'] = { check_runs: [{ name: 'gate', status: 'in_progress', conclusion: null }] }
+      routes['commits/def/statuses'] = [{ context: 'weighted approval', state: 'pending' }]
+      await pollRound(h)
+      routes['commits/def/check-runs'] = { check_runs: [{ name: 'gate', status: 'completed', conclusion: 'success' }] }
+      await pollRound(h)
+      await pollRound(h)
+      const ci = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci)
+      h.store.close()
+      return ci.map(trigger => [trigger.text.split('\n')[0], trigger.meta.finished])
+    }
+    // The review gate waits on a review that the finished-CI report wakes, so it does not hold that report back.
+    expect(await reported([{ name: 'weighted approval' }])).toEqual([['CI running 1/2 on PR #9 at def: weighted approval', true]])
+    expect(await reported()).toEqual([])
+  })
   describe('sweep of the agent\'s own pull requests', () => {
     const LONG_AGO = '2026-01-01T00:00:00.000Z'
     /** A live ticket that opened agent PR #9 on its branch and last reported `report`, with the sweep switched on. */
@@ -1460,7 +1489,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, idlePollSeconds: 600, failuresBeforeError: 3, notifications: true, reviewRequests: false, assignments: false, observeIssues: false,
-    observePulls: false, observeComments: false, observeCi: false, sweepSeconds: 3600, staleDraftSeconds: 3600, approvedSeconds: 3600 })
+    observePulls: false, observeComments: false, observeCi: false, sweepSeconds: 3600, staleDraftSeconds: 3600, approvedSeconds: 3600, reviewGates: [] })
 })
 describe('feishu event consumer', () => {
   let dir: string
