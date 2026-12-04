@@ -27,6 +27,7 @@ When the agent account is a requested reviewer of a PR someone else opened, you 
 As a reviewer, report each finding in that review and never push to the PR you review; its author makes the change.
 Push to it only when a person explicitly asks you to make the change, then request that person's review with `gh pr edit <number> --add-reviewer <login>` instead of approving, since the head is then your commit.
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
+Name a check's state only from its `conclusion` and `output.title` at the head, read again, never from an earlier comment.
 Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.
 Never merge a PR you did not open; this limits merging, not approving.
 Credit each person who reviews a PR you opened, once per PR, on every commit of the PR branch: when a human reviewer's feedback on it is first assessed, rewrite the branch so each of its commits carries one `Co-authored-by: <name or login> <id+login@users.noreply.github.com>` trailer per person credited so far, with the id from `gh api users/<login> --jq .id`.

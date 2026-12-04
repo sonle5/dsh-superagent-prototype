@@ -110,6 +110,8 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
       '`gh pr edit <number> --add-reviewer <login>` instead of approving', 'a head commit it authored or committed']],
   ['A reviewer never approves while a check on the head commit fails or is still running', 'team/delivery',
     ['a head-commit check failing or still running is an open finding', 'link each failing log']],
+  ['A worker reads a check\'s conclusion and output title at the head before naming its state, and never repeats an earlier account unread', 'team/delivery',
+    ['Name a check\'s state only from its `conclusion` and `output.title` at the head', 'never from an earlier comment']],
   ['Human attention is limited', 'team/communication', ['Human attention is limited']],
   ['Each automated reviewer gets at most three rounds per PR', 'team/communication', ['at most three review rounds per PR from each automated reviewer']],
   ['An incomplete draft is blocked, and every change is reviewed and checked', 'work', ['An incomplete draft is blocked', 'Review changes and run relevant checks']],
