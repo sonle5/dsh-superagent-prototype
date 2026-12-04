@@ -195,6 +195,7 @@ it('prepare runs on the issue\'s Cluster or the first connected cluster with its
     [hw('mi355x', 'mem1'), 'the "Cluster" mem1 or no connected cluster has the "Hardware" mi355x'],
     [hw('mi300x'), 'no connected cluster has the "Hardware" mi300x; connected: mem1 (mi350x), alpha (mi350x mi355x), ric1-rd (mi355x)'],
     [hw('MI355X'), '"Hardware" or "Cluster" is not a lowercase name'],
+    [hw('mi355x', `x'").context="other" or ("`), '"Hardware" or "Cluster" is not a lowercase name'],
     [issue('2.5').replace('### Hardware\n\nmi355x', '### Hardware\n\n_No response_'), 'has no "Hardware" chip'],
   ] as const) {
     const run = runPrepare(body, { clusters: index })
@@ -202,4 +203,16 @@ it('prepare runs on the issue\'s Cluster or the first connected cluster with its
     expect(run.output).toContain(message)
     expect(run.log).not.toMatch(/^(git|kubectl) /m)
   }
+})
+
+it('prepare refuses an index entry whose context or namespace is not a plain name, and writes the marker as JSON', { timeout: 30_000 }, () => {
+  for (const bad of [{ namespace: 'sc"} {"context":"other' }, { context: 'other ctx' }, { namespace: '' }]) {
+    const run = runPrepare(issue('2.5'), { clusters: [{ ...cluster('ric1-rd', ['mi355x']), ...bad }] })
+    expect(run.status).toBe(1)
+    expect(run.output).toContain('clusters.json: bad entry')
+    expect(run.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  const run = runPrepare(issue('2.5'))
+  expect(run.marker.trim().split('\n')).toHaveLength(1)
+  expect(JSON.parse(run.marker).context).toBe('ric1-rd/sc')
 })

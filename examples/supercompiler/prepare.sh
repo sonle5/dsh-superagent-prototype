@@ -8,7 +8,6 @@ N=${DSH_SUPERAGENT_GITHUB_NUMBER:-} D=$DSH_SUPERAGENT_DIR A=agent/$DSH_SUPERAGEN
 [ -n "$N" ] || fail "no GitHub issue"
 bad() { fail "issue #$N: $*"; }
 BODY=$(gh issue view "$N" -R "$DSH_SUPERAGENT_GITHUB_REPOSITORY" --json body --jq .body) || fail "cannot read issue #$N"
-# First non-empty line under "### <label>"; "_No response_" is none.
 field() {
   printf '%s\n' "$BODY" | tr -d '\r' | awk -v h="### $1" '
     $0==h {on=1; next} on && /^### / {exit} on && NF {sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); print; exit}' |
@@ -31,8 +30,9 @@ case "$HW$CL" in *[!a-z0-9._-]*) bad "\"Hardware\" or \"Cluster\" is not a lower
 E=$(jq -r --arg h "$HW" --arg c "$CL" 'map(select(.state=="connected")) as $k|first($k[]|select(any(.chips[];.==$h) and
   ($c==""or .name==$c))|"\(.name) \(.context) \(.namespace)")//"-\($k|map("\(.name) (\(.chips|join(" ")))")|join(", "))"' "$IDX") || fail "cannot read $IDX"
 case "$E" in -*) bad "${CL:+the \"Cluster\" $CL or }no connected cluster has the \"Hardware\" $HW; connected: ${E#-}" ;; esac
-set -- $E; CLUSTER=$1 CTX=$2 NS=$3
-# The Ticket branch: its pushed copy, else the start commit.
+case "$E" in *[!a-z0-9\ ./-]*) E= ;; esac
+set -- $E; [ $# = 3 ] || fail "$IDX: bad entry"; CLUSTER=$1 CTX=$2 NS=$3
+# Ticket branch: pushed copy, else start commit.
 REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET URL=https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git
 git -C "$FORK" fetch --no-tags "$URL" "+HEAD:$REF-start" || fail "cannot fetch the fork"
 HC=$(git -C "$FORK" rev-parse --verify "$REF-start^{commit}") || fail "no start commit"
@@ -40,7 +40,7 @@ PUSHED=1
 if ! E=$(git -C "$FORK" fetch --no-tags "$URL" "+refs/heads/$A:$REF" 2>&1); then
   case "$E" in *"couldn't find remote ref"*) PUSHED= ;; *) fail "fetching the Ticket branch: $E" ;; esac
 fi
-# Turn 0 runs detached (zero.log); a retry keeps its start commit.
+# Turn 0 runs detached; a retry keeps its start commit.
 ROOT=/data/sc-run/supercompiler/$DSH_SUPERAGENT_NAME
 COMMIT=$(kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c '
   mkdir -p "$1" && cd "$1" || exit 1
@@ -54,7 +54,7 @@ printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}' || fail "the pod returned no st
 [ -n "$PUSHED" ] || git -C "$FORK" update-ref "$REF" "$COMMIT"
 git -C "$FORK" worktree prune
 git -C "$FORK" worktree add -B "$A" "$D" "$REF"
-printf '{"root":"%s","issue":%s,"budget_gpu_hours":%s,"start_commit":"%s","cluster":"%s","context":"%s","namespace":"%s","chip":"%s"}\n' \
-  "$ROOT" "$N" "$BUDGET" "$COMMIT" "$CLUSTER" "$CTX" "$NS" "$HW" >"$D/.compiler-bench.json"
+jq -nc --arg root "$ROOT" --argjson issue "$N" --argjson budget_gpu_hours "$BUDGET" --arg start_commit "$COMMIT" --arg cluster "$CLUSTER" \
+  --arg context "$CTX" --arg namespace "$NS" --arg chip "$HW" '$ARGS.named' >"$D/.compiler-bench.json"
 echo .compiler-bench.json >>"$(git -C "$D" rev-parse --path-format=absolute --git-path info/exclude)"
 echo "prepare: issue #$N, $HW on $CLUSTER, start $COMMIT, root $ROOT (turn 0 running)"
