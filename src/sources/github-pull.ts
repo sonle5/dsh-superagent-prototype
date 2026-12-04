@@ -4,7 +4,7 @@ import { key, liveTicket, type Follow, type OutboundMessage, type ThreadFact, ty
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import type { SourceContext } from './host.ts'
-import { githubPage, SOURCE, UserSchema } from './github-trigger.ts'
+import { CommentSchema, githubPage, SOURCE, UserSchema } from './github-trigger.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
@@ -34,6 +34,29 @@ const CONFLICT: ThreadFact = { value: { zh: '与目标分支冲突', en: 'Confli
 /** True when GitHub reports that the pull request cannot merge into its base without resolving conflicts. */
 export const conflicted = (pr: Pick<Pull, 'mergeable' | 'mergeable_state'>): boolean => pr.mergeable === false || pr.mergeable_state === 'dirty'
 
+/** The review verdicts a person can see; GitHub keeps `PENDING` (and the draft a review comment starts as) to its author. */
+const SUBMITTED = new Set(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'])
+
+/**
+ * For a ticket that a review request started, returns why its `ready` or `dropped` report is refused while the agent account has submitted no
+ * review on the commit the request was for or on the requested PR's current head; returns undefined for other tickets, once such a
+ * review exists, or after the PR closed. A pending (unsubmitted) review does not count, since nobody else can see it. An agent
+ * that reviewed an earlier head and found nothing to change keeps that review when the author pushes or requests it afresh.
+ */
+export async function missingReview(ctx: SourceContext, ticket: Pick<Ticket, 'origin'>, signal?: AbortSignal): Promise<string | undefined> {
+  const source = ctx.triggers.get(ticket.origin.triggerId)
+  const number = source?.meta.number
+  if (source?.source !== SOURCE || source.meta.kind !== 'review_request' || typeof number !== 'number') return undefined
+  const pull = await readPull(ctx, number, signal)
+  if (pull.state !== 'open') return undefined
+  const { login } = ctx.deployment.github
+  const reviews = await ctx.commands.withSignal(signal).pages(CommentSchema, `pulls/${number}/reviews?per_page=100`)
+  const asked = typeof source.meta.head === 'string' ? source.meta.head : undefined
+  const heads = new Set([pull.head.sha, ...asked ? [asked] : []])
+  if (reviews.some(review => sameName(review.user.login, login) && SUBMITTED.has(review.state ?? '') && heads.has(review.commit_id ?? ''))) return undefined
+  return `${login} has submitted no review on #${number} at commit ${pull.head.sha.slice(0, 7)}. Submit it with \`gh pr review ${number} --approve\` `
+    + `or \`--request-changes\`, then report again; report blocked or failed if you cannot`
+}
 /**
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, enforcing that one PR binds to at most one open ticket.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).

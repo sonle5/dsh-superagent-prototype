@@ -42,15 +42,16 @@ export const KV = {
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
-   * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
-   * counts reported CI changes so each produces a distinct Trigger ID); when each own PR was last swept; when open assignments
+   * per-stream cursor, start times by kind, and ETag; default-branch CI state; per-PR CI fingerprint, revision, reported failing
+   * checks, and the last head whose checks finished (`revision` counts reported CI changes so each produces a distinct Trigger
+   * ID); when each own PR was last swept; when open assignments
    * and review requests were last reconciled; and the state of the declared review and merge workflow.
    */
   github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
     cursor: family<string, [number: number]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:'),
+    ci: family<{ fingerprint: string; revision: number; failures?: string[]; finished?: string }, [number: number]>('github-ci:'),
     sweep: family<string, [number: number]>('github-sweep:'), reconcile: record<string>('github-reconcile'),
     /** The declared workflow: the head each PR's reviewer was requested on and its merge tried at, and merges whose Issues await closing. */
     flowReview: family<string, [number: number]>('github-flow-review:'), flowMerge: family<string, [number: number]>('github-flow-merge:'),

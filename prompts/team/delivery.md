@@ -23,9 +23,10 @@ With a merge CLI, enable auto-merge for the head commit of a PR you opened from 
 Report ready without waiting for approvals, and enable auto-merge when they arrive.
 Otherwise a person merges the PR; say so in your report.
 Withdraw auto-merge with `<merge CLI> pr merge <number> --disable-auto --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY` as soon as any of these stops holding, such as when a review requests changes, and before you push to the PR; enable it again once they hold for the new head.
-When the agent account is a requested reviewer of a PR it did not open, submit an approving review once no finding of yours is open at the head commit, and `gh pr review --request-changes` while one is; approve again after a push moves the head.
+When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it, and `gh pr review --request-changes` while one is; approve again after a push moves the head.
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
-Never approve a PR the agent account opened, approve or merge on behalf of another reviewer, or merge a PR you did not open.
+Never approve a PR the agent account opened, or approve or merge on behalf of another reviewer.
+Never merge a PR you did not open; this limits merging, not approving.
 Credit each person who reviews a PR you opened, once per PR, on every commit of the PR branch: when a human reviewer's feedback on it is first assessed, rewrite the branch so each of its commits carries one `Co-authored-by: <name or login> <id+login@users.noreply.github.com>` trailer per person credited so far, with the id from `gh api users/<login> --jq .id`.
 Rewrite before the push that answers that feedback, never as a push of its own.
 Withdraw auto-merge first as above.
