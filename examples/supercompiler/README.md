@@ -22,6 +22,10 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
 - `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`, or where turn 0 writes the lock it takes;
 - `### Lock` (optional): a built `lock.json` to reuse when the start root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself. The fork's template needs this optional field for issues to name a lock.
+- `### Hardware`: the chip, lowercase, such as `mi350x` or `mi355x`: the paper's "hardware configuration";
+- `### Cluster` (optional): a cluster name from the index, used only when its state is `connected` and its `chips` list the Hardware chip; otherwise prepare refuses, naming the field.
+
+Without a Cluster, prepare takes the first `connected` entry whose `chips` list the Hardware chip, in index order; when none does, it refuses and lists the connected clusters with their chips. The index is `DSH_SUPERAGENT_CLUSTERS` (default `$HOME/.kube/clusters.json`), a JSON list of `{name, context, namespace, chips, state, expiresAt}` with `state` one of `connected`, `tunnel-down`, `auth-failed` or `minter-expired`. The kubeconfig is `DSH_SUPERAGENT_KUBECONFIG` (default `$HOME/.kube/clusters`), one merged file with a context per cluster. Every kubectl call, prepare's and the skill's, passes the entry's `--context` and `-n`, and prepare writes `cluster`, `context`, `namespace` and `chip` to `.compiler-bench.json`, so every turn and `final` stay on that cluster.
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 

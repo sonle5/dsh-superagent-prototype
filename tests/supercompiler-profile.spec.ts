@@ -28,16 +28,24 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   expect(prompts.delivery).toContain('names no merge CLI')
   expect(prompts.delivery).not.toMatch(/pr merge \d|--auto --merge --match-head-commit \$/)
   expect(prompts.skills['compiler-bench']).toBe(readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8').trimEnd())
-  expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench')
+  expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench')
+  expect(prompts.skills['compiler-bench']).toContain('CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB")')
+  for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
 })
 
-/** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body. */
+/** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body and a cluster index. */
 const START_COMMIT = '64beae2f9f'.padEnd(40, '0')
-function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined } = {}): { status: number; output: string; log: string; marker: string; recorded: string } {
+type Cluster = { name: string; context: string; namespace: string; chips: string[]; state: string; expiresAt: string }
+const cluster = (name: string, chips: string[], state = 'connected', namespace = 'supercompiler'): Cluster =>
+  ({ name, context: namespace === 'supercompiler' ? name : `${name}/${namespace}`, namespace, chips, state, expiresAt: '2026-12-05T00:00:00Z' })
+const CLUSTERS = [cluster('mem1', ['mi350x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS } = {}): { status: number; output: string; log: string; marker: string; recorded: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
   writeFileSync(join(root, 'body'), body)
+  // The default index and kubeconfig paths, under HOME.
+  mkdirSync(join(root, '.kube')); writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify(clusters))
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
   stub('gh', `cat "${join(root, 'body')}"`)
   // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref; `fetchError`
@@ -50,7 +58,7 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
   mkdirSync(pod)
   if (started !== undefined) { writeFileSync(join(pod, 'zero.log'), ''); writeFileSync(join(pod, 'start_commit'), started && `${started}\n`) }
   stub('setsid', '')
-  stub('kubectl', `shift 6; script=$3; shift 5; sh -c "$script" sh "${pod}" "$@"`)
+  stub('kubectl', `echo "KUBECONFIG=$KUBECONFIG" >> "${log}"; shift 8; script=$3; shift 5; sh -c "$script" sh "${pod}" "$@"`)
   try {
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin`,
       HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1', DSH_SUPERAGENT_GITHUB_NUMBER: '7',
@@ -62,7 +70,7 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
   }
 }
 const issue = (budget: string) => `### Launch command or task row\n\ndsv41flash-mi355x\n\n### GPU-hour budget\n\n${budget}\n\n### Start root\n\n`
-  + '/data/sc-run/start/dsv41flash-mi355x-vs-b300\n'
+  + '/data/sc-run/start/dsv41flash-mi355x-vs-b300\n\n### Hardware\n\nmi355x\n'
 
 // Each run starts a shell and its stubs, which a loaded test machine can take seconds for.
 it('prepare reads the budget from the issue, creates the Ticket worktree and starts turn 0 with it', { timeout: 30_000 }, () => {
@@ -70,13 +78,15 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.status).toBe(0)
   expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body --jq .body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
-  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i -n supercompiler nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
+  expect(run.log).toMatch(/^KUBECONFIG=\/\S+\/\.kube\/clusters$/m)
+  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
   expect(run.log).toContain('--commit "$4" --task "$2/task.json"')
   // Detached in the pod: prepare returns while turn 0 runs on, and the exec ending does not stop it.
   expect(run.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1"')
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
-  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })
+  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT,
+    cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x' })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
   // #525: with no "Lock" field, turn 0 takes the start root's lock or runs the lock CPU pass itself.
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
@@ -164,6 +174,30 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
   for (const [budget, message] of [['_No response_', 'has no GPU-hour budget'], ['two', 'is not a number'], ['02.5', 'is not a number'], ['0', 'must be above 0']]) {
     const run = runPrepare(issue(budget!))
+    expect(run.status).toBe(1)
+    expect(run.output).toContain(message)
+    expect(run.log).not.toMatch(/^(git|kubectl) /m)
+  }
+})
+
+it('prepare runs on the issue\'s Cluster or the first connected cluster with its Hardware chip, and refuses any other', { timeout: 30_000 }, () => {
+  const hw = (chip: string, name?: string) => `${issue('2.5').replace('### Hardware\n\nmi355x', `### Hardware\n\n${chip}`)}${name ? `\n### Cluster\n\n${name}\n` : ''}`
+  const ran = (run: ReturnType<typeof runPrepare>) => run.status === 0 ? JSON.parse(run.marker).cluster : run.output
+  const index = [cluster('down1', ['mi355x'], 'tunnel-down'), cluster('mem1', ['mi350x']), cluster('alpha', ['mi350x', 'mi355x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
+  // Index order, skipping a cluster that is not connected.
+  expect(ran(runPrepare(hw('mi355x'), { clusters: index }))).toBe('alpha')
+  expect(ran(runPrepare(hw('mi350x'), { clusters: index }))).toBe('mem1')
+  const named = runPrepare(hw('mi355x', 'ric1-rd'), { clusters: index })
+  expect(ran(named)).toBe('ric1-rd')
+  expect(named.log).toMatch(/kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler/)
+  for (const [body, message] of [
+    [hw('mi355x', 'down1'), 'the "Cluster" down1 or no connected cluster has the "Hardware" mi355x'],
+    [hw('mi355x', 'mem1'), 'the "Cluster" mem1 or no connected cluster has the "Hardware" mi355x'],
+    [hw('mi300x'), 'no connected cluster has the "Hardware" mi300x; connected: mem1 (mi350x), alpha (mi350x mi355x), ric1-rd (mi355x)'],
+    [hw('MI355X'), '"Hardware" or "Cluster" is not a lowercase name'],
+    [issue('2.5').replace('### Hardware\n\nmi355x', '### Hardware\n\n_No response_'), 'has no "Hardware" chip'],
+  ] as const) {
+    const run = runPrepare(body, { clusters: index })
     expect(run.status).toBe(1)
     expect(run.output).toContain(message)
     expect(run.log).not.toMatch(/^(git|kubectl) /m)

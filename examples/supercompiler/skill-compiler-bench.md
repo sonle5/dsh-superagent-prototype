@@ -1,14 +1,16 @@
 Run an agentic compiler session on the GPUs through compiler-bench: turn 0, submit triples, read feedback, write the final record.
 
-The GPUs are reached only through `compiler-bench` in the nexus-compiler pod, by this one command. Never run docker, podman, helm, ssh or any other kubectl verb, and never touch another pod or namespace; none of them is the GPU path, and the kubeconfig allows only this exec.
+The GPUs are reached only through `compiler-bench` in the nexus-compiler pod, by this one command. Never run docker, podman, helm, ssh or any other kubectl verb, and never touch another pod, namespace or context; none of them is the GPU path, and the kubeconfig allows only this exec.
 
 ```sh
-cb() { KUBECONFIG=$HOME/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench "$@"; }
-pod() { KUBECONFIG=$HOME/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- "$@"; }
-ROOT=$(python3 -c 'import json; print(json.load(open(".compiler-bench.json"))["root"])')
+CB=$DSH_SUPERAGENT_DIR/.compiler-bench.json
+CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB") ROOT=$(jq -r .root "$CB")
+export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
+cb() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench "$@"; }
+pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 ```
 
-`.compiler-bench.json` in the Ticket directory names the session root and the issue's GPU-hour budget; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
+`.compiler-bench.json` in the Ticket directory names the session root, the issue's GPU-hour budget, and the cluster prepare picked for the issue's "Hardware" chip (its kubeconfig context and namespace), so every turn and `final` stay on that cluster; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
 
 ## Turn 0
 
@@ -79,7 +81,7 @@ After each turn, comment on the issue in two or three lines: the turn, the tripl
 
 ## Parallel agents
 
-Once turn 0 is done, run the session as N identical subagents rather than one line of turns, with N at most 8: a tree holds at most 8 active subagents, and a ninth `subagent` call fails rather than waits. Start each with `subagent`, giving it a `name` (`a1`, `a2`, …) and the same brief. A subagent does not get this skill or your environment, so the brief carries them itself: the `cb` and `pod` definitions above, the literal `ROOT` value, the Ticket name in place of `$DSH_SUPERAGENT_NAME`, the submit command, the feedback fields, and the rules below. Each works in its own git worktree of the Ticket checkout on the branch `agent/<ticket>-<name>` and runs turns until the budget is spent or it has no idea left. Tell each one the names of the others and that you are `lead`. They talk only by `send_message` to those names, which reaches a working recipient at its next step and wakes an idle one; to wait for a message, a subagent ends its turn (a message wakes it), and never polls. Keep no task board, shared notes file or other shared record; the messages are the whole coordination.
+Once turn 0 is done, run the session as N identical subagents rather than one line of turns, with N at most 8: a tree holds at most 8 active subagents, and a ninth `subagent` call fails rather than waits. Start each with `subagent`, giving it a `name` (`a1`, `a2`, …) and the same brief. A subagent does not get this skill or your environment, so the brief carries them itself: the `cb` and `pod` definitions above with the literal kubeconfig path, `CTX` and `NS` values in place of the variables, the literal `ROOT` value, the Ticket name in place of `$DSH_SUPERAGENT_NAME`, the submit command, the feedback fields, and the rules below. Each works in its own git worktree of the Ticket checkout on the branch `agent/<ticket>-<name>` and runs turns until the budget is spent or it has no idea left. Tell each one the names of the others and that you are `lead`. They talk only by `send_message` to those names, which reaches a working recipient at its next step and wakes an idle one; to wait for a message, a subagent ends its turn (a message wakes it), and never polls. Keep no task board, shared notes file or other shared record; the messages are the whole coordination.
 
 Each subagent:
 
