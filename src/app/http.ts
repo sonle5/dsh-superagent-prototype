@@ -33,6 +33,7 @@ import { legacyRequestRejection, matchesNativeToken } from './native-auth.ts'
 import { ProviderControlError, addProxyProvider, providerControl, resetProvider, saveProvider, syncProxyProviders,
   setProviderCredential } from './providers.ts'
 import { LIMITS } from '../limits.ts'
+import type { LimitHolds } from './limit-holds.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -44,6 +45,8 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
+  /** The model routes and GitHub tokens whose latest call failed a shared limit. */
+  readonly limits: Pick<LimitHolds, 'list' | 'resumeAll' | 'githubWaiting' | 'budget'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -129,9 +132,14 @@ function setupView(runtime: HttpHost) {
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
+  // The GitHub account's usability comes from the holds and the budget its latest response stated; its credential is what
+  // the deployment resolved at setup, unchanged.
+  const login = runtime.configured() ? runtime.deployment.github.login : undefined
+  const budget = login === undefined ? undefined : runtime.limits.budget(login)
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
+    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, holds: runtime.limits.list(),
+    ...login === undefined ? {} : { github: { login, readsWait: runtime.limits.githubWaiting(login), ...budget === undefined ? {} : { budget } } } }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
@@ -252,6 +260,8 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
+    // Resume now: lifts every hold, and starts the tickets that waited on one on the route the settings name now.
+    'POST limits/resume': () => runtime.limits.resumeAll(),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)

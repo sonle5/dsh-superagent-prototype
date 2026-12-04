@@ -40,6 +40,30 @@ it('shows the Anthropic card as connected and drops the pool tag once every acco
   expect(text()).not.toContain(zh.accessAnthropicNotShared)
 })
 
+it('shows each account as usable or not: the GitHub token with its budget, and a held model route as rate-limited', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  // The agent account the deployment was linked with, which its badge shows whatever the fleet registry recalls.
+  const linked = { ...server.fleet, deployments: server.fleet.deployments.map(item => ({ ...item, agentLogin: 'agent-bot' })) }
+  const fleet = server.fleet
+  server.fleet = linked
+  onTestFinished(() => { server.fleet = fleet })
+  server.holds = [{ kind: 'github', key: 'github:agent-bot', label: 'github / @agent-bot', provider: 'github', model: 'agent-bot',
+    error: '403 secondary rate limit', at: '2026-12-02T10:02:00.000Z', probes: 0 },
+  { kind: 'model', key: 'model:claude:*', label: 'claude / all models', provider: 'claude', model: '',
+    error: '429 model_cooldown: the Claude credential is cooling down', at: '2026-12-02T10:02:00.000Z', probes: 0 }]
+  accessPage()
+  await mount()
+  // The credential state is what it was; beside it, whether the account can be used, and the token's budget.
+  expect(text()).toContain(zh.accessAgentConnected.replace('{login}', 'agent-bot'))
+  expect(text()).toContain('限流中，下次检查')
+  expect(text()).toContain('4800/5000')
+  // The GitHub hold is the token's, so an account that works again says so: Available.
+  expect(all('.dt-access-accounts .dt-tag').map(tag => tag.textContent)).toContain(zh.limitsAvailable)
+  server.holds = []
+})
+
 it('writes agent and model credentials without redisplaying them', async () => {
   server.gatewayStatus = {
     configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,

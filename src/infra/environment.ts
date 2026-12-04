@@ -162,6 +162,55 @@ const markWrites = [
 ].join('\n')
 
 /**
+ * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
+ * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
+ * The command also stops when the head commit cannot be read. A login GitHub could not link to the commit reads as `null`
+ * and matches no account, so such a head is not refused.
+ *
+ * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
+ * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let an
+ * approval written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or
+ * body that happens to read `pr` or `review` cannot pose as the subcommand.
+ * @param github - The agent's CLI and login.
+ * @returns The shell lines.
+ */
+function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>): string {
+  return [
+    // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
+    // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
+    // space cannot shift the positions.
+    'approving=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
+    'for arg in "$@"; do',
+    '  if [ -n "$take" ]; then',
+    '    take=',
+    '    if [ -n "$takerepo" ]; then repo=$arg; takerepo=; fi',
+    '    continue',
+    '  fi',
+    '  case "$arg" in',
+    '    -a|--approve) approving=1;;',
+    '    --approve=*) approving=1;;',
+    '    -R|--repo) take=1; takerepo=1;;',
+    '    --repo=*) repo=${arg#--repo=};;',
+    '    -R?*) repo=${arg#-R};;',
+    '    --hostname|-b|--body|-F|--body-file|--hostname=*|--body=*|--body-file=*) take=1;;',
+    '    -*) ;;',
+    '    *) n=$((n + 1)); case $n in 1) word1=$arg;; 2) word2=$arg;; 3) word3=$arg;; esac;;',
+    '  esac',
+    'done',
+    'if [ "$word1 $word2" = "pr review" ] && [ -n "$approving" ]; then',
+    '  pr=$word3',
+    `  head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
+    `  url=\${head% *} && path=\${url#https://*/} &&`,
+    `  authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
+    `    echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
+    `  if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
+    `    echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
+    '  fi',
+    'fi',
+  ].join('\n')
+}
+
+/**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
  * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
@@ -192,14 +241,20 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
+  // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${run(github.cli)}`)
+  // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
+  // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
+  // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
+  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
+  // The moment this token was saved: the budget the Source reads from its responses belongs to this token.
+  await own(join(dir, 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
   await own(workerGitConfig(stateDir), [
     MARKER,
     // Make git refuse to commit without the identity from `agentIdentity` instead of guessing from the operator's OS user.
@@ -210,6 +265,15 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
+}
+
+/**
+ * Writes down the moment the agent's GitHub token was saved, which is when its rate-limit budget started. A token linked
+ * again writes it again, so the budget kept from the previous token's responses is not taken for the new one's.
+ */
+export async function markLinked(stateDir: string): Promise<void> {
+  await mkdir(workerBin(stateDir), { recursive: true })
+  await own(join(workerBin(stateDir), 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
 }
 
 /** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */
