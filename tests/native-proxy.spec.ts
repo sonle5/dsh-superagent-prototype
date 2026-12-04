@@ -1956,6 +1956,57 @@ it('reconnects Desktop carriers when the gateway sign-in changes', async () => {
   expect(await close).toEqual({ code: 1012, reason: 'Gateway sign-in changed' })
 })
 
+it('reconnects Desktop carriers only when the gateway fleet gains a deployment', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-fleet-change-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({ version: 1, deployments: [] }))
+  const deployments: { id: string; profile: string; repository: string }[] = []
+  let failing = false
+  let fetches = 0
+  const gateway = createServer((request, response) => {
+    if (request.url === '/gateway/api/fleet' && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
+      fetches += 1
+      if (failing) {
+        response.writeHead(503).end(JSON.stringify({ error: 'Gateway restarting' }))
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ organization: 'example-org', login: 'example-user', person: true, deployments }))
+      return
+    }
+    response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
+  })
+  cleanup.push(() => { gateway.close() })
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session',
+  }))
+  const controller = await controllerHarness(state)
+  const { socket } = await openMux(controller)
+  let closed: { code: number; reason: string } | undefined
+  socket.once('close', (code, reason) => { closed = { code, reason: reason.toString() } })
+  const poll = async (): Promise<void> => {
+    const before = fetches
+    await vi.advanceTimersByTimeAsync(5_000)
+    await vi.waitFor(() => { expect(fetches).toBeGreaterThan(before) }, { timeout: 5_000 })
+    await new Promise(resolve => setTimeout(resolve, 200))
+  }
+  await vi.waitFor(() => { expect(fetches).toBeGreaterThan(0) }, { timeout: 5_000 })
+
+  // An unchanged list and an unreachable gateway both keep the carrier open.
+  await poll()
+  failing = true
+  await poll()
+  expect(closed).toBeUndefined()
+
+  failing = false
+  deployments.push({ id: 'nexus-compiler', profile: 'superagent-sglang', repository: 'example-org/nexus-compiler' })
+  await poll()
+  await vi.waitFor(() => { expect(closed).toEqual({ code: 1012, reason: 'Gateway fleet changed' }) }, { timeout: 5_000 })
+})
+
 it('keeps Desktop Workspace, control, and event streams open when every deployment is offline', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-native-no-streams-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))

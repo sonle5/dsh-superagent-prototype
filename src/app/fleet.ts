@@ -1204,6 +1204,21 @@ export class Fleet {
       .map(deployment => this.remoteTarget(gatewaySession, deployment))]
   }
 
+  /**
+   * List the ids `nativeTargets()` would resolve, failing instead of omitting gateway deployments when the gateway fleet
+   * cannot be read.
+   * @returns Sorted local and gateway deployment ids.
+   */
+  async deploymentIds(): Promise<string[]> {
+    const loaded = loadRegistry(this.registryPath)
+    if (loaded.error) throw new FleetControlError(400, loaded.error)
+    const remote = await this.remoteTargets()
+    if (remote.error) throw new FleetControlError(502, remote.error)
+    const ids = new Set((loaded.value?.deployments ?? []).map(deployment => deployment.id))
+    for (const deployment of remote.value?.deployments ?? []) ids.add(deployment.id)
+    return [...ids].sort()
+  }
+
   private selectedId(): string | undefined {
     if (!existsSync(this.selectionPath)) return undefined
     try {
