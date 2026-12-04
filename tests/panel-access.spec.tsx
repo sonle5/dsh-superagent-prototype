@@ -196,14 +196,26 @@ it('connects a cluster after the host key is confirmed and never redisplays the 
   await type(field<HTMLInputElement>(zh.accessClustersApi), '10.0.0.10:6443')
   await type(field<HTMLInputElement>(zh.accessClustersMinter), 'minter-token-fixture-0123456789')
   await click(zh.accessClustersConnect)
-  // The first submit only scans the host key: the person runs the add-key command on the bastion and confirms the fingerprint.
+  // The first submit only scans the host key: the person adds the key line on the bastion and confirms the fingerprint.
   expect(server.clusterForms).toEqual([expect.not.objectContaining({ hostKeyFingerprint: expect.anything() })])
-  const command = "printf '%s\\n' 'restrict,port-forwarding ssh-ed25519 AAAAfixture' | ssh root@bastion.example.com nexus-bastion add-key"
+  // Cancelling drops the command with the pending state; a later submit scans the host key again.
+  await click(zh.accessAgentCancel)
+  expect(text()).not.toContain('authorized_keys')
+  expect(text()).not.toContain('SHA256:fixture')
+  await click(zh.accessClustersConnect)
+  // The command appends the line to the bastion user's authorized_keys, once, and sits beside the fingerprint.
+  const command = "printf '%s\\n' 'restrict,port-forwarding ssh-ed25519 AAAAfixture' | ssh root@bastion.example.com sh -c "
+    + "'grep -qxF -- \"$(cat)\" ~ops/.ssh/authorized_keys || printf \"%s\\n\" \"$(cat)\" >> ~ops/.ssh/authorized_keys'"
   expect(text()).toContain(command)
   expect(text()).toContain('SHA256:fixtureFixtureFixtureFixtureFixtureFixture0')
+  expect(text()).toContain(zh.accessClustersAddKey.replace('{host}', 'bastion.example.com').replace('{user}', 'ops'))
+  const clipboard = vi.fn(() => Promise.resolve())
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true })
+  await click(zh.accessClustersCopyCommand)
+  expect(clipboard).toHaveBeenCalledWith(command)
   await click(zh.accessClustersConfirm)
   // Once connected, the command and fingerprint are gone.
-  expect(text()).not.toContain('nexus-bastion add-key')
+  expect(text()).not.toContain('authorized_keys')
   expect(text()).not.toContain('SHA256:fixture')
   expect(server.clusterForms.at(-1)).toEqual({ name: 'mi355x-a', chips: [], minterToken: 'minter-token-fixture-0123456789',
     route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
