@@ -117,7 +117,7 @@ export const githubKind: SourceKind<GithubConfig> = {
     variables: [
       { key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '这个来源监听的仓库，owner/name。智能体在这里开的 PR，分支最后一段是 DSH_SUPERAGENT_NAME 时（例如 agent/$DSH_SUPERAGENT_NAME）会关联到工单', en: 'The repository this Source watches, as owner/name. A PR the agent opens here from a branch whose last path segment is DSH_SUPERAGENT_NAME (for example agent/$DSH_SUPERAGENT_NAME) binds to the ticket' } },
       { key: 'DSH_SUPERAGENT_GITHUB_ACCOUNT', description: { zh: '智能体的 GitHub 账号；gh 以它登录，除自动合并外的 GitHub 操作都用 gh，不用其他账号或凭据', en: 'The agent\'s GitHub account. gh is signed in to it; use gh for every GitHub operation except auto-merge, and never another account or credential' } },
-      { key: 'DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL', description: { zh: '智能体账号的提交邮箱。这里的 git 没有身份：按提示词写明的作者提交，没有写明时用智能体账号和这个邮箱', en: 'Commit email of the agent\'s account. git has no identity here: commit as the author these instructions name, or as the agent\'s account with this email when they name none' } },
+      { key: 'DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL', description: { zh: '智能体账号的提交邮箱。这里的 git 已经以智能体账号和这个邮箱提交，不要自己设置提交身份', en: 'Commit email of the agent\'s account. git here already commits as the agent\'s account with this email; never set a commit identity yourself' } },
       { key: 'DSH_SUPERAGENT_GITHUB_NUMBER', description: { zh: '接下工单的 Issue 或 PR 编号；工单不是从 GitHub 来的时为空', en: 'Number of the Issue or PR that started the ticket; empty when the ticket did not start on GitHub' } },
       { key: 'DSH_SUPERAGENT_GITHUB_PR_HEAD', description: { zh: '接下工单的 PR 的 head 引用 refs/pull/<编号>/head；不是 PR 时为空', en: 'Head ref refs/pull/<number>/head of the PR that started the ticket; empty when it was not a PR' } },
     ],
@@ -414,7 +414,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
       await ctx.receive(pullTrigger(opened, login))
     }
     await intakeRequests(ctx, round, { number, title: pr.title ?? '', body: pr.body, user: pr.user, created_at: pr.created_at ?? '',
-      html_url: pr.html_url }, true, item)
+      html_url: pr.html_url }, true, item, pr.head.sha)
     const ref = { number, isPr: true, url: pr.html_url, prAuthor: pr.user.login }
     await intakeComments(ctx, ref, since, round)
     await intakeExactComment(ctx, round, ref, item.comment)
@@ -427,7 +427,7 @@ async function readNotified(ctx: SourceContext, round: Round, number: number, it
  * Takes in each request since the item's cursor that the agent review the PR or take the Issue or PR, with the requester or
  * assigner as its actor, for the notified reasons whose switches are on; the agent's own requests are skipped.
  */
-async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, isPr: boolean, item: Retry): Promise<void> {
+async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, isPr: boolean, item: Retry, head?: string): Promise<void> {
   const config = ctx.config<GithubConfig>(SOURCE)
   const review = isPr && !!item.reviewRequested && !!config?.reviewRequests
   const assign = !!item.assigned && !!config?.assignments
@@ -437,7 +437,7 @@ async function intakeRequests(ctx: SourceContext, round: Round, opened: Opened, 
   for (const event of events) {
     if (Date.parse(event.created_at) < Date.parse(item.since) - OPENED_GRACE_MS || sameName(eventSender(event).login, login)) continue
     if (review && event.event === 'review_requested' && event.requested_reviewer && sameName(event.requested_reviewer.login, login)) {
-      await ctx.receive(reviewRequestTrigger(opened, event))
+      await ctx.receive(reviewRequestTrigger(opened, event, head))
     } else if (assign && event.event === 'assigned' && event.assignee && sameName(event.assignee.login, login)) {
       await ctx.receive(assignmentTrigger(opened, isPr, event))
     }
@@ -478,7 +478,8 @@ async function reconcileRequests(ctx: SourceContext, round: Round): Promise<void
   let complete = true
   for (const [number, { opened, retry }] of items) {
     if (stopped(ctx, round)) return
-    try { await intakeRequests(ctx, round, opened, retry.pr, retry) }
+    const head = retry.reviewRequested && retry.pr ? await pull(ctx, round, number).then(pr => pr.head.sha).catch((): undefined => undefined) : undefined
+    try { await intakeRequests(ctx, round, opened, retry.pr, retry, head) }
     catch (error) { complete = false; if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
   if (complete) ctx.state.set(KV.github.reconcile, round.started)
@@ -572,16 +573,33 @@ async function pollFlow(ctx: SourceContext, round: Round): Promise<void> {
     if (round.flow) await runFlow(ctx, commands, round.flow, round.tally)
   } catch (error) { if (!stopped(ctx, round)) round.failures.push(`${FLOW_PATH}: ${String(error)}`) }
 }
-/** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. @returns the checks read. */
+/**
+ * Polls a PR's CI checks. After the first observation, a Trigger reports a change in the failing checks, or the checks of a head
+ * finishing, once per head even when none failed; progress of running checks is not reported. While checks run and none fail,
+ * the failures of the previous observation are kept, so a new head repeats no failure it shares with the previous head until its
+ * checks finish.
+ * @returns the checks read.
+ */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<CiSnapshot> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
   const fingerprint = key(JSON.stringify(snapshot))
   const previous = ctx.state.get(KV.github.ci(number))
   if (previous?.fingerprint === fingerprint) return snapshot
-  const revision = previous ? previous.revision + 1 : 0
-  if (previous) await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`)))
-  ctx.state.set(KV.github.ci(number), { fingerprint, revision })
-  ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(ciCounts(snapshot)) } })
+  const counts = ciCounts(snapshot)
+  const failures = ciFailures(snapshot)
+  // State written before `failures` was recorded is a baseline, like no state.
+  const known = previous?.failures
+  const now = failures.length || !counts.running ? failures : known ?? []
+  // A head is finished once its checks ran and all passed or failed, so a head first seen with no checks is reported once they finish.
+  const total = snapshot.checks.length + snapshot.statuses.length
+  const finished = counts.running || total === 0 ? previous?.finished : pr.head.sha
+  let revision = previous?.revision ?? 0
+  if (known && (JSON.stringify(now) !== JSON.stringify(known) || finished !== previous?.finished)) {
+    revision += 1
+    await ctx.receive(ciTrigger(pr, revision, ciSummary(snapshot, `PR #${number}`, `github/pulls/${number}/checks`), finished === pr.head.sha))
+  }
+  ctx.state.set(KV.github.ci(number), { fingerprint, revision, failures: now, ...finished ? { finished } : {} })
+  ctx.threads.describe(`github:${number}`, { facts: { ci: ciFact(counts) } })
   return snapshot
 }
 function nameThread(ctx: SourceContext, number: number, title: string): void {
