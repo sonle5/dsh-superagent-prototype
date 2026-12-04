@@ -1185,8 +1185,11 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 
 it('lets the agent approve as a requested reviewer, but never its own PR or for another reviewer', () => {
   const delivery = runtime.prompts.current().config.delivery
-  expect(delivery).toContain('When the agent account is a requested reviewer of a PR it did not open, submit an approving review once no finding of yours is open at the head commit')
-  expect(delivery).toContain('Never approve a PR the agent account opened, approve or merge on behalf of another reviewer, or merge a PR you did not open.')
+  expect(delivery).toContain('When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it')
+  expect(delivery).toContain('Never approve a PR the agent account opened, or approve or merge on behalf of another reviewer.')
+  // "Never merge a PR you did not open" must not read as a ban on approving such a PR (#64).
+  expect(delivery).toContain('Never merge a PR you did not open; this limits merging, not approving.')
+  expect(delivery).not.toContain('or merge a PR you did not open.')
   expect(delivery).not.toContain('Never approve or merge on behalf of a reviewer.')
 })
 
