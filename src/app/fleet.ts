@@ -147,9 +147,11 @@ export interface ClusterConnectForm {
   name: string
   namespace?: string
   chips: string[]
-  route: { kind: 'direct' | 'jump'; host: string; user: string; apiHostPort: string }
+  /** The bastion: ssh to host as user, forwarding only to the API address. */
+  route: { host: string; user: string; apiHostPort: string }
   tlsServerName?: string
-  caData: string
+  /** Read from the cluster's kube-public cluster-info when left out. */
+  caData?: string
   minterToken: string
   hostKeyFingerprint?: string
 }

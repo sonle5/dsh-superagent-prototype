@@ -60,7 +60,8 @@ const Onboarding = z.object({
     }).refine(range => range.end >= range.start, 'Model proxy port range must be ascending')
       .refine(range => range.end - range.start < 1_000, 'Model proxy port range may contain at most 1000 ports'),
   }).optional(),
-  /** The server's public address, which each cluster's bastion key line admits with `from=`. */
+  /** Overrides the address each cluster's bastion key line admits with `from=` (a server behind NAT); by default the
+   * helper uses this server's source address toward the bastion. */
   clusters: z.object({ publicAddress: z.union([z.ipv4(), z.ipv6()]) }).optional(),
 })
 const Registry = z.object({
@@ -127,13 +128,12 @@ const ClusterConnectRequest = z.object({
   namespace: z.string().regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
   chips: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/)).max(16).default([]),
   route: z.object({
-    kind: z.enum(['direct', 'jump']),
     host: z.string().min(1).max(253),
     user: z.string().regex(/^[a-z_][a-z0-9-]*$/),
     apiHostPort: z.string().min(3).max(300),
   }).strict(),
   tlsServerName: z.string().max(253).optional(),
-  caData: z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/).max(64 * 1024),
+  caData: z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/).max(64 * 1024).optional(),
   minterToken: z.string().regex(/^[A-Za-z0-9._-]{20,8192}$/, 'minter token'),
   hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/).optional(),
 }).strict()

@@ -689,7 +689,7 @@ const clusterRequest = (overrides: Record<string, unknown> = {}) => ({
   checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
   modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
   clusters: { publicAddress: '203.0.113.7' },
-  name: 'mi355x-a', chips: ['mi355x'], route: { kind: 'direct', host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+  name: 'mi355x-a', chips: ['mi355x'], route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
   caData, minterToken: 'minter-token-fixture-0123456789',
   ...overrides,
 })
@@ -720,11 +720,11 @@ it('refuses cluster requests carrying paths, shell text, or an unknown action', 
     clusterRequest({ namespace: 'ns;rm -rf /' }),
     clusterRequest({ namespace: '/etc/passwd' }),
     clusterRequest({ chips: ['$(id)'] }),
-    clusterRequest({ route: { kind: 'direct', host: 'host;id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
-    clusterRequest({ route: { kind: 'direct', host: '-oProxyCommand=id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
-    clusterRequest({ route: { kind: 'direct', host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443 -R 1:x:1' } }),
-    clusterRequest({ route: { kind: 'direct', host: 'bastion', user: 'ops', apiHostPort: '/run/sock:6443' } }),
-    clusterRequest({ route: { kind: 'shell', host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { host: 'host;id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { host: '-oProxyCommand=id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443 -R 1:x:1' } }),
+    clusterRequest({ route: { host: 'bastion', user: 'ops', apiHostPort: '/run/sock:6443' } }),
+    clusterRequest({ route: 'bastion' }),
     clusterRequest({ tlsServerName: 'name`id`' }),
     clusterRequest({ caData: 'bm90IGEgY2VydA==' }),
     clusterRequest({ minterToken: 'short' }),
@@ -778,4 +778,24 @@ it('defaults the TLS server name to the API host', () => {
     "sys.stdout.write(json.dumps([settings['tlsServerName'], settings['namespace'], fingerprint]))",
   ].join('\n')], { encoding: 'utf8' })
   expect(JSON.parse(output)).toEqual(['10.0.0.10', 'supercompiler', null])
+})
+
+it('finds the key line address and the cluster CA without asking the person', () => {
+  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: ${caData}\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest({ caData: undefined, clusters: undefined })))})`,
+    "settings, _fingerprint, _minter = module['cluster_connect_input'](request)",
+    'sys.stdout.write(json.dumps({',
+    "  'caData': settings['caData'],",
+    "  'detected': module['public_address']({}, '127.0.0.1'),",
+    "  'override': module['public_address']({'clusters': {'publicAddress': '203.0.113.7'}}, '127.0.0.1'),",
+    `  'discovered': module['cluster_info_ca'](${JSON.stringify(clusterInfo)}),`,
+    "  'kubeconfig': module['cluster_kubeconfig']([(module['Path']('/nonexistent'), {**settings, 'port': 8400})]),",
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as Record<string, string | null>
+  expect(result).toMatchObject({ caData: null, detected: '127.0.0.1', override: '203.0.113.7', discovered: caData })
+  expect(result.kubeconfig).not.toContain('certificate-authority-data')
 })

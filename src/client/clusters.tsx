@@ -12,18 +12,16 @@ type ClusterForm = Api['POST gateway/deployment/:id/clusters']['body']
 type Connected = ApiResponse<'POST gateway/deployment/:id/clusters'>
 
 const tone = (state: ClusterView['state']) => state === 'connected' ? 'success' : state === 'tunnel-down' ? 'warning' : 'danger'
-const EMPTY = { name: '', namespace: '', chips: '', kind: 'direct' as 'direct' | 'jump', host: '', user: '', apiHostPort: '',
-  tlsServerName: '', caData: '', minterToken: '' }
+const EMPTY = { name: '', namespace: '', chips: '', host: '', user: '', apiHostPort: '', minterToken: '' }
 
-/** The connect form as the gateway takes it; empty optional fields are left out. */
+/** The connect form as the gateway takes it; empty optional fields are left out. The helper reads the CA from the
+ * cluster's kube-public cluster-info and the TLS name defaults to the API host. */
 function formOf(fields: typeof EMPTY, hostKeyFingerprint?: string): ClusterForm {
   return {
     name: fields.name.trim(),
     ...fields.namespace.trim() ? { namespace: fields.namespace.trim() } : {},
     chips: fields.chips.split(',').map(chip => chip.trim()).filter(Boolean),
-    route: { kind: fields.kind, host: fields.host.trim(), user: fields.user.trim(), apiHostPort: fields.apiHostPort.trim() },
-    ...fields.tlsServerName.trim() ? { tlsServerName: fields.tlsServerName.trim() } : {},
-    caData: fields.caData.replace(/\s+/g, ''),
+    route: { host: fields.host.trim(), user: fields.user.trim(), apiHostPort: fields.apiHostPort.trim() },
     minterToken: fields.minterToken.trim(),
     ...hostKeyFingerprint ? { hostKeyFingerprint } : {},
   }
@@ -97,21 +95,10 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
           <Field label={t('accessClustersNamespace')}>
             <Input value={fields.namespace} placeholder="supercompiler" onChange={set('namespace')} /></Field>
           <Field label={t('accessClustersChips')}><Input value={fields.chips} placeholder="mi355x" onChange={set('chips')} /></Field>
-          <Field label={t('accessClustersRoute')} hint={t('accessClustersRouteHint')}>
-            <select className="dt-select" value={fields.kind}
-              onChange={event => setFields(previous => ({ ...previous, kind: event.target.value as 'direct' | 'jump' }))}>
-              <option value="direct">direct</option>
-              <option value="jump">jump</option>
-            </select>
-          </Field>
-          <Field label={t('accessClustersHost')}><Input value={fields.host} onChange={set('host')} required /></Field>
+          <Field label={t('accessClustersHost')} hint={t('accessClustersHostHint')}><Input value={fields.host} onChange={set('host')} required /></Field>
           <Field label={t('accessClustersUser')}><Input value={fields.user} onChange={set('user')} required /></Field>
           <Field label={t('accessClustersApi')}>
             <Input value={fields.apiHostPort} placeholder="10.0.0.10:6443" onChange={set('apiHostPort')} required /></Field>
-          <Field label={t('accessClustersTlsName')}><Input value={fields.tlsServerName} onChange={set('tlsServerName')} /></Field>
-          <Field label={t('accessClustersCa')} hint={t('accessClustersCaHint')}>
-            <textarea className="dt-textarea dt-mono" rows={3} spellCheck={false} value={fields.caData} onChange={set('caData')} required />
-          </Field>
           <Field label={t('accessClustersMinter')} hint={t('accessClustersMinterHint')}>
             <Input type="password" autoComplete="new-password" value={fields.minterToken} onChange={set('minterToken')} required />
           </Field>
