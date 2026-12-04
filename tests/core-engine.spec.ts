@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
+import { reportRelay } from '../src/app/notices.ts'
 
 const member = { source: 'chat', id: 'alice' }
 const guest = { source: 'chat', id: 'guest' }
@@ -1070,6 +1071,16 @@ describe('replies', () => {
     expect(() => h.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: '2', text: 'x' })).toThrow(new UserError('ackEnded'))
   })
   it('sends an answer only after the worker reported it, a result only after terminal work, and attention only for its current question', () => {
+    // A turn that just went quiet leaves its ticket open to a person, as a ready, blocked or failed report does.
+    const quietTurn = harness()
+    const waiting = accepted(quietTurn).ticketId!
+    quietTurn.engine.report(waiting, { state: 'waiting', summary: 'PR #7 is open; it needs your review.' })
+    expect(quietTurn.engine.reply({ purpose: 'result', ticketId: waiting, text: 'PR #7 is open; it needs your review.' })).toMatchObject({ status: 'pending' })
+    expect(quietTurn.outbox.at(-1)).toMatchObject({ text: 'PR #7 is open; it needs your review.', kind: 'reply' })
+    // The report is settled as it is: a turn that just went quiet said nothing about an outcome to announce.
+    expect(reportRelay(quietTurn.repo.tickets.get(waiting)!, { state: 'waiting', summary: 'PR #7 is open; it needs your review.' })?.result)
+      .toEqual({ ticketId: waiting, reportAt: expect.any(String), state: 'waiting', summary: 'PR #7 is open; it needs your review.' })
+    expect(reportRelay(quietTurn.repo.tickets.get(waiting)!, { state: 'progress', summary: 'checked CI' })?.result).toBeUndefined()
     const h = harness()
     const ticketId = accepted(h).ticketId!
     const asked = trigger('2', { actor: guest, channel: { source: 'chat', thread: 't1', address: { message: '2' } } })

@@ -2,11 +2,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
-import { briefFailure, fallbackResultText, reportRelay } from '../src/app/notices.ts'
+import { boundedResultText, briefFailure, fallbackResultText, reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, coolingDown, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { IM_WORDS, wordCount } from '../src/infra/text.ts'
+import { IM_WORDS, checkedImText, wordCount } from '../src/infra/text.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 import { CHAT, MEMBER, feishu, startRuntime, type Host } from './helpers/host.ts'
 
@@ -1128,6 +1128,13 @@ describe('the Executor\'s parts', () => {
     expect(wordCount(fallbackResultText({ state: 'failed', summary: longest }, 'feishu'))).toBeLessThanOrEqual(IM_WORDS)
     const markdown = `## Verification\n\n- ${longest}\n\nFINAL_SENTINEL`
     expect(fallbackResultText({ state: 'ready', summary: markdown }, 'github')).toBe(`Completed. ${markdown}`)
+    // A turn that went quiet has no lead, and its own words are bounded on Feishu, which refuses a longer reply outright;
+    // a settlement it refuses is retried without end, so this bound is what keeps a quiet turn's report from failing.
+    const quiet = Array.from({ length: IM_WORDS + 20 }, () => 'evidence').join(' ')
+    expect(boundedResultText({ state: 'waiting', summary: 'PR #7 is open.' }, 'github')).toBe('PR #7 is open.')
+    expect(wordCount(boundedResultText({ state: 'waiting', summary: quiet }, 'feishu'))).toBeLessThanOrEqual(IM_WORDS)
+    expect(boundedResultText({ state: 'waiting', summary: quiet }, 'feishu')).toMatch(/^evidence evidence /)
+    expect(() => checkedImText(quiet)).toThrow(/maximum is 100/)
     // A failed prepare command's output, as sonle5/deepseek-harness#31 posted it, becomes a few lines without its progress redraws.
     const progress = Array.from({ length: 60 }, (_, index) => `Updating files:  ${index + 30}% (${index * 300}/22949)`).join('\r')
     const errors = Array.from({ length: 40 }, (_, index) => `error: unable to create file scripts/file-${index}.ts: No space left on device`)
