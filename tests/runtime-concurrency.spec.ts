@@ -1198,6 +1198,26 @@ describe('a spent shared limit', () => {
     expect(assignments.at(-1)).toMatchObject({ id: assignment.id })
     expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
   })
+  it('holds a hard route failure without retrying it, so no ticket hears of the provider body per turn', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    route(one.sessionId, 'one-nexus', 'dsv41f')
+    const missing = Object.assign(new Error("LlmError: 404 Model 'dsv41f' not found or no router available"),
+      { name: 'LlmError', status: 404, code: 'model_not_found', provider: 'one-nexus', model: 'dsv41f' })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      fail(one.sessionId, missing)
+      await waitUntil(() => h.runtime.limits.list().length === 1)
+      // No passing retry follows a hard route failure: nothing is told to the worker, and no report names it failed.
+      await vi.advanceTimersByTimeAsync(120_000)
+      await h.runtime.idle()
+    } finally { vi.useRealTimers() }
+    expect(h.runtime.limits.list()[0]).toMatchObject({ provider: 'one-nexus', model: 'dsv41f' })
+    expect(h.deliveries.mock.calls.map(([call]) => call.text).filter(text => text.includes('Your last turn failed for a passing reason'))).toEqual([])
+    expect(latestAssignment(ticket())?.report?.state).not.toBe('failed')
+    expect(h.runtime.health.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining('one-nexus / dsv41f') })
+    expect(h.runtime.health.limits!.detail).toContain('not found or no router available')
+  })
   it('fails a 401 or a credential that cannot be used instead of holding it', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     route(one.sessionId, 'one-nexus', 'dsv41f')

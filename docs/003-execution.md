@@ -193,7 +193,9 @@ attempt and the provider retry count, so the panel can distinguish a provider ou
 
 A provider cooldown (`429 model_cooldown`) is still held in place where the provider names it, as above, and its route is reported in the holds below. Any other spent shared limit — an HTTP 429, a rate limit or an exhausted quota — does not fail its Ticket. The Executor records a **hold** on the route that failed (provider and model, or the GitHub token), and the Ticket stays open and claimed. A held Executor route keeps launches and Input delivery back, and the worker's turn is cut off without a Report. The silence rule does not count time spent under a hold.
 
-A 401, or a credential that cannot be used, is no such limit: waiting does not renew it, so it fails the Ticket and shows on its account as **Failing**. A 429 that names no route either keeps the passing retries below, as it had before holds existed.
+A hard failure of the route itself is held the same way, and is not retried: a model the provider does not serve (`404 model_not_found`, such as `Model 'dsv41f' not found or no router available`) or no healthy worker behind it (`503 no_available_workers`, such as `No available workers (all circuits open or unhealthy)`). Waiting cannot change either, so the route is held until the settings name another one, a probe turn works, or a person resumes it, and no Ticket posts the provider's body per turn. Any other 404, such as a path the agent may not read, keeps its ordinary failure.
+
+A 401, or a credential that cannot be used, is no such limit: waiting does not renew it, so it fails the Ticket and shows on its account as **Failing**. A 429 that names no route keeps the passing retries below, as it had before holds existed.
 
 A hold ends on whichever comes first:
 
@@ -203,7 +205,7 @@ A hold ends on whichever comes first:
 
 The `limits` health entry names each held route, its last error, the reset the provider stated and the next check. When a hold ends, the tickets that waited go on by themselves, on whatever route the settings name then.
 
-GitHub follows the same rule. Every `gh` response's rate-limit headers update its token's budget, and the deployment keeps that budget in the state directory for the GitHub Source's reads; a token down to the 200 requests kept for queued writes, or held after a secondary rate limit or a 429, pauses GitHub reads, which the Source reports as a paused state, while comments, reviews and merges still go out. Linking a token again starts a new budget.
+GitHub follows the same rule for the deployment's own calls. Every response's rate-limit headers and the status of a refused one — a 401, a 429, or GitHub's secondary rate limit — update and can hold its token: the deployment keeps that budget in the state directory for the GitHub Source's reads, and a token down to the 200 requests kept for queued writes, or held, pauses GitHub reads, which the Source reports as a paused state and ends its round at once without failing it, while comments, reviews and merges still go out. A worker's own `gh` is not wrapped, so what it spends of the token does not reach that budget; linking a token again starts a new one.
 
 A message to people about a failure keeps at most four lines of it: progress lines that commands such as `git checkout` redraw are dropped, and the full text stays in the Ticket's result.
 

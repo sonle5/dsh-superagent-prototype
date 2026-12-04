@@ -60,16 +60,35 @@ export function readPaused(budget: Budget | undefined, at = now()): boolean {
   return !budget.resetAt || new Date(budget.resetAt).toISOString() > at
 }
 /**
- * True when the error is a rejection for a spent shared limit that waiting may lift: an HTTP 429, a rate limit, a cooldown or
- * an exhausted quota. A 401 or a credential that cannot be used is no such limit — waiting does not renew it — so it fails the
- * Ticket and shows as Failing instead.
+ * Provider codes for a route that is not there as configured: a model the provider does not serve, or one with no healthy
+ * upstream behind it. Waiting changes nothing, so such a failure is tried no further, and its route is held until the settings
+ * name another one or a person resumes it.
+ */
+export const HARD_ROUTE_CODES = /^(?:MODEL_NOT_FOUND|NO_AVAILABLE_WORKERS)$/i
+/** The refusal text of a hard route failure, which providers also send without their code. */
+const HARD_ROUTE_TEXT = /model_not_found|no_available_workers|not found or no router available|no available workers|circuits? (?:open|unhealthy)/i
+/**
+ * True when `error` names a hard failure of the model route itself: a model the provider does not serve, or no healthy worker
+ * behind it. Such a failure is no passing retry, and its route is held like a spent limit.
+ */
+export function hardRoute(error: unknown): boolean {
+  const failure = record(error) ? error : {}
+  if (typeof failure.code === 'string' && HARD_ROUTE_CODES.test(failure.code)) return true
+  return typeof failure.status === 'number' && (failure.status === 404 || failure.status === 503)
+    && HARD_ROUTE_TEXT.test(`${failure.code ?? ''} ${failure.message ?? ''}`)
+}
+/**
+ * True when the error is a rejection of the model route itself that waiting may lift: an HTTP 429, a rate limit, a cooldown,
+ * an exhausted quota, or a hard route failure (see `hardRoute`). A 401 or a credential that cannot be used is no such limit —
+ * waiting does not renew it — so it fails the Ticket and shows as Failing instead.
  */
 export function limited(error: unknown): boolean {
+  if (hardRoute(error)) return true
   const failure = record(error) ? error : {}
   if (typeof failure.status === 'number') return failure.status === 429
   if (typeof failure.code === 'string' && /RATE_LIMIT|COOLDOWN|QUOTA/i.test(failure.code)) return true
   const text = error instanceof Error ? `${error.name} ${error.message}` : record(error) && typeof error.message === 'string' ? error.message : String(error)
-  return /\b429\b|rate[ _-]?limit|cooldown|quota|too many requests/i.test(text)
+  return /\b429\b|rate[ _-]?limit|cooldown|quota|too many requests/i.test(text) || HARD_ROUTE_TEXT.test(text)
 }
 /**
  * True when the failure is a refusal of a request that spends nothing: a model cooldown or a rate limit refuses before the
@@ -276,8 +295,10 @@ export class LimitHolds {
     }
     this.host.store.set(KV.limits.holds, this.list().filter(hold => !gone.has(hold.key)))
     this.report()
+    // Only a ticket whose own route is free goes on: another route's hold, or the GitHub token's, starts nothing.
+    const route = this.host.store.settings().executor.model, free = !route || !this.modelHold(route.provider, route.model)
     const started: string[] = []
-    for (const item of this.host.waiting()) {
+    if (free) for (const item of this.host.waiting()) {
       this.host.resumed(item.ticketId)
       started.push(item.ticketId)
     }

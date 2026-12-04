@@ -19,7 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
-import { costsCredits, limited, type LimitHolds } from '../app/limit-holds.ts'
+import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -64,6 +64,8 @@ const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAI
  * that route instead (see `LimitHolds`); one that names no route keeps the passing retries below.
  */
 export function transient(error: unknown): boolean {
+  // A hard route failure waits for nothing: retrying it only repeats the refusal, which the route's hold records once.
+  if (hardRoute(error)) return false
   const status = (error as { status?: unknown } | undefined)?.status
   if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
@@ -105,11 +107,25 @@ function failureStage(error: unknown): string {
 /** Current provider route and model from the Session's latest request header. */
 function modelRoute(agent: Agent): { provider?: string; model?: string; reasoningEffort?: string } {
   const config = agent.session.requestHeader()?.config
-  return {
+  const route = {
     ...(typeof config?.provider === 'string' ? { provider: config.provider } : {}),
     ...(typeof config?.model === 'string' ? { model: config.model } : {}),
     ...(typeof config?.reasoningEffort === 'string' ? { reasoningEffort: config.reasoningEffort } : {}),
   }
+  // The provider's own refusal may name the route the Session's request does not, such as a model it does not serve.
+  return route.provider || route.model ? route : { ...route, ...failureRoute(agent) }
+}
+/**
+ * The route the last failure of `agent` names, for a Session whose request names none: a provider or a model the refusal
+ * states, such as a hard route failure's. A hold then covers that route rather than failing the ticket.
+ */
+function failureRoute(agent: Agent): { provider?: string; model?: string } {
+  const events = agent.session.snapshotEvents() as readonly { type: string; data?: unknown }[]
+  const data = events.findLast(event => event.type === 'agent/error' && record(event.data) && record(event.data.error))?.data as
+    { error?: unknown } | undefined
+  const failure = record(data?.error) ? data.error : {}
+  const model = typeof failure.model === 'string' ? failure.model : /model '([^']{1,200})'/i.exec(String(failure.message ?? ''))?.[1]
+  return { ...typeof failure.provider === 'string' ? { provider: failure.provider } : {}, ...model ? { model } : {} }
 }
 /** Provider retry counters from the latest model retry event for one failed step. */
 function providerRetry(agent: Agent, turn: number | undefined, step: number | undefined) {

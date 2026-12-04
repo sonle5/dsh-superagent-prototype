@@ -62,7 +62,10 @@ export interface GithubLimits {
   login(): string | undefined
   /** Whether GitHub reads wait for the token of `login`, which a read checks before it runs. */
   waiting(login: string): boolean
-  /** The rate-limit headers of one `gh` response, with lowercase names. */
+  /**
+   * The rate-limit headers of one `gh` response, with lowercase names, and the HTTP status and message of a response that
+   * failed: a 401, a 429 or a secondary rate limit holds the token.
+   */
   response(headers: Record<string, string | undefined>): void
 }
 /**
@@ -121,12 +124,17 @@ export class Commands {
     return stdout
   }
   /**
-   * Reports the rate-limit headers of the responses one `gh` call printed: its stdout when a caller asked for headers with
-   * `--include`, and the last progress line of its stderr, which `gh` also prints when the call fails.
+   * Reports the rate-limit headers of the responses one `gh` call printed — its stdout when a caller asked for headers with
+   * `--include`, and the last progress line of its stderr, which `gh` also prints when the call fails — with the HTTP
+   * status and message of the response that failed, which tell a spent budget from a 401 or a secondary rate limit.
    */
   private reported(stdout: string, stderr: string): void {
     const progress = stderr.split(/\r?\n/).filter(line => /^HTTP\/|^x-ratelimit-|^retry-after:/i.test(line.trim())).join('\n\n')
-    const headers = { ...rateLimitHeaders(progress), ...rateLimitHeaders(stdout) }
+    // `gh` and the API print headers in lowercase; an echo of the request's own headers, which starts a line with `>`, is not one.
+    const status = [...`${progress}\n${stdout}`.matchAll(/^HTTP\/[\d.]+ (\d{3})/gm)].at(-1)?.[1]
+    const blocked = /secondary rate limit|abuse detection|API rate limit exceeded/i.exec(`${progress}\n${stdout}`)?.[0]
+    const headers: Record<string, string | undefined> = { ...rateLimitHeaders(progress), ...rateLimitHeaders(stdout),
+      ...status ? { status } : {}, ...blocked ? { message: blocked } : {} }
     if (Object.keys(headers).length) this.limits?.response(headers)
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */

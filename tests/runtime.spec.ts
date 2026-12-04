@@ -2009,3 +2009,22 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
+
+it('holds the GitHub token when a response fails with a 429, a 401 or a secondary rate limit, which its headers alone never say', async () => {
+  const response = (headers: Record<string, string | undefined>) =>
+    (runtime as unknown as { githubResponse(headers: Record<string, string | undefined>): void }).githubResponse(headers)
+  // GitHub's answers for one token, held under the agent login the deployment resolved at setup.
+  const login = runtime.setup.configured() ? runtime.deployment.github.login : 'the agent'
+  response({ status: '429', message: 'API rate limit exceeded' })
+  expect(runtime.limits.githubHold(login)).toMatchObject({ error: expect.stringContaining('429') })
+  runtime.limits.resumeAll()
+  response({ status: '403', message: 'You have exceeded a secondary rate limit' })
+  expect(runtime.limits.githubHold(login)).toMatchObject({ error: expect.stringContaining('secondary rate limit') })
+  expect(runtime.health.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining(`github / @${login}`) })
+  runtime.limits.resumeAll()
+  // A response that states a budget is no failure: the budget is kept, and no hold follows.
+  response({ 'x-ratelimit-remaining': '4990', 'x-ratelimit-limit': '5000', 'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 3600) })
+  expect(runtime.limits.githubHold(login)).toBeUndefined()
+  response({ status: '401', 'x-ratelimit-remaining': '4990' })
+  expect(runtime.limits.githubHold(login)).toMatchObject({ error: expect.stringContaining('401') })
+})

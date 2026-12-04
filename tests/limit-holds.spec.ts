@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { LimitHolds, budgetOf, costsCredits, limited, nextProbe, readPaused, statedReset, type RouteIdentity } from '../src/app/limit-holds.ts'
+import { LimitHolds, budgetOf, costsCredits, hardRoute, limited, nextProbe, readPaused, statedReset, type RouteIdentity } from '../src/app/limit-holds.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -231,3 +231,29 @@ it('keeps the rate-limit headers an included response printed, and skips the req
   expect(rateLimitHeaders(printed)).toMatchObject({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4998', 'x-ratelimit-reset': RESET,
     'retry-after': '30' })
 })
+
+it('holds a hard route failure, which waiting cannot change, and keeps no retry for it', () => {
+  const missing = Object.assign(new Error("Model 'dsv41f' not found or no router available"), { status: 404, code: 'model_not_found' })
+  const workers = Object.assign(new Error('No available workers (all circuits open or unhealthy)'), { status: 503, code: 'no_available_workers' })
+  expect(hardRoute(missing)).toBe(true)
+  expect(hardRoute(workers)).toBe(true)
+  expect(limited(missing)).toBe(true)
+  expect(limited(workers)).toBe(true)
+  // The same refusals without their status or code still name the route's failure in the text.
+  expect(limited(new Error("404: Model 'dsv41f' not found or no router available"))).toBe(true)
+  // Another 404 is no route: a path the agent may not read fails as it always did.
+  expect(hardRoute(Object.assign(new Error('Not Found'), { status: 404 }))).toBe(false)
+  expect(limited(Object.assign(new Error('Service Unavailable'), { status: 503 }))).toBe(false)
+  // The hold covers the route's provider, and its detail keeps the provider's refusal.
+  expect(limits.holdModel({ provider: 'one-nexus' }, missing)).toMatchObject({ provider: 'one-nexus', model: '',
+    error: expect.stringContaining('not found or no router available') })
+  expect(limits.modelHold('one-nexus', 'dsv41f')).toBeDefined()
+})
+
+it('starts no ticket while the Executor route itself is still held', () => {
+  // The Executor route is held, and the GitHub token too: lifting the token's hold starts nothing.
+  limits.holdModel(route, Object.assign(new Error('429 rate limit'), { status: 429 }), before(5 * 60_000))
+  limits.holdGithub('onenexus-superagent', Object.assign(new Error('429 rate limit'), { status: 429 }), before(5 * 60_000))
+  expect(limits.resumeAll()).toMatchObject({ resumed: 2, tickets: [] })
+})
+

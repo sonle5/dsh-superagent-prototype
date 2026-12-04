@@ -117,8 +117,9 @@ export class Runtime extends Service implements SourceHost {
         // The main Session probes only while it has no work of its own; otherwise a spare probe Session does.
         mainBusy: () => this.ctx.agents.get(masterId as SessionId)?.status === 'running',
         waiting: () => this.executor.heldTickets(),
-        // A hold's end, or a person's Resume now, starts the ticket again on whatever route the settings name then.
-        resumed: ticketId => this.executor.resumeHeld(ticketId) })
+        // A hold's end, or a person's Resume now, starts a waiting ticket again on whatever route the settings name then, but
+        // only once no Executor route is held: another route's hold, or the GitHub token's, starts nothing.
+        resumed: ticketId => { if (!limits.executorWaiting()) this.executor.resumeHeld(ticketId) } })
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime,
         { started: () => setup.configured() ? Date.parse(setup.deployment.github.linked ?? '') || 0 : undefined,
           login: () => setup.configured() ? setup.deployment.github.login : undefined,
@@ -239,18 +240,24 @@ export class Runtime extends Service implements SourceHost {
    * has its budget back ends that hold.
    */
   githubResponse(headers: Record<string, string | undefined>): void {
-    if (!this.setup.configured()) return
-    const { login, linked } = this.setup.deployment.github, budget = budgetOf(headers)
-    if (!budget) return
-    const started = Date.parse(linked ?? '') || 0
-    const budgets = (this.store.get(KV.github.budgets) ?? []).filter(item => item.login !== login && item.started !== started)
-    this.store.set(KV.github.budgets, [...budgets, { login, started, budget }])
-    this.limits.noteBudget(login, budget, started)
-    // A token whose budget is spent resets on its own: its Source reads wait until a response shows budget again.
-    if (readPaused(budget)) return
-    // A secondary rate limit or a 429 is no budget: nothing states when it ends, so a probe reads again on backoff.
-    if (headers['x-github-status'] === '429' || /secondary rate limit|abuse detection/i.test(headers['x-github-message'] ?? '')) {
-      this.limits.holdGithub(login, `${headers['x-github-status'] ?? 403} ${headers['x-github-message'] ?? 'rate limited'}`)
+    const login = this.setup.configured() ? this.setup.deployment.github.login : 'the agent'
+    const budget = budgetOf(headers)
+    if (budget) {
+      if (this.setup.configured()) {
+        // A token linked again starts a new budget: what was written down for another one is not this token's.
+        const started = Date.parse(this.setup.deployment.github.linked ?? '') || 0
+        const budgets = (this.store.get(KV.github.budgets) ?? []).filter(item => item.login !== login && item.started !== started)
+        this.store.set(KV.github.budgets, [...budgets, { login, started, budget }])
+        this.limits.noteBudget(login, budget, started)
+      } else this.limits.noteBudget(login, budget)
+      // A token whose budget is spent resets on its own: its reads wait until a response shows the budget again.
+      if (readPaused(budget)) return
+    }
+    // A 401, a 429 or a secondary rate limit is no spendable budget: waiting may not lift the first, and none states when
+    // the others end, so the token is held and its reads go again on backoff.
+    const status = Number(headers.status ?? 0), message = headers.message ?? ''
+    if (status === 401 || status === 429 || /secondary rate limit|abuse detection|API rate limit exceeded/i.test(message)) {
+      this.limits.holdGithub(login, `${status || 403} ${message || 'rate limited'}`)
     }
   }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */

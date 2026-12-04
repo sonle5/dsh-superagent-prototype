@@ -161,45 +161,6 @@ const markWrites = [
   'fi',
 ].join('\n')
 
-/**
- * Runs the agent's `gh` for a worker: the body that strips the shims off PATH before starting the real CLI. A `gh api` read
- * asks for its response headers too, and the rate-limit lines among them go to stderr, where the deployment reads the token's
- * budget; the worker sees neither those lines nor a repeat of its answer. Other calls run as they are, and the wrapper exits as
- * `gh` did.
- */
-function workerGh(program: string, withoutShims: string): string {
-  // The real CLI, the same at the command's top level and inside the group that reads its answer.
-  const run = (nested: boolean): string => `${withoutShims}\n${nested ? ' ' : ''}exec ${shellQuote(program)} "$@"`
-  return [
-    // A call `gh` reads as `gh api` is wrapped; one with `gh` options before it (`gh -h host api`) is left to `gh` itself.
-    'if [ "$1" = api ]; then',
-    // A call whose flags name a method, a field or a body is a write, which never waits; one asking for headers needs no more.
-    '  write=',
-    '  for arg in "$@"; do',
-    '    case "$arg" in -X|--method|--method=*|-f|--raw-field|--raw-field=*|-F|--field|--field=*|--input|--input=*) write=1 ;; esac',
-    '  done',
-    '  case " $* " in *" --include "*|*" -i "*) write=1 ;; esac',
-    '  if [ -z "$write" ]; then',
-    // The header lines go to the shim's stderr, where the deployment reads them as it reads `gh`'s own.
-    '    headers() {',
-    '      while IFS= read -r line; do',
-    '        case "$line" in',
-    `          x-ratelimit-*|retry-after:*) printf '%s\\n' "$line" >&2 ;;`,
-    `          *) printf '%s\\n' "$line" ;;`,
-    '        esac',
-    '      done',
-    '    }',
-    // `gh`'s exit status leaves the pipeline on fd 3, since sh has no pipefail; its answer goes out on fd 4.
-    '    exec 4>&1',
-    '    status=$( { { (',
-    indent(run(true)),
-    '    ); echo "$?" >&3; } | headers >&4; } 3>&1 )',
-    '    exit "$status"',
-    '  fi',
-    'fi',
-    run(false),
-  ].join('\n')
-}
 /** Indents every line of `text` by six spaces, for a block nested in a shell `if`. */
 const indent = (text: string): string => text.split('\n').map(line => `      ${line}`).join('\n')
 
@@ -237,7 +198,9 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${workerGh(github.cli, withoutShims)}`)
+  // A worker's `gh` is not wrapped: the deployment keeps the token's budget from its own calls, and a wrapper around the
+  // real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed), and the shim's guard says so.
+  await shim('gh', `${markWrites}\n${run(github.cli)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
