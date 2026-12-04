@@ -6,6 +6,7 @@ import { UsabilityTag, heldBy, type Hold } from './limits.tsx'
 import { Button, Icon, Input, Tag } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { AnthropicAccounts } from './providers.tsx'
+import { AccessClusters } from './clusters.tsx'
 import { Field, Fields } from './settings-kit.tsx'
 import { errorText, when } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
@@ -264,6 +265,7 @@ export function AccessSettings() {
           {t('accessUnprotected', { providers: unprotected.map(item => item.id).join(t('listSeparator')) })}</p>}
       </>}
     </Section>
+    <AccessClusters signedIn={Boolean(gateway.login)} />
     <Section title={t('accessRolesTitle')}>
       {roles.data ? <dl className="dt-kv dt-access-routes">
         <dt>{t('accessEvalRoute')}</dt><dd>{route(roles.data.blocks.eval.value) ?? t('accessRouteUnset')}</dd>

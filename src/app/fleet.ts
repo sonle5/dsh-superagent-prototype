@@ -120,6 +120,39 @@ const GatewayCredentials = z.object({
   agentLogin: z.string().min(1),
 })
 const GatewayAgentPending = z.object({ status: z.string().min(1) })
+const ClusterState = z.enum(['connected', 'tunnel-down', 'auth-failed', 'minter-expired'])
+const GatewayCluster = z.object({
+  name: z.string().min(1),
+  context: z.string(),
+  namespace: z.string(),
+  chips: z.array(z.string()),
+  state: ClusterState,
+  expiresAt: z.string().nullable(),
+})
+const GatewayClusterList = z.object({ clusters: z.array(GatewayCluster) })
+const GatewayClusterConnected = z.object({
+  name: z.string().min(1),
+  context: z.string(),
+  state: z.union([z.literal('host-key-pending'), ClusterState]),
+  authorizedKey: z.string(),
+  hostKeyFingerprint: z.string().optional(),
+  namespace: z.string().optional(),
+  chips: z.array(z.string()).optional(),
+  expiresAt: z.string().nullable().optional(),
+})
+const GatewayClusterRenewed = z.object({ clusters: z.array(GatewayCluster), renewed: z.array(z.string()) })
+const GatewayClusterRemoved = z.object({ name: z.string().min(1), removed: z.literal(true), authorizedKey: z.string().nullable() })
+/** The Access → Clusters connect form; the minter token only passes through to the gateway. */
+export interface ClusterConnectForm {
+  name: string
+  namespace?: string
+  chips: string[]
+  route: { kind: 'direct' | 'jump'; host: string; user: string; apiHostPort: string }
+  tlsServerName?: string
+  caData: string
+  minterToken: string
+  hostKeyFingerprint?: string
+}
 const RemoteLifecycle = z.object({
   id: z.string().min(1),
   action: z.enum(['start', 'stop', 'restart']),
@@ -817,6 +850,45 @@ export class Fleet {
     } catch (error) {
       throw new FleetControlError(502, `Gateway credential setup failed: ${reason(error)}`)
     }
+  }
+
+  private async gatewayCluster<T>(path: string, schema: z.ZodType<T>, method: string, body?: unknown): Promise<T> {
+    const session = this.authenticatedGatewaySession()
+    try {
+      return await requestJson(gatewayApi(session.url, path), schema, {
+        method,
+        headers: { accept: 'application/json', 'x-orchestrator-request': '1', 'x-dsh-superagent-native': session.token,
+          ...body === undefined ? {} : { 'content-type': 'application/json' } },
+        ...body === undefined ? {} : { body: JSON.stringify(body) },
+      })
+    } catch (error) {
+      throw new FleetControlError(502, `Cluster request failed: ${reason(error)}`)
+    }
+  }
+
+  /** The person's connected clusters as the gateway's index lists them; no cluster is contacted. */
+  listGatewayClusters(id: string): Promise<z.infer<typeof GatewayClusterList>> {
+    return this.gatewayCluster(`deployment/${id}/clusters`, GatewayClusterList, 'GET')
+  }
+
+  /**
+   * Connect a cluster, or confirm its host key and finish connecting it.
+   * @returns `host-key-pending` with the fingerprint to confirm until `form.hostKeyFingerprint` is sent.
+   */
+  connectGatewayCluster(id: string, form: ClusterConnectForm): Promise<z.infer<typeof GatewayClusterConnected>> {
+    return this.gatewayCluster(`deployment/${id}/clusters`, GatewayClusterConnected, 'POST', form)
+  }
+
+  gatewayClusterStatus(id: string, name: string): Promise<z.infer<typeof GatewayCluster>> {
+    return this.gatewayCluster(`deployment/${id}/clusters/${name}/status`, GatewayCluster, 'GET')
+  }
+
+  renewGatewayCluster(id: string, name: string): Promise<z.infer<typeof GatewayClusterRenewed>> {
+    return this.gatewayCluster(`deployment/${id}/clusters/${name}/renew`, GatewayClusterRenewed, 'POST')
+  }
+
+  removeGatewayCluster(id: string, name: string): Promise<z.infer<typeof GatewayClusterRemoved>> {
+    return this.gatewayCluster(`deployment/${id}/clusters/${name}`, GatewayClusterRemoved, 'DELETE')
   }
 
   /**

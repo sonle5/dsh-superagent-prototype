@@ -182,3 +182,35 @@ it('removes one Anthropic account from the pool only after confirmation', async 
     path: 'gateway/model-proxy/claude/accounts/nexus13-legacy.json' }))
   expect(all('.dt-access-accounts li').map(item => item.querySelector('span')?.textContent)).toEqual(['alice@example.com'])
 })
+
+it('connects a cluster after the host key is confirmed and never redisplays the minter token', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  accessPage()
+  await mount()
+  expect(text()).toContain(zh.accessClustersNone)
+  await type(field<HTMLInputElement>(zh.accessClustersName), 'mi355x-a')
+  await type(field<HTMLInputElement>(zh.accessClustersHost), 'bastion.example.com')
+  await type(field<HTMLInputElement>(zh.accessClustersUser), 'ops')
+  await type(field<HTMLInputElement>(zh.accessClustersApi), '10.0.0.10:6443')
+  await type(field<HTMLTextAreaElement>(zh.accessClustersCa), 'Q0E=\n')
+  await type(field<HTMLInputElement>(zh.accessClustersMinter), 'minter-token-fixture-0123456789')
+  await click(zh.accessClustersConnect)
+  // The first submit only scans the host key: the person adds the key line on the far end and confirms the fingerprint.
+  expect(server.clusterForms).toEqual([expect.not.objectContaining({ hostKeyFingerprint: expect.anything() })])
+  expect(text()).toContain('restrict,port-forwarding ssh-ed25519 AAAAfixture')
+  expect(text()).toContain('SHA256:fixtureFixtureFixtureFixtureFixtureFixture0')
+  await click(zh.accessClustersConfirm)
+  expect(server.clusterForms.at(-1)).toEqual({ name: 'mi355x-a', chips: [], caData: 'Q0E=', minterToken: 'minter-token-fixture-0123456789',
+    route: { kind: 'direct', host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+    hostKeyFingerprint: 'SHA256:fixtureFixtureFixtureFixtureFixtureFixture0' })
+  await settle()
+  const card = all('.dt-access-card').find(item => item.textContent?.includes('mi355x-a'))!
+  expect(card.textContent).toContain('connected')
+  expect(text()).not.toContain('minter-token-fixture')
+
+  await click([...card.querySelectorAll('button')].find(button => button.textContent === zh.accessClustersRemove)!)
+  expect(server.requests.some(request => request.method === 'DELETE' && request.path === 'gateway/deployment/inference-support-loop/clusters/mi355x-a')).toBe(true)
+  expect(text()).toContain(zh.accessClustersDeleteKey)
+})

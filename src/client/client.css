@@ -384,6 +384,7 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-access-accounts li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .dt-access-card p { margin: 0; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
 .dt-access-provider { gap: 14px; padding: 16px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 12px; }
+.dt-access-key { margin: 4px 0 0; padding: 8px 10px; white-space: pre-wrap; word-break: break-all; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 8px; }
 .dt-access-routes { margin: 0; }
 .dt-access-routes dd { color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 @media (max-width: 640px) {

@@ -173,6 +173,9 @@ type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gate
   | 'PUT gateway/model-proxy/provider/:provider'
   | 'POST gateway/person' | 'POST gateway/deployment' | 'POST gateway/deployment/:id/credentials'
   | 'POST gateway/deployment/:id/agent-device' | 'POST gateway/deployment/:id/agent-session'
+  | 'GET gateway/deployment/:id/clusters' | 'POST gateway/deployment/:id/clusters'
+  | 'GET gateway/deployment/:id/clusters/:name/status' | 'POST gateway/deployment/:id/clusters/:name/renew'
+  | 'DELETE gateway/deployment/:id/clusters/:name'
 type FleetRouteKey = 'GET fleet' | 'POST deployments/:id/select' | 'POST fleet/:id/start' | 'POST fleet/:id/stop'
   | 'POST fleet/:id/restart' | 'POST fleet/:id/model-proxy/providers/:provider'
 type ControllerRouteKey = GatewayRouteKey | FleetRouteKey
@@ -182,6 +185,16 @@ type RouteHandler<K extends keyof Api> = (input: Input<K>) => ApiResponse<K> | P
 type Routes = { [K in Exclude<keyof Api, GatewayRouteKey | ProviderRouteKey>]: RouteHandler<K> }
 type ControllerRoutes = { [K in ControllerRouteKey | ProviderRouteKey]: RouteHandler<K> }
 type RouteTable = { [K in keyof Api]?: RouteHandler<K> }
+const ClusterConnectBody = z.object({
+  name: z.string().regex(/^[a-z0-9-]{1,32}$/, 'cluster name'),
+  namespace: z.string().min(1).optional(),
+  chips: z.array(z.string().min(1)).default([]),
+  route: z.object({ kind: z.enum(['direct', 'jump']), host: z.string().min(1), user: z.string().min(1), apiHostPort: z.string().min(1) }),
+  tlsServerName: z.string().min(1).optional(),
+  caData: z.string().min(1),
+  minterToken: z.string().min(1),
+  hostKeyFingerprint: z.string().min(1).optional(),
+})
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
@@ -363,6 +376,13 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
       const request = z.object({ device_code: z.string().min(1) }).parse(await body())
       return fleet.completeAgentDevice(params.id, request.device_code)
     }),
+    // The gateway and its helper validate the form; the panel's minter token goes no further than the gateway request.
+    'GET gateway/deployment/:id/clusters': ({ params }) => gateway(() => fleet.listGatewayClusters(params.id)),
+    'POST gateway/deployment/:id/clusters': async ({ params, body }) => gateway(async () =>
+      fleet.connectGatewayCluster(params.id, ClusterConnectBody.parse(await body()))),
+    'GET gateway/deployment/:id/clusters/:name/status': ({ params }) => gateway(() => fleet.gatewayClusterStatus(params.id, params.name)),
+    'POST gateway/deployment/:id/clusters/:name/renew': ({ params }) => gateway(() => fleet.renewGatewayCluster(params.id, params.name)),
+    'DELETE gateway/deployment/:id/clusters/:name': ({ params }) => gateway(() => fleet.removeGatewayCluster(params.id, params.name)),
     'POST deployments/:id/select': ({ params }) => select(params.id),
     'POST fleet/:id/start': ({ params }) => control(params.id, 'start'),
     'POST fleet/:id/stop': ({ params }) => control(params.id, 'stop'),
