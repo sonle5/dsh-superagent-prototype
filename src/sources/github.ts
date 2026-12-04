@@ -447,7 +447,8 @@ const OpenRequestSchema = IssueSchema.extend({ requested_reviewers: z.array(z.lo
 /**
  * At most once per `sweepSeconds`, takes in the open Issues and PRs assigned to the agent and the open PRs requesting its
  * review, for the switches that are on, so a request GitHub delivered no notification for still arrives. Every request
- * event of each is read; Trigger IDs make repeats duplicates. A failed listing fails the round and is retried next round.
+ * event of each is read; Trigger IDs make repeats duplicates, except that a review request still pending after
+ * the PR's head moved yields a new Trigger, so the agent reviews the new head even when the ticket for the old one ended. A failed listing fails the round and is retried next round.
  */
 async function reconcileRequests(ctx: SourceContext, round: Round): Promise<void> {
   const config = ctx.config<GithubConfig>(SOURCE)

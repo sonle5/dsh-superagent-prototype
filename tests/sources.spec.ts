@@ -951,7 +951,7 @@ describe('github source', () => {
     h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources, github: { enabled: true, config: { reviewRequests: true } } } })
     await requestedPoll()
     const requested = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'review_request')
-    expect(requested).toEqual([expect.objectContaining({ id: key('github-review-request', '9', '3'), addressed: 'mention',
+    expect(requested).toEqual([expect.objectContaining({ id: key('github-review-request', '9', '3', 'abc'), addressed: 'mention',
       actor: { source: 'github', id: 'alice' }, human: true, text: '@alice requested your review of this pull request.\n\nFix the margin\n\nAdds padding',
       meta: { number: 9, isPr: true, prAuthor: 'carol', kind: 'review_request', head: 'abc' } })])
     // An allowed requester asks explicitly.
@@ -1065,6 +1065,17 @@ describe('github source', () => {
     await pollRound(h)
     expect(kinds()).toHaveLength(2)
     expect(await Promise.all(h.receive.mock.results.map(result => result.value))).toEqual(['duplicate', 'duplicate'])
+    // A request still pending after the PR's head moved is a new Trigger for that head, once.
+    const moved = { ...routes, 'pulls/12': { ...openPull(12), head: { sha: 'def', ref: 'fix', repo: { full_name: 'acme/widgets' } } } }
+    for (const expected of ['stored', 'duplicate']) {
+      h.store.set('github-reconcile', '2026-09-01T00:00:00.000Z')
+      h.receive.mockClear()
+      github(h, moved)
+      await pollRound(h)
+      const request = kinds().find(trigger => trigger.meta.kind === 'review_request')!
+      expect(request).toMatchObject({ id: key('github-review-request', '12', '4', 'def'), meta: { head: 'def' } })
+      expect(await h.receive.mock.results[h.receive.mock.calls.findIndex(([trigger]) => trigger === request)]!.value).toBe(expected)
+    }
     h.store.close()
   })
   it('reads a subscribed default-branch CI Thread as no Issue, and keeps no poll error on it', async () => {
