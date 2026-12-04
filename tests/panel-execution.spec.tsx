@@ -251,3 +251,16 @@ it('sends one stop for a double click on Confirm', async () => {
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === remote('tickets/t1/stop'))).toHaveLength(1)
 })
+
+it('shows each held model route on Execution with Resume now, and lifts the holds from there', async () => {
+  server.holds = [{ kind: 'model', key: 'model:one-nexus:dsv41f', label: 'one-nexus / dsv41f', provider: 'one-nexus',
+    model: 'dsv41f', error: '429 model_cooldown: the Claude credential is cooling down', at: '2026-12-02T10:02:00.000Z', probes: 0 }]
+  await mount()
+  await click(zh['tab.execution'])
+  expect(text()).toContain('one-nexus / dsv41f')
+  expect(text()).toContain('429 model_cooldown: the Claude credential is cooling down')
+  await click(zh.limitsResumeNow)
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === remote('limits/resume'))).toMatchObject({ method: 'POST' })
+  expect(text()).not.toContain('429 model_cooldown')
+})

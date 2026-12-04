@@ -166,8 +166,8 @@ With `reviewRequests` or `assignments` on, the GitHub Source also lists, at most
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx, a refused, reset or timed-out connection, or the normalized
-`TIMEOUT`, `TRANSPORT`, `SERVER`, `RATE_LIMIT` or `EMPTY_RESPONSE` code, is tried again first, three times with a growing backoff: a launch
+A passing failure of the model provider or the network, an HTTP 408 or 5xx, a refused, reset or timed-out connection, or the normalized
+`TIMEOUT`, `TRANSPORT`, `SERVER` or `EMPTY_RESPONSE` code, is tried again first, three times with a growing backoff: a launch
 runs again, and a worker whose turn failed is told to go on. A turn that exhausts its output-token ceiling follows the same continuation
 policy, up to the same three retries. A failed prepare command, such as one that ran out of disk space, clears the Ticket directory and runs again after 5 seconds, doubling up to 5 minutes, up to `executor.prepareRetries` times (20 by default, 0 to 100); a run that could not clear the directory is not tried again.
 
@@ -190,6 +190,24 @@ Its tools stay available, so a person can continue in the Session directly.
 
 Apart from those retries, a launch that failed is not tried again on its own. A failed Ticket retains the provider and model route, the failed stage, the Executor
 attempt and the provider retry count, so the panel can distinguish a provider outage from work that needs a different decision.
+
+### Shared limits hold work instead of failing it
+
+A provider cooldown (`429 model_cooldown`) is still held in place where the provider names it, as above, and its route is reported in the holds below. Any other spent shared limit — an HTTP 429, a rate limit or an exhausted quota — does not fail its Ticket. The Executor records a **hold** on the route that failed (provider and model, or the GitHub token), and the Ticket stays open and claimed. A held Executor route keeps launches and Input delivery back, and the worker's turn is cut off without a Report. The silence rule does not count time spent under a hold.
+
+A hard failure of the route itself is held the same way, and is not retried: a model the provider does not serve (`404 model_not_found`, such as `Model 'dsv41f' not found or no router available`) or no healthy worker behind it (`503 no_available_workers`, such as `No available workers (all circuits open or unhealthy)`). Waiting cannot change either, so the route is held until the settings name another one, a probe turn works, or a person resumes it, and no Ticket posts the provider's body per turn. Any other 404, such as a path the agent may not read, keeps its ordinary failure.
+
+A 401, or a credential that cannot be used, is no such limit: waiting does not renew it, so it fails the Ticket and shows on its account as **Failing**. A 429 that names no route keeps the passing retries below, as it had before holds existed.
+
+A hold ends on whichever comes first:
+
+1. **The settings change the route.** A save that switches the deployment's provider or model ends the holds on the old route at once through `Settings`' save listeners. A credential rotated through the provider's own profile is picked up by the next call, whose failure holds the route again.
+2. **A probe turn works.** The held route is probed with one spare turn that runs on it, in a spare probe Session of the deployment's own — never a Ticket's worker Session or a person's main Session, so nothing the probe says reaches them — or in the main Session while that one is idle and runs on the held route. The turn goes out on a backoff of 2 minutes doubling to 15, one spare turn at a time; a stated reset (`Retry-After`, a cooldown, `x-ratelimit-reset`) names one more check at that time and never keeps a hold alive. Only the turn's own end settles the probe: a turn that fails holds the route again with its failure, and a turn DSH never reports the end of settles nothing (`Sessions.probe` rejects with the failure; `LimitHolds.probeEnded` records it).
+3. **A person resumes it.** `POST limits/resume`, or **Resume now** in the panel, lifts every hold.
+
+The `limits` health entry names each held route, its last error, the reset the provider stated and the next check. When a hold ends, the tickets that waited go on by themselves, on whatever route the settings name then.
+
+GitHub follows the same rule for the deployment's own calls. Every response's rate-limit headers and the status of a refused one — a 429, or GitHub's secondary rate limit — update and can hold its token; a 401 is no hold, since waiting does not renew a credential, so it fails the read and shows as **Failing** on the account. A held token is probed on the same backoff with one read of its own, `gh api rate_limit`, which the hold never keeps back: a working answer shows the token's budget again and ends the hold, and a refusal counts as a failed probe. On the reading side: the deployment keeps that budget in the state directory for the GitHub Source's reads, and a token down to the 200 requests kept for queued writes, or held, pauses GitHub reads, which the Source reports as a paused state and ends its round at once without failing it, while comments, reviews and merges still go out. A worker's own `gh` is not wrapped, so what it spends of the token does not reach that budget; linking a token again starts a new one.
 
 A message to people about a failure keeps at most four lines of it: progress lines that commands such as `git checkout` redraw are dropped, and the full text stays in the Ticket's result.
 

@@ -1078,12 +1078,13 @@ it('runs setup again while the Feishu bot check failed, and restores the process
 
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
   expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
@@ -1111,9 +1112,10 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
   await save([])
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -2007,4 +2009,18 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('holds the GitHub token on a 429 or a secondary rate limit, and a 401 is no hold', () => {
+  const response = (headers: Record<string, string | undefined>) =>
+    (runtime as unknown as { githubResponse(headers: Record<string, string | undefined>): void }).githubResponse(headers)
+  const login = runtime.setup.configured() ? runtime.deployment.github.login : 'the agent'
+  // A 401 is no hold — waiting does not renew a credential — so it fails the read and holds nothing.
+  response({ status: '401', message: 'Bad credentials' })
+  expect(runtime.limits.githubHold(login)).toBeUndefined()
+  // A secondary rate limit is no spendable budget and states no end: the token is held, and its probe reads it again.
+  response({ status: '403', message: 'You have exceeded a secondary rate limit' })
+  expect(runtime.limits.githubHold(login)).toMatchObject({ error: expect.stringContaining('secondary rate limit') })
+  expect(runtime.limits.githubWaiting(login)).toBe(true)
+  expect(runtime.health.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining(`github / @${login}`) })
 })

@@ -84,9 +84,13 @@ export class Settings {
   private readonly syncs = new Map<string, HealthEntry>()
   /** Pending exponential-backoff retry timer and last wait duration (ms) per source after a failed sync. */
   private readonly retries = new Map<string, { timer: ReturnType<typeof setTimeout>; wait: number }>()
+  /** Called after each save that changed the settings, with what they are now, such as to end the holds on a route they changed. */
+  private readonly listeners: ((settings: SettingsValue) => void)[] = []
   constructor(private readonly host: SettingsHost) {
     host.lifetime.addEventListener('abort', () => { for (const { timer } of this.retries.values()) clearTimeout(timer) }, { once: true })
   }
+  /** Registers a call to make after each save that changed the settings, with what they are then. */
+  listen(listener: (settings: SettingsValue) => void): void { this.listeners.push(listener) }
   /** Schedule exponential backoff retries (1 minute up to 1 hour) after a failed source sync, or clear pending retries on success. */
   private retrySync(id: string, failed: boolean): void {
     const previous = this.retries.get(id)
@@ -192,6 +196,7 @@ export class Settings {
     if (changed) await this.host.setup.blockCommands(blocked)
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
+    for (const listener of this.listeners) listener(settings)
     if (restarting) this.host.setup.restart()
     else this.host.requestPass()
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }

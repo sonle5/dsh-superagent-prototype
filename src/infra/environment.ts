@@ -241,8 +241,11 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
+  // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+  // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
+  // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
   // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
   await shim('gh', `${withoutShims}\n${refuseOwnApproval(github)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
@@ -250,6 +253,8 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
+  // The moment this token was saved: the budget the Source reads from its responses belongs to this token.
+  await own(join(dir, 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
   await own(workerGitConfig(stateDir), [
     MARKER,
     // Make git refuse to commit without the identity from `agentIdentity` instead of guessing from the operator's OS user.
@@ -260,6 +265,15 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
+}
+
+/**
+ * Writes down the moment the agent's GitHub token was saved, which is when its rate-limit budget started. A token linked
+ * again writes it again, so the budget kept from the previous token's responses is not taken for the new one's.
+ */
+export async function markLinked(stateDir: string): Promise<void> {
+  await mkdir(workerBin(stateDir), { recursive: true })
+  await own(join(workerBin(stateDir), 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
 }
 
 /** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */
