@@ -27,6 +27,12 @@ function formOf(fields: typeof EMPTY, hostKeyFingerprint?: string): ClusterForm 
   }
 }
 
+/** The command that adds the key line on a bastion set up with nexus-compiler's platform/bastion.sh (installed as
+ * nexus-bastion, whose add-key checks the line's shape and appends it once), single-quoted for the shell. */
+function addKeyCommand(host: string, line: string): string {
+  return `printf '%s\\n' '${line.replaceAll("'", "'\\''")}' | ssh root@${host.trim()} nexus-bastion add-key`
+}
+
 export function AccessClusters({ signedIn }: { signedIn: boolean }) {
   const { t, call, deployment, notify } = usePanel()
   const list = usePoll(
@@ -35,8 +41,8 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
   )
   const [fields, setFields] = useState(EMPTY)
   const [pending, setPending] = useState<Connected>()
-  // The key line to add on, or delete from, the far end's authorized_keys after the last connect or remove.
-  const [keyLine, setKeyLine] = useState<{ text: string; line: string }>()
+  // The key line to delete from the far end's authorized_keys after the last remove.
+  const [deleteLine, setDeleteLine] = useState<string>()
   const set = (name: keyof typeof EMPTY) => (event: { target: { value: string } }) =>
     setFields(previous => ({ ...previous, [name]: event.target.value }))
   const connect = useAction(async (event: FormEvent<HTMLFormElement>) => {
@@ -45,7 +51,7 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
     const result = await call('POST gateway/deployment/:id/clusters', { id: deployment.id, body: formOf(fields, pending?.hostKeyFingerprint) })
     if (result.state === 'host-key-pending') {
       setPending(result)
-      setKeyLine({ text: t('accessClustersAddKey'), line: result.authorizedKey })
+      setDeleteLine(undefined)
       return
     }
     setPending(undefined)
@@ -60,7 +66,7 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
   const remove = useAction(async (name: string) => {
     if (!deployment) return
     const removed = await call('DELETE gateway/deployment/:id/clusters/:name', { id: deployment.id, name })
-    setKeyLine(removed.authorizedKey ? { text: t('accessClustersDeleteKey'), line: removed.authorizedKey } : undefined)
+    setDeleteLine(removed.authorizedKey ?? undefined)
     notify(t('accessClustersRemoved', { name }))
   }, { reload: list.reload })
   const busy = connect.busy || renew.busy || remove.busy
@@ -84,9 +90,9 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
           </div>
         </article>)}
       </div>}
-      {keyLine && <div role="status">
-        <p className="dt-hint">{keyLine.text}</p>
-        <pre className="dt-mono dt-access-key">{keyLine.line}</pre>
+      {deleteLine && <div role="status">
+        <p className="dt-hint">{t('accessClustersDeleteKey')}</p>
+        <pre className="dt-mono dt-access-key">{deleteLine}</pre>
       </div>}
       <form className="dt-form dt-access-provider" onSubmit={event => { void connect.run(event) }}>
         <strong>{t('accessClustersConnect')}</strong>
@@ -104,7 +110,15 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
           </Field>
         </Fields>
         {pending ? <>
-          <p className="dt-hint" role="status">{t('accessClustersConfirmKey', { host: fields.host })}</p>
+          <p className="dt-hint" role="status">{t('accessClustersAddKey', { host: fields.host.trim(), user: fields.user.trim() })}</p>
+          <pre className="dt-mono dt-access-key">{addKeyCommand(fields.host, pending.authorizedKey)}</pre>
+          <div className="dt-row-buttons">
+            <Button variant="outline" size="sm" icon={<Icon name="copy" />} onClick={() => {
+              void navigator.clipboard.writeText(addKeyCommand(fields.host, pending.authorizedKey))
+                .then(() => notify(t('copied')), () => notify(t('accessClustersCopyFailed')))
+            }}>{t('accessClustersCopyCommand')}</Button>
+          </div>
+          <p className="dt-hint">{t('accessClustersConfirmKey', { host: fields.host.trim() })}</p>
           <pre className="dt-mono dt-access-key">{pending.hostKeyFingerprint}</pre>
           <div className="dt-row-buttons">
             <Button type="submit" variant="primary" icon={<Icon name="shield" size={14} />} disabled={busy}>
