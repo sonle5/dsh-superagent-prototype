@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
@@ -39,7 +40,7 @@ type Cluster = { name: string; context: string; namespace: string; chips: string
 const cluster = (name: string, chips: string[], state = 'connected', namespace = 'supercompiler'): Cluster =>
   ({ name, context: namespace === 'supercompiler' ? name : `${name}/${namespace}`, namespace, chips, state, expiresAt: '2026-12-05T00:00:00Z' })
 const CLUSTERS = [cluster('mem1', ['mi350x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
-function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS } = {}): { status: number; output: string; log: string; marker: string; recorded: string } {
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS, commitFound = true } = {}): { status: number; output: string; log: string; marker: string; recorded: string; inputs: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
@@ -47,11 +48,12 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
   // The default index and kubeconfig paths, under HOME.
   mkdirSync(join(root, '.kube')); writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify(clusters))
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
-  stub('gh', `cat "${join(root, 'body')}"`)
+  stub('gh', `jq -n --rawfile body "${join(root, 'body')}" '{$body}'`)
   // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref; `fetchError`
-  // fails it for another reason. `rev-parse --verify` resolves the fetched default branch to START_COMMIT.
+  // fails it for another reason. `rev-parse --verify` resolves the fetched start ref: HEAD to START_COMMIT, an Engine commit to itself;
+  // without `commitFound` the fork has no such commit.
   const agentFetch = pushed ? 'true' : `echo "fatal: ${fetchError ?? "couldn't find remote ref refs/heads/agent/tune-1"}" >&2; exit 128`
-  stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"worktree add"*) mkdir -p "${ticket}";; *"rev-parse --verify"*) echo ${START_COMMIT};; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
+  stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"rev-parse --verify"*) s=$(cat "${join(root, 'fetched')}"); [ "$s" = HEAD ] && s=${START_COMMIT}; echo "$s";; *"-start"*) ${commitFound ? 'for a; do s=${a#+}; done; echo "${s%%:*}" >"' + join(root, 'fetched') + '"' : 'echo "fatal: remote error: upload-pack: not our ref" >&2; exit 128'};; *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
   // The pod runs prepare's script on a local session root (setsid only logs); `started` is the start commit an earlier
   // prepare recorded there with its zero.log ('' for an empty record). setsid is stubbed: turn 0 itself never runs.
   const pod = join(root, 'pod')
@@ -60,47 +62,102 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
   stub('setsid', '')
   stub('kubectl', `echo "KUBECONFIG=$KUBECONFIG" >> "${log}"; shift 8; script=$3; shift 5; sh -c "$script" sh "${pod}" "$@"`)
   try {
-    const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin`,
+    const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin:/sbin`,
       HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1', DSH_SUPERAGENT_GITHUB_NUMBER: '7',
       DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' } })
-    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8') }
+    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8'), inputs: existsSync(join(pod, 'inputs.json')) ? readFileSync(join(pod, 'inputs.json'), 'utf8') : '' }
   } catch (error) {
     const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '' }
+    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '', inputs: '' }
   }
 }
-const issue = (budget: string) => `### Launch command or task row\n\ndsv41flash-mi355x\n\n### GPU-hour budget\n\n${budget}\n\n### Start root\n\n`
-  + '/data/sc-run/start/dsv41flash-mi355x-vs-b300\n\n### Hardware\n\nmi355x\n'
+const LAUNCH = 'python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-V4-Flash --tp 4'
+const TRACES = 'https://example.com/agentx/traces.jsonl', TRACES_SHA = 'ab'.repeat(32)
+const traffic = `url: ${TRACES}\nsha256: ${TRACES_SHA}`
+/** An issue as the fork's form (sonle5/sglang#21) renders it, with `fields` replacing or adding a heading's value. */
+const issue = (budget: string, fields: Record<string, string> = {}) => Object.entries({ 'Launch command': LAUNCH, Traffic: traffic,
+  Hardware: 'mi355x', Cluster: '_No response_', 'GPU-hour budget': budget, 'Token budget': 'input 40M / output 2M', 'Engine commit': '_No response_', ...fields })
+  .map(([label, value]) => `### ${label}\n\n${value}\n`).join('\n')
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
 // Each run starts a shell and its stubs, which a loaded test machine can take seconds for.
-it('prepare reads the budget from the issue, creates the Ticket worktree and starts turn 0 with it', { timeout: 30_000 }, () => {
-  const run = runPrepare(issue('2.5'))
+it('prepare reads the issue\'s fields, creates the Ticket worktree and starts turn 0 on the inputs file', { timeout: 30_000 }, () => {
+  const body = issue('2.5')
+  const run = runPrepare(body)
   expect(run.status).toBe(0)
-  expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body --jq .body')
+  expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
   expect(run.log).toMatch(/^KUBECONFIG=\/\S+\/\.kube\/clusters$/m)
-  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 \/data\/sc-run\/start\/dsv41flash-mi355x-vs-b300 2.5 ${START_COMMIT}$`, 'ms'))
-  expect(run.log).toContain('--commit "$4" --task "$2/task.json"')
+  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 2.5 ${START_COMMIT}$`, 'ms'))
+  expect(run.log).toContain('--inputs "$1/inputs.json" --budget-gpu-hours "$2" --commit "$3" ${4:+--lock "$4"}')
+  for (const removed of ['--start-root', '--task', 'task.json']) expect(run.log).not.toContain(removed)
   // Detached in the pod: prepare returns while turn 0 runs on, and the exec ending does not stop it.
   expect(run.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1"')
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
+  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock, token budget or cluster.
+  expect(JSON.parse(run.inputs)).toEqual({ schema: 'nexus-compiler/session-inputs/v1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
+    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', budget_gpu_hours: 2.5, engine_commit: null })
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT,
-    cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x' })
+    cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
-  // #525: with no "Lock" field, turn 0 takes the start root's lock or runs the lock CPU pass itself.
+  // #525: with no "Lock" field, turn 0 takes the session root's lock or runs the lock CPU pass itself.
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
+})
+
+it('prepare builds the issue\'s Engine commit in turn 0 and refuses one that is not 40 hex or not on the fork', { timeout: 30_000 }, () => {
+  const commit = 'c0ffee'.padEnd(40, '1')
+  const run = runPrepare(issue('2.5', { 'Engine commit': commit }), { pushed: false })
+  expect(run.status).toBe(0)
+  expect(run.log).toMatch(new RegExp(String.raw` fetch --no-tags https:\/\/github.com\/sonle5\/sglang.git \+${commit}:refs\/dsh-superagent\/t1-start$`, 'm'))
+  expect(run.log).toContain('rev-parse --verify refs/dsh-superagent/t1-start^{commit}')
+  expect(run.log).toMatch(new RegExp(String.raw`sh \/data\/sc-run\/supercompiler\/tune-1 2.5 ${commit}$`, 'm'))
+  expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${commit}`)
+  expect(JSON.parse(run.inputs).engine_commit).toBe(commit)
+  expect(JSON.parse(run.marker)).toMatchObject({ engine_commit: commit, start_commit: commit })
+  for (const bad of [commit.slice(0, 12), commit.toUpperCase(), `${commit}; id`, 'main']) {
+    const refused = runPrepare(issue('2.5', { 'Engine commit': bad }))
+    expect(refused.status).toBe(1)
+    expect(refused.output).toContain('"Engine commit" must be 40 hex')
+    expect(refused.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  const missing = runPrepare(issue('2.5', { 'Engine commit': commit }), { commitFound: false })
+  expect(missing.status).toBe(1)
+  expect(missing.output).toContain(`no ${commit} on the fork`)
+  expect(missing.log).not.toMatch(/worktree add|^kubectl /m)
+})
+
+it('prepare refuses Traffic unless it is exactly the url and sha256 lines, and a one-line field with more lines', { timeout: 90_000 }, () => {
+  for (const bad of [`url: ${TRACES}`, `sha256: ${TRACES_SHA}\nurl: ${TRACES}`, `url: http://example.com/t.jsonl\nsha256: ${TRACES_SHA}`,
+    `url: ${TRACES}$(id)\nsha256: ${TRACES_SHA}`, `url: ${TRACES}?a=1&b=2\nsha256: ${TRACES_SHA}`, `url: ${TRACES}\nsha256: ${TRACES_SHA.slice(1)}`,
+    `url: ${TRACES}\nsha256: ${TRACES_SHA.toUpperCase()}`, 'url: https://\nsha256: x', '_No response_']) {
+    const run = runPrepare(issue('2.5', { Traffic: bad }))
+    expect(run.status).toBe(1)
+    expect(run.output).toContain('"Traffic" must be url: https://<plain URL>, sha256: <64 hex>')
+    expect(run.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  const third = runPrepare(issue('2.5', { Traffic: `${traffic}\nextra` }))
+  expect(third.output).toContain('"Traffic" has too many lines')
+  for (const [label, value] of [['Hardware', 'mi355x\nmi350x'], ['GPU-hour budget', '2.5\n3'], ['Launch command', `${LAUNCH}\nrm -rf /`]] as const) {
+    const run = runPrepare(issue('2.5', { [label]: value }))
+    expect(run.status).toBe(1)
+    expect(run.output).toContain(`"${label}" has too many lines`)
+    expect(run.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  expect(runPrepare(issue('2.5', { 'Launch command': '_No response_' })).output).toContain('"Launch command" must be given')
+  // Windows line ends and padding around a value are not lines of their own.
+  expect(runPrepare(issue('2.5').replace(/\n/g, '\r\n').replace('mi355x', '  mi355x  ')).status).toBe(0)
 })
 
 it('prepare passes the issue\'s optional lock to turn 0 and refuses one that is not a plain path', { timeout: 30_000 }, () => {
   const lock = '/data/sc-run/locks/dsv41flash/lock.json'
-  const run = runPrepare(`${issue('2.5')}\n### Lock\n\n${lock}\n`)
+  const run = runPrepare(issue('2.5', { Lock: lock }))
   expect(run.status).toBe(0)
-  expect(run.log).toContain('--task "$2/task.json" ${5:+--lock "$5"}')
   expect(run.log).toMatch(new RegExp(String.raw`2.5 ${START_COMMIT} ${lock}$`, 'm'))
-  const bad = runPrepare(`${issue('2.5')}\n### Lock\n\n/data/lock.json; rm -rf /\n`)
+  expect(JSON.parse(run.inputs)).not.toHaveProperty('lock')
+  const bad = runPrepare(issue('2.5', { Lock: '/data/lock.json; rm -rf /' }))
   expect(bad.status).toBe(1)
-  expect(bad.output).toContain('the lock must be a plain path')
+  expect(bad.output).toContain('"Lock" must be a plain path')
   expect(bad.log).not.toMatch(/^(git|kubectl) /m)
 })
 
@@ -117,20 +174,21 @@ it('prepare resumes a Ticket on its pushed branch, starts a new one from the for
   // A network or auth error is not "no branch yet": falling back would reset the agent's branch to main.
   const broken = runPrepare(issue('2.5'), { pushed: false, fetchError: 'unable to access: Could not resolve host' })
   expect(broken.status).toBe(1)
-  expect(broken.output).toContain('fetching the Ticket branch')
+  expect(broken.output).toContain('Ticket branch: fatal: unable to access')
   expect(broken.log).not.toMatch(/worktree add|^kubectl /m)
 })
 
-it('a retried prepare keeps the start commit turn 0 is building when the fork\'s default branch moved', { timeout: 30_000 }, () => {
+it('a retried prepare keeps the start commit and inputs turn 0 is building when the fork\'s default branch moved', { timeout: 30_000 }, () => {
   const earlier = 'a1b2c3d4e5'.padEnd(40, '0')
   const run = runPrepare(issue('2.5'), { pushed: false, started: earlier })
   expect(run.status).toBe(0)
   expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${earlier}`)
   expect(JSON.parse(run.marker).start_commit).toBe(earlier)
-  expect(run.log).not.toMatch(/^setsid /m)
+  // No second turn 0: the pod writes no new inputs.json.
+  expect(run.inputs).toBe('')
   const bad = runPrepare(issue('2.5'), { started: '' })
   expect(bad.status).toBe(1)
-  expect(bad.output).toContain('the pod returned no start commit')
+  expect(bad.output).toContain('pod start commit:')
   expect(bad.log).not.toContain('worktree add')
 })
 
@@ -143,27 +201,27 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('the lines after `error:` are part of it')
   expect(skill).toContain('[--launch "$LAUNCH_JSON" --launch-source "$SOURCE"]')
   for (const removed of ['--ruling', 'wait for a person\'s ruling', 'The restated-launch proposal']) expect(skill).not.toContain(removed)
-  expect(skill).toContain('cb resolve --root "$ROOT" --start-root "$START" --launch')
+  expect(skill).toContain('cb resolve --root "$ROOT" --launch')
   expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
   expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
   // #522: the published launch resolves in its own env and image; #521: derived or absent values are named.
-  for (const read of ['cb resolve --root "$ROOT" --start-root "$START" --published', '`world_size_source`, `attn_dp_source`, `kv_bytes_source`']) expect(skill).toContain(read)
+  for (const read of ['cb resolve --root "$ROOT" --published', '`world_size_source`, `attn_dp_source`, `kv_bytes_source`']) expect(skill).toContain(read)
   for (const removed of ['--image <published image>', "resolves both argvs in the lock's launch environment"]) expect(skill).not.toContain(removed)
   // #525: turn 0 takes its own lock and reports a lock another commit measured; the agent decides whether to re-rank.
-  for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT" --start-root "$START"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
+  for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
   for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
   // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
-  expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
+  expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
-  expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --task "\$START\/task.json"/)
-  for (const refusal of ['--hours is needed', 'rerun zero with --task', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
+  expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
+  for (const refusal of ['--hours is needed', 'rerun zero with --inputs', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
   expect(skill).toContain('promotion')
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
@@ -172,16 +230,16 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
 })
 
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
-  for (const [budget, message] of [['_No response_', 'has no GPU-hour budget'], ['two', 'is not a number'], ['02.5', 'is not a number'], ['0', 'must be above 0']]) {
-    const run = runPrepare(issue(budget!))
+  for (const budget of ['_No response_', 'two', '02.5', '0', '0.0', '-1', '1e3']) {
+    const run = runPrepare(issue(budget))
     expect(run.status).toBe(1)
-    expect(run.output).toContain(message)
+    expect(run.output).toContain('"GPU-hour budget" must be above 0')
     expect(run.log).not.toMatch(/^(git|kubectl) /m)
   }
 })
 
 it('prepare runs on the issue\'s Cluster or the first connected cluster with its Hardware chip, and refuses any other', { timeout: 30_000 }, () => {
-  const hw = (chip: string, name?: string) => `${issue('2.5').replace('### Hardware\n\nmi355x', `### Hardware\n\n${chip}`)}${name ? `\n### Cluster\n\n${name}\n` : ''}`
+  const hw = (chip: string, name?: string) => issue('2.5', { Hardware: chip, ...name ? { Cluster: name } : {} })
   const ran = (run: ReturnType<typeof runPrepare>) => run.status === 0 ? JSON.parse(run.marker).cluster : run.output
   const index = [cluster('down1', ['mi355x'], 'tunnel-down'), cluster('mem1', ['mi350x']), cluster('alpha', ['mi350x', 'mi355x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
   // Index order, skipping a cluster that is not connected.
@@ -191,12 +249,12 @@ it('prepare runs on the issue\'s Cluster or the first connected cluster with its
   expect(ran(named)).toBe('ric1-rd')
   expect(named.log).toMatch(/kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler/)
   for (const [body, message] of [
-    [hw('mi355x', 'down1'), 'the "Cluster" down1 or no connected cluster has the "Hardware" mi355x'],
-    [hw('mi355x', 'mem1'), 'the "Cluster" mem1 or no connected cluster has the "Hardware" mi355x'],
-    [hw('mi300x'), 'no connected cluster has the "Hardware" mi300x; connected: mem1 (mi350x), alpha (mi350x mi355x), ric1-rd (mi355x)'],
-    [hw('MI355X'), '"Hardware" or "Cluster" is not a lowercase name'],
-    [hw('mi355x', `x'").context="other" or ("`), '"Hardware" or "Cluster" is not a lowercase name'],
-    [issue('2.5').replace('### Hardware\n\nmi355x', '### Hardware\n\n_No response_'), 'has no "Hardware" chip'],
+    [hw('mi355x', 'down1'), 'no connected "Cluster" down1 has the "Hardware" mi355x'],
+    [hw('mi355x', 'mem1'), 'no connected "Cluster" mem1 has the "Hardware" mi355x'],
+    [hw('mi300x'), 'no connected "Cluster" has the "Hardware" mi300x; connected: mem1 (mi350x), alpha (mi350x mi355x), ric1-rd (mi355x)'],
+    [hw('MI355X'), '"Hardware" must be a lowercase chip'],
+    [hw('mi355x', `x'").context="other" or ("`), '"Cluster" must be lowercase'],
+    [issue('2.5', { Hardware: '_No response_' }), '"Hardware" must be a lowercase chip'],
   ] as const) {
     const run = runPrepare(body, { clusters: index })
     expect(run.status).toBe(1)

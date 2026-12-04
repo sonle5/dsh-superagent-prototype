@@ -1,6 +1,6 @@
 # onenexus-supercompiler profile
 
-This is the Superagent deployment profile for nexus-compiler's agentic compiler runs. A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the GPU-hour budget and start root from the issue. It creates the Ticket worktree on the fork (from the Ticket's pushed `agent/<ticket name>` branch, otherwise from the fork's default branch) and starts turn 0, `compiler-bench zero`, in the nexus-compiler pod on the fork's default-branch commit. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
+This is the Superagent deployment profile for nexus-compiler's agentic compiler runs. A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The Ticket's prepare command reads the session's inputs from the issue alone (sonle5/nexus-compiler#544). It creates the Ticket worktree on the fork (from the Ticket's pushed `agent/<ticket name>` branch, otherwise from the start commit) and starts turn 0, `compiler-bench zero`, in the nexus-compiler pod on the issue's Engine commit, else the fork's default-branch commit. From there the worker follows the `compiler-bench` skill: it submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
 
 The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero|build|submit|final`, with the kubeconfig `$HOME/.kube/nexus-compiler-agent`. That kubeconfig grants `pods/exec` on `nexus-compiler` and nothing else. No profile file merges anything: the delivery section names no merge CLI, the policy rule forbids merges and auto-merge, and only a person merges on the fork's `main`.
 
@@ -17,11 +17,13 @@ The default rules are replaced by the single `agentic-compiler` rule. Every infe
 
 ## The issue
 
-The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork. `prepare.sh` reads these issue-form headings, using the first non-empty line under each:
+The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork. The issue body is untrusted text. `prepare.sh` reads these issue-form headings; each takes one non-empty line, except Traffic, and a field with more lines is refused:
 
+- `### Launch command`: the baseline's SGLang server command line;
+- `### Traffic`: exactly two lines, `url: https://...` (a plain URL: letters, digits and `.-_~%+=,/` only) and `sha256: <64 lowercase hex>`; turn 0 fetches it and refuses on a sha256 mismatch;
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
-- `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`, or where turn 0 writes the lock it takes;
-- `### Lock` (optional): a built `lock.json` to reuse when the start root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself. The fork's template needs this optional field for issues to name a lock.
+- `### Engine commit` (optional): a 40-hex commit on the fork that turn 0 builds; prepare fetches and verifies it. Empty means the fork's default-branch HEAD;
+- `### Lock` (optional): a built `lock.json` to reuse when the session root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself.
 - `### Hardware`: the chip, lowercase, such as `mi350x` or `mi355x`: the paper's "hardware configuration";
 - `### Cluster` (optional): a cluster name from the index, used only when its state is `connected` and its `chips` list the Hardware chip; otherwise prepare refuses, naming the field.
 
@@ -29,7 +31,7 @@ Without a Cluster, prepare takes the first `connected` entry whose `chips` list 
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
-Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and does not start a second turn 0.
+prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `nexus-compiler/session-inputs/v1`: the issue's repository, number and body sha256, the launch, the traffic, the hardware, the budget and the engine commit or null) and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <start commit> [--lock L]`. Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and inputs.json and does not start a second turn 0. `.compiler-bench.json` also records `engine_commit`.
 
 ## Applying it on `dsh-superagent-cloud`
 
