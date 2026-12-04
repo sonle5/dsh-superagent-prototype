@@ -96,6 +96,8 @@ describe('worker shims', () => {
     expect(await run('-Ro/r', 'issue', 'close', '5', '-c', 'x')).toEqual(['-Ro/r', 'issue', 'close', '5', '-c', marked('x')])
     expect(await run('pr', '-R', 'o/r', 'comment', '7', '--body', 'x')).toEqual(['pr', '-R', 'o/r', 'comment', '7', '--body', marked('x')])
     expect(await run('-R', 'pr', 'pr', 'view', '7', '--body', 'x')).toEqual(['-R', 'pr', 'pr', 'view', '7', '--body', 'x'])
+    expect(await run('-R', 'o/r', 'api', 'repos/o/r/issues/7/comments', '-f', 'body=text')).toEqual(
+      ['-R', 'o/r', 'api', 'repos/o/r/issues/7/comments', '-f', `body=${marked('text')}`])
   })
   it('refuse an approval of a pull request whose head commit the agent account authored or committed', async () => {
     const log = join(dir, 'gh.log')
