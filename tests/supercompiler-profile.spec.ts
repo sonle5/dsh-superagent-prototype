@@ -129,9 +129,10 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('cb build --root "$ROOT"')
   // A failed short baseline leaves turn0.json behind, so failure is read from zero.log alone, and it reruns without a build.
   expect(skill).toContain('zero.log ends in an `error:` message, whether or not turn0.json exists')
-  // #497: the log tail follows the error: line; #498: a ruled launch reruns turn 0 through --launch and --ruling.
+  // #497: the log tail follows the error: line; #536: a restated launch reruns turn 0 through --launch and --launch-source.
   expect(skill).toContain('the lines after `error:` are part of it')
-  expect(skill).toContain('[--launch "$LAUNCH_JSON" --ruling "$RULING_URL"]')
+  expect(skill).toContain('[--launch "$LAUNCH_JSON" --launch-source "$SOURCE"]')
+  for (const removed of ['--ruling', 'wait for a person\'s ruling', 'The restated-launch proposal']) expect(skill).not.toContain(removed)
   expect(skill).toContain('cb resolve --root "$ROOT" --start-root "$START" --launch')
   expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
   expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
@@ -143,8 +144,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
   for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
-  // #498's decision rules: no engine patch, no rerun of a refused launch, a ruling from an allow-listed person only.
-  for (const rule of ['Never patch the engine to accept a removed or renamed flag', 'A rejection with no ruled launch is not a go: report blocked', 'do not rerun it or change it', 'only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
+  // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
+  for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
