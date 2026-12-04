@@ -514,18 +514,20 @@ ExecStart={checkout}/scripts/dsh-superagent status --profile {profile} --url {ur
 """
 
 
-def recover_unit_content(user, checkout, env_path, profile, url, state_dir):
+def recover_unit_content(user, checkout, env_path, profile, url, state_dir, unit_name):
+    # The check runs as the person; only the fixed restart runs privileged (`+`), so the service starts in its own
+    # unit's cgroup and the person needs no permission to manage units.
     return f"""[Unit]
 Description=DeepSeek Harness Superagent automatic recovery for {profile}
 
 [Service]
 Type=oneshot
-KillMode=process
 User={user}
 Group={user}
 EnvironmentFile={env_path}
 WorkingDirectory={checkout}
-ExecStart={checkout}/scripts/dsh-superagent-recover --profile {profile} --url {url} --state-dir {state_dir}
+ExecCondition={checkout}/scripts/dsh-superagent-recover --profile {profile} --url {url} --state-dir {state_dir}
+ExecStart=+systemctl restart {unit_name}
 """
 
 
@@ -1920,7 +1922,9 @@ def deployment(request, dry):
     write(health_unit_path,
           health_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name, recover_unit_name),
           mode=0o644)
-    write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir), mode=0o644)
+    # `unit_name` last and explicit: the recovery unit restarts exactly this unit, so a caller that reorders the
+    # arguments would silently point it at a different deployment.
+    write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name), mode=0o644)
     write(health_timer_path, timer_unit_content(health_unit_name), mode=0o644)
     write(tmpfiles_path, tmpfiles_content(state_dir), mode=0o644)
     run_checked(["systemctl", "daemon-reload"])

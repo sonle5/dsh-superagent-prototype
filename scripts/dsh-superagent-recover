@@ -1,18 +1,26 @@
 #!/bin/sh
-# Restart only for the service script's recoverable status code. Codes 2 and 3 need a person,
-# and the health unit already records that failure; this recovery unit did its job by declining
-# to restart, so exit successfully instead of remaining failed in systemd.
+# Decide whether the recovery unit restarts the deployment; it runs as the unit's ExecCondition.
+# Exit 0 only for the service script's recoverable status code without an intentional stop; systemd
+# then restarts the deployment unit, so the service starts in that unit's cgroup. Exit 1 skips the
+# restart without failing the unit: codes 2 and 3 need a person, and the health unit already records
+# that failure; an intentional stop stays stopped; a status that printed no state (such as another
+# control operation holding the lock) decides nothing.
 set -u
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 set +e
-"$SCRIPT_DIR/dsh-superagent" status "$@"
+output=$("$SCRIPT_DIR/dsh-superagent" status "$@")
 code=$?
 set -e
+printf '%s\n' "$output"
 if [ "$code" -eq 1 ]; then
-  exec "$SCRIPT_DIR/dsh-superagent" restart --respect-stop "$@"
+  case "$output" in
+    *'"manually_stopped": false'*) exit 0 ;;
+    *'"manually_stopped": true'*) echo "Intentional stop is active; automatic recovery skipped." >&2 ;;
+    *) echo "Automatic recovery skipped: status reported no service state." >&2 ;;
+  esac
+  exit 1
 fi
 if [ "$code" -eq 2 ] || [ "$code" -eq 3 ]; then
   echo "Automatic recovery skipped: the service needs operator action." >&2
-  exit 0
 fi
-exit "$code"
+exit 1
