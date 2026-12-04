@@ -1479,9 +1479,12 @@ CLUSTER_INFO_PATH = "/api/v1/namespaces/kube-public/configmaps/cluster-info"
 
 
 def cluster_info_ca(raw):
-    """The CA in a cluster-info ConfigMap body."""
+    """The CA in a cluster-info ConfigMap body, in both forms Kubernetes writes: the kubeconfig, and ca.crt."""
     try:
-        kubeconfig = yaml.safe_load(json.loads(raw)["data"]["kubeconfig"])
+        data = json.loads(raw)["data"]
+        if data.get("ca.crt"):
+            return cluster_ca(base64.b64encode(data["ca.crt"].encode()).decode())
+        kubeconfig = yaml.safe_load(data["kubeconfig"])
         return cluster_ca(kubeconfig["clusters"][0]["cluster"]["certificate-authority-data"])
     except (ValueError, KeyError, IndexError, TypeError, yaml.YAMLError) as error:
         raise OnboardingError("cluster-info has no CA") from error
@@ -1497,10 +1500,11 @@ def discover_cluster_ca(settings):
     try:
         connection.request("GET", CLUSTER_INFO_PATH, headers={"accept": "application/json"})
         response = connection.getresponse()
-        raw = response.read(MAX_OUTPUT)
-        if response.status != 200:
+        body = response.read(MAX_OUTPUT)
+        # A decoded body over the cap is truncated, and its CA with it.
+        if response.status != 200 or response.length:
             return False
-        settings["caData"] = cluster_info_ca(raw)
+        settings["caData"] = cluster_info_ca(body)
     except (OSError, http.client.HTTPException, OnboardingError):
         return False
     finally:

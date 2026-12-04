@@ -781,7 +781,8 @@ it('defaults the TLS server name to the API host', () => {
 })
 
 it('finds the key line address and the cluster CA without asking the person', () => {
-  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: ${caData}\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
+  // The kubeconfig as kubeadm writes it: quoted, so a base64 line over 76 columns is not folded.
+  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: "${caData}"\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
   const output = execFileSync('python3', ['-c', [
     'import json, runpy, sys',
     `module = runpy.run_path(${JSON.stringify(script)})`,
@@ -798,4 +799,60 @@ it('finds the key line address and the cluster CA without asking the person', ()
   const result = JSON.parse(output) as Record<string, string | null>
   expect(result).toMatchObject({ caData: null, detected: '127.0.0.1', override: '203.0.113.7', discovered: caData })
   expect(result.kubeconfig).not.toContain('certificate-authority-data')
+})
+
+it('reads the cluster CA from cluster-info whether it carries a kubeconfig or ca.crt', () => {
+  const caPem = Buffer.from(caData, 'base64').toString()
+  const kubeconfig = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: ${caData}\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
+  // ca.crt with a kubeconfig that Kubernetes did not publish: the PEM is what counts.
+  const caCrt = JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', data: { 'ca.crt': caPem, kubeconfig: 'clusters: []\n' } })
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'sys.stdout.write(json.dumps({',
+    `  'kubeconfig': module['cluster_info_ca'](${JSON.stringify(kubeconfig)}),`,
+    `  'caCrt': module['cluster_info_ca'](${JSON.stringify(caCrt)}),`,
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual({ kubeconfig: caData, caCrt: caData })
+})
+
+it('discovers the cluster CA through the tunnel, and refuses a body over the cap', () => {
+  const certs = mkdtempSync(join(tmpdir(), 'dsh-cluster-certs-'))
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(certs, 'key.pem'),
+    '-out', join(certs, 'cert.pem'), '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+  { stdio: 'ignore' })
+  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: "${caData}"\n` } })
+  // Two listeners: the first answers cluster-info, the second a body over the helper's cap.
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, socket, ssl, sys, threading',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `cluster_info = ${JSON.stringify(clusterInfo)}`,
+    'context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)',
+    `context.load_cert_chain(${JSON.stringify(join(certs, 'cert.pem'))}, ${JSON.stringify(join(certs, 'key.pem'))})`,
+    'def listen(body):',
+    "    listener = socket.create_server(('127.0.0.1', 0))",
+    '    def serve():',
+    '        while True:',
+    '            connection, _address = listener.accept()',
+    '            def answer(connection=connection):',
+    '                try:',
+    '                    stream = context.wrap_socket(connection, server_side=True)',
+    '                    request = stream.makefile("rb")',
+    '                    request.readline()',
+    "                    stream.sendall(b'HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: %d\\r\\n\\r\\n' % len(body) + body)",
+    '                    stream.close()',
+    '                except OSError:',
+    '                    pass',
+    '            threading.Thread(target=answer, daemon=True).start()',
+    '    threading.Thread(target=serve, daemon=True).start()',
+    '    return listener.getsockname()[1]',
+    "reachable, oversized = listen(cluster_info.encode()), listen((cluster_info + ' ' * (70 * 1024)).encode())",
+    'results = []',
+    'for port in (reachable, oversized):',
+    "    settings = {'port': port, 'caData': None}",
+    "    results.append([module['discover_cluster_ca'](settings), settings['caData']])",
+    'sys.stdout.write(json.dumps(results))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual([[true, caData], [false, null]])
 })
