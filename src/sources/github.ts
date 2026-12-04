@@ -34,6 +34,13 @@ const GithubConfigSchema = GithubAccountsSchema.extend({ pollSeconds: z.number()
   staleDraftSeconds: z.number().int().min(0).max(604800).default(3600), approvedSeconds: z.number().int().min(0).max(604800).default(3600),
   reviewGates: z.array(z.object({ name: z.string().min(1) }).strict()).default([]) }).strict()
 export type GithubConfig = z.infer<typeof GithubConfigSchema>
+/**
+ * Names of the check runs and commit statuses that wait for review approval.
+ * @param stored - The GitHub Source's stored configuration, if any.
+ * @returns The configured review gate names.
+ */
+export const reviewGateNames = (stored: Record<string, unknown> | undefined): string[] =>
+  GithubConfigSchema.shape.reviewGates.parse(stored?.reviewGates).map(gate => gate.name)
 const OBSERVED = { issues: 'observeIssues', pulls: 'observePulls', comments: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
 function scopeOf(meta: Record<string, unknown>): Scope | undefined {

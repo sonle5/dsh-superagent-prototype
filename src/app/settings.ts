@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
 import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
+import { reviewGateNames } from '../sources/github.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -68,7 +69,7 @@ export interface SettingsHost {
   /** Source host passed to source kinds' policy syncs and label refreshes. */
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
-  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
+  readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'writeShims' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
 }
@@ -190,10 +191,12 @@ export class Settings {
     })
     if (block === 'eval' || block === 'executor') await sessions.applyRoleModel(block === 'eval' ? 'orchestrator' : 'worker',
       block === 'eval' ? settings.eval.model : settings.executor.model)
-    // Rewrite worker command shims immediately when `blockedCommands` changes.
+    // Rewrite worker command shims immediately when `blockedCommands` or the GitHub review gates change.
     const blocked = settings.executor.blockedCommands
+    const gates = reviewGateNames(settings.sources.github?.config)
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
-    if (changed) await this.host.setup.blockCommands(blocked)
+      || JSON.stringify(gates) !== JSON.stringify(reviewGateNames(old.sources.github?.config))
+    if (changed) await this.host.setup.writeShims(blocked, gates)
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     for (const listener of this.listeners) listener(settings)
