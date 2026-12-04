@@ -148,11 +148,15 @@ export function fallbackResultText(result: Pick<ResultSettlement, 'state' | 'sum
   const lead = result.state === 'ready' ? 'Completed.'
     : result.state === 'blocked' ? 'Needs attention:'
       : result.state === 'failed' ? 'Could not complete:' : 'Work stopped:'
+  return `${lead} ${boundedResultText(result, source, lead)}`
+}
+/**
+ * A settlement's own words, shortened to fit the lead it goes out with and, on Feishu, the IM limit the chat enforces: an
+ * over-long summary is truncated there, never refused, or the settlement would be retried without end.
+ */
+export function boundedResultText(result: Pick<ResultSettlement, 'state' | 'summary'>, source: string | undefined, lead = ''): string {
   const text = result.state === 'failed' ? briefFailure(result.summary) : result.summary
-  const summary = source === 'feishu'
-    ? fitWords(text, Math.max(1, IM_WORDS - wordCount(lead)))
-    : text
-  return `${lead} ${summary}`
+  return source === 'feishu' ? fitWords(text, Math.max(1, IM_WORDS - wordCount(lead))) : text
 }
 /**
  * Converts a worker report recorded on `ticket` into a main-Session relay: a question for a person produces a

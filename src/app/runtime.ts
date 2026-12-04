@@ -33,7 +33,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { eventNotice, fallbackResultText, followupNotice } from './notices.ts'
+import { boundedResultText, eventNotice, fallbackResultText, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
@@ -182,8 +182,9 @@ export class Runtime extends Service implements SourceHost {
         const latest = ticket ? latestAssignment(ticket)?.report : undefined
         if (!ticket || !latest || latest.at !== result.reportAt) return
         if (store.replyStatus(resultReplyId(ticket.id, { at: result.reportAt, state: result.state, summary: result.summary }))) return
-        // A turn's own words go out as they are; only a worker's report takes a lead its state gives, such as "Completed.".
-        const text = result.state === 'waiting' ? result.summary : fallbackResultText(result, store.triggers.get(ticket.origin.triggerId)?.channel?.source)
+        // A turn's own words go out as they are, bounded like any result; only a worker's report takes a lead its state gives.
+        const source = store.triggers.get(ticket.origin.triggerId)?.channel?.source
+        const text = result.state === 'waiting' ? boundedResultText(result, source) : fallbackResultText(result, source)
         engine.reply({ purpose: 'result', ticketId: ticket.id, text })
         await outbox.sent()
       }, { retry: [2_000, 60_000], quiet: true })
