@@ -1189,8 +1189,10 @@ describe('a spent shared limit', () => {
     await h.runtime.settings.save('executor', { ...h.runtime.store.settings().executor, model: { provider: 'claude', model: 'claude-opus-5-5' } },
       h.runtime.store.blockRevision('executor'), 'panel')
     expect(h.runtime.limits.list()).toEqual([])
-    // The worker goes on by itself, with the last message that was kept for it, without a manual retry.
-    expect(h.runtime.effects.pending('delivery', one.ticket.id) || h.runtime.effects.pending('launch')).toBe(true)
+    // The worker goes on by itself in a new turn, without a manual retry, though the cut-off turn left no Input undelivered.
+    await vi.waitFor(() => expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === one.sessionId
+      && call.text.includes('the model route it waited for works again'))).toBe(true))
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
     await h.runtime.idle()
     const assignments = h.runtime.store.tickets.get(one.ticket.id)!.assignments
     expect(assignments.at(-1)).toMatchObject({ id: assignment.id })
@@ -1245,5 +1247,9 @@ describe('a spent shared limit', () => {
     expect(resumed).toMatchObject({ resumed: 1, tickets: [one.ticket.id] })
     expect(h.runtime.limits.list()).toEqual([])
     expect(h.runtime.limits.executorWaiting()).toBe(false)
+    // The held worker starts a new turn of its own.
+    await vi.waitFor(() => expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === one.sessionId
+      && call.text.includes('the model route it waited for works again'))).toBe(true))
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
   })
 })

@@ -211,6 +211,8 @@ const RESUMED = 'This ticket ended earlier and the message that follows, on its 
 const RETRIED = 'A person retried this ticket. Continue the assignment from the current worktree, git history and PR state.'
 const RETRY_STEP = 'Your last turn stopped when the model provider was cooling down; it is ready again. Continue the assignment from where you '
   + 'stopped, without repeating work you already did.'
+const HOLD_ENDED = 'Your last turn stopped when its model route hit a spent shared limit; the model route it waited for works again. '
+  + 'Continue the assignment from where you stopped, without repeating work you already did.'
 /** Formats a policy-change input for the worker; inputs recorded before `effect` existed fall back to a general notice. */
 function policyMessage(effect?: PolicyEffect): string {
   if (!effect) return 'Policy change: the access or admission rules changed. Check that the remaining work stays within the assignment.'
@@ -860,7 +862,9 @@ export class DshExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId), latest = ticket && liveTicket(ticket) ? latestAssignment(ticket) : undefined
     if (!ticket || !latest) return
     if (latest.state === 'pending') this.start(ticket, latest)
-    else this.deliver(ticket, latest)
+    else if (ticket.undelivered.length) this.deliver(ticket, latest)
+    // A cut-off turn with nothing waiting to go in has no delivery to wake its worker: the worker is told to go on.
+    else this.wakeLater(ticketId, latest.id, `hold:${latest.id}:${new Date().toISOString()}`, HOLD_ENDED, 0)
   }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {
