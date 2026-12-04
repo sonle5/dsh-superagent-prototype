@@ -5,6 +5,7 @@ import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type De
 import { agentIdentity, agentVariables, applyEnvironment, markLinked, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
+import { reviewGateNames } from '../sources/github.ts'
 
 export interface SetupHost {
   readonly context: Context
@@ -64,8 +65,13 @@ export class Setup {
       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
-  async blockCommands(blocked: readonly string[]): Promise<void> {
-    if (this.resolved) await writeEnvironment(this.resolved, blocked)
+  /**
+   * Rewrites the worker command shims for these blocked commands and review gates, when the deployment is resolved.
+   * @param blocked - Command names that fail in worker shells.
+   * @param gates - Names of the checks that wait for review approval.
+   */
+  async writeShims(blocked: readonly string[], gates: readonly string[]): Promise<void> {
+    if (this.resolved) await writeEnvironment(this.resolved, blocked, gates)
   }
   restore(): void { this.restoreEnvironment?.(); this.restoreEnvironment = undefined }
   /** Probes CLIs the way worker shells run them, using `stateDir` as `cwd` since it exists even before the repository clone is valid. */
@@ -88,7 +94,7 @@ export class Setup {
       if (error instanceof SetupError) throw error
       throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
     }
-    await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
+    await writeEnvironment(resolved, settings.executor.blockedCommands, reviewGateNames(settings.sources.github?.config)).catch(machineProblem)
     // A token whose moment is not known was saved before this was recorded: from here on, its budget starts with its responses.
     if (resolved.github.linked === undefined) await markLinked(machine.stateDir).catch(machineProblem)
     this.restoreEnvironment = applyEnvironment({ ...this.variables, ...agentIdentity(resolved.github) }, machine.stateDir, this.path)

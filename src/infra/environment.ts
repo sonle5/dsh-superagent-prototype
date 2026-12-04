@@ -163,18 +163,20 @@ const markWrites = [
 
 /**
  * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
- * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
- * The command also stops when the head commit cannot be read. A login GitHub could not link to the commit reads as `null`
- * and matches no account, so such a head is not refused.
+ * request's head commit, or when a head-commit check run or commit status other than a review gate failed or still runs,
+ * read with the agent's CLI, so a reviewer cannot approve its own commit or a head whose checks are not green.
+ * Review gates are exempt because they wait for this approval. The command also stops when the head commit or its checks
+ * cannot be read. A login GitHub could not link to the commit reads as `null` and matches no account, so such a head is not refused.
  *
  * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
  * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let an
  * approval written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or
  * body that happens to read `pr` or `review` cannot pose as the subcommand.
  * @param github - The agent's CLI and login.
+ * @param gates - Names of the check runs and commit statuses that wait for review approval.
  * @returns The shell lines.
  */
-function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>): string {
+function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
   return [
     // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
     // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
@@ -206,16 +208,34 @@ function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>):
     `  if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
     `    echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
     '  fi',
+    `  runs=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
+    `  statuses=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) || {`,
+    `    echo 'gh: could not read the checks of the head commit, so the approval was not sent.' >&2; exit 1; }`,
+    `  open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
+    '  if [ -n "$open" ]; then',
+    `    echo "gh: the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish." >&2; exit 1`,
+    '  fi',
     'fi',
   ].join('\n')
 }
+
+/** jq filter naming each head-commit check run that has not completed with a passing conclusion. */
+const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not)) | .name'
+/** jq filter naming each head-commit status context that is not `success`. */
+const OPEN_STATUSES = '.statuses[] | select(.state != "success") | .context'
 
 /**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
  * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
+ * @param deployment - The state directory, repository and agent CLIs.
+ * @param blockedCommands - Command names that fail in worker shells.
+ * @param reviewGates - Names of the check runs and commit statuses that wait for review approval, which the `gh` shim
+ * does not count against an approval.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
+export async function writeEnvironment(
+  deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[], reviewGates: readonly string[],
+): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
@@ -247,7 +267,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
   // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
   // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
-  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))

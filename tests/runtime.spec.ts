@@ -1123,6 +1123,16 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   expect(restarts).not.toHaveBeenCalled()
 })
 
+it('rewrites the `gh` shim when the GitHub review gates change, without a restart', async () => {
+  const shim = join(directory, 'worker-bin', 'gh')
+  const github = runtime.store.settings().sources.github!
+  expect(readFileSync(shim, 'utf8')).not.toContain('weighted approval decision')
+  expect(await runtime.settings.save('source:github', { ...github, config: { ...github.config, reviewGates: [{ name: 'weighted approval decision' }] } },
+    runtime.store.blockRevision('source:github'), 'panel')).toMatchObject({ saved: true, restarting: false })
+  expect(readFileSync(shim, 'utf8')).toContain(`-e 'weighted approval decision'`)
+  expect(restarts).not.toHaveBeenCalled()
+})
+
 it('tells both roles the execution environment through a generated prompt section, and each worker its own ticket\'s', async () => {
   const preview = runtime.prompts.preview(runtime.prompts.current().config)
   const section = preview.parts.worker.at(-1)!

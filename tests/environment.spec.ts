@@ -16,8 +16,19 @@ vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
-/** Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins and echoes every other call. */
-const headOf = (author: string, committer: string): string => `case "$*" in\n  "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;\n  "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;\n  *) for arg; do printf "%s|" "$arg"; done;;\nesac`
+type CheckRun = { name: string; status: string; conclusion: string | null }
+type CommitStatus = { context: string; state: string }
+/**
+ * Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins, check runs and commit
+ * statuses, applying the shim's own `--jq` filter to them, and echoes every other call.
+ */
+const headOf = (author: string, committer: string, runs: CheckRun[] = [], statuses: CommitStatus[] = []): string => `case "$*" in
+  "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;
+  "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;
+  "api repos/o/r/commits/abc123/check-runs --paginate --jq "*) shift 4; echo '${JSON.stringify({ check_runs: runs })}' | jq -r "$1";;
+  "api repos/o/r/commits/abc123/status --paginate --jq "*) shift 4; echo '${JSON.stringify({ statuses })}' | jq -r "$1";;
+  *) for arg; do printf "%s|" "$arg"; done;;
+esac`
 /** Worker shell environment after DSH strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
@@ -28,7 +39,7 @@ describe('worker shims', () => {
   it('run a wrapper that calls `gh` by name without reaching the shim again, and keep the caller\'s other PATH entries', async () => {
     program(join(dir, 'real', 'gh'), 'echo "{\\"login\\":\\"agent-bot\\",\\"config\\":\\"$GH_CONFIG_DIR\\",\\"path\\":\\"$PATH\\"}"')
     const wrapper = program(join(dir, 'gh-agent'), `GH_CONFIG_DIR=${dir}/agent-config exec gh "$@"`)
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [], [])
     const bin = workerBin(dir)
     const path = [bin, join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':')
     const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: path }, timeout: 10_000 })
@@ -37,7 +48,7 @@ describe('worker shims', () => {
   it('strip the shim directory from PATH under another spelling, and fail instead of running again when PATH still reaches it', async () => {
     program(join(dir, 'real', 'gh'), 'echo real')
     const wrapper = program(join(dir, 'gh-agent'), 'exec gh "$@"')
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [], [])
     const bin = workerBin(dir)
     symlinkSync(bin, join(dir, 'bin-link'))
     for (const spelling of [`${bin}/`, join(dir, 'bin-link')]) {
@@ -50,7 +61,7 @@ describe('worker shims', () => {
       .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('reached itself again') })
   })
   it('make `lark-cli` fail without a Feishu bot and each blocked command fail with the agent\'s login', async () => {
-    await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), ['personal-gh'])
+    await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), ['personal-gh'], [])
     const bin = workerBin(dir)
     await expect(exec(join(bin, 'lark-cli'), ['im', '+chat-list'])).rejects.toMatchObject({ code: 1, stderr: 'lark-cli is unavailable: this installation has no Feishu bot.\n' })
     await expect(exec(join(bin, 'personal-gh'), [])).rejects.toMatchObject({ code: 1, stderr: 'personal-gh is blocked in this installation; use gh, which acts as agent-bot.\n' })
@@ -58,14 +69,14 @@ describe('worker shims', () => {
   it('keep `gh` and `lark-cli` working, and shim no `git`, when the blocked commands name the commands workers need', async () => {
     const gh = program(join(dir, 'gh-agent'), 'echo gh "$@"'), lark = program(join(dir, 'lark-bot'), 'echo lark "$@"')
     const base = testDeployment()
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...base.github, cli: gh }, feishu: { ...base.feishu!, cli: lark } }), ['gh', 'git', 'lark-cli'])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...base.github, cli: gh }, feishu: { ...base.feishu!, cli: lark } }), ['gh', 'git', 'lark-cli'], [])
     const bin = workerBin(dir)
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
     expect(readdirSync(bin)).not.toContain('git')
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
     const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     const run = async (...args: string[]) => (await exec(join(workerBin(dir), 'gh'), args)).stdout.split('|').slice(0, -1)
     const marked = (body: string) => body ? `${body}\n\n${WORKER_MARKER}` : WORKER_MARKER
     writeFileSync(join(dir, 'body.md'), 'From a file\n')
@@ -95,7 +106,7 @@ describe('worker shims', () => {
     const shim = join(workerBin(dir), 'gh')
     const setup = async (author: string, committer: string) => {
       const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, committer)}`)
-      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     }
     for (const [author, committer] of [['agent-bot', 'web-flow'], ['alice', 'Agent-Bot']] as const) {
       await setup(author, committer)
@@ -122,26 +133,53 @@ describe('worker shims', () => {
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
     const broken = program(join(dir, 'gh-agent'), 'case "$1 $2" in "pr view") exit 1;; esac\nfor arg; do printf "%s|" "$arg"; done')
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [], [])
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
+  })
+  it('refuse an approval while a head-commit check that is no review gate fails or still runs', async () => {
+    const shim = join(workerBin(dir), 'gh')
+    const gates = ['weighted approval decision', 'weighted approval']
+    const setup = async (runs: CheckRun[], statuses: CommitStatus[], body?: string) => {
+      const gh = program(join(dir, 'gh-agent'), body ?? headOf('alice', 'web-flow', runs, statuses))
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], gates)
+    }
+    const green: CheckRun = { name: 'test', status: 'completed', conclusion: 'success' }
+    const refusals: [CheckRun[], CommitStatus[], string][] = [
+      [[green, { name: 'build', status: 'completed', conclusion: 'failure' }], [], 'build'],
+      [[green, { name: 'e2e', status: 'in_progress', conclusion: null }], [], 'e2e'],
+      [[green], [{ context: 'ci/lint', state: 'pending' }], 'ci/lint'],
+      [[green, { name: 'lint', status: 'completed', conclusion: 'action_required' }], [], 'lint'],
+    ]
+    for (const [runs, statuses, name] of refusals) {
+      await setup(runs, statuses)
+      await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining(name) })
+      // Requesting changes stays possible while checks are red, since that is how the reviewer reports them.
+      expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
+    }
+    // The review gates wait for this approval, so their own pending state must not block it.
+    await setup([green, { name: 'skip', status: 'completed', conclusion: 'skipped' }, { name: 'weighted approval decision', status: 'in_progress', conclusion: null }],
+      [{ context: 'weighted approval', state: 'pending' }, { context: 'ci/lint', state: 'success' }])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    await setup([], [], `case "$*" in *check-runs*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
   it('read the head commit of an approval through a wrapper that calls `gh` by name once, and refuse the approval when the wrapper reaches the shim again', async () => {
     const log = join(dir, 'gh.log')
     program(join(dir, 'real', 'gh'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow')}`)
     const wrapper = program(join(dir, 'gh-agent'), `echo wrapper >> ${log}\nexec gh "$@"`)
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [], [])
     const bin = workerBin(dir)
     const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
     expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
-    // Each of the two lookups and the review runs the wrapper once; none passes through the shim again.
-    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(3)
+    // Each of the four lookups and the review runs the wrapper once; none passes through the shim again.
+    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(5)
     program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
     await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
       .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
   it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
-    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
-    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     const shim = join(workerBin(dir), 'gh')
     // `--body-file` and `-F body=@file` read the file, and a file that holds only the path is refused as well.
     writeFileSync(join(dir, 'path.md'), '@/tmp/reply.md\n')
@@ -159,26 +197,26 @@ describe('worker shims', () => {
     expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
   })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
-    await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
-    await writeEnvironment(testDeployment({ stateDir: dir }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [])
+    await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
     // `github-linked-at` records when the agent's token was saved, which starts its rate-limit budget.
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
     rmSync(join(workerBin(dir), 'notes'))
     symlinkSync(join(workerBin(dir), 'gh'), join(workerBin(dir), 'link'))
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow('link was not written by dsh-superagent')
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow('link was not written by dsh-superagent')
     rmSync(join(workerBin(dir), 'link'))
     writeFileSync(workerGitConfig(dir), '[user]\n\tname = someone\n')
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by dsh-superagent`)
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by dsh-superagent`)
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toBe('[user]\n\tname = someone\n')
   })
   it('replaces the files it wrote under the project\'s earlier names', async () => {
-    await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli', 'older-cli'])
+    await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli', 'older-cli'], [])
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
     legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
-    await writeEnvironment(testDeployment({ stateDir: dir }), [])
+    await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
   })
@@ -190,7 +228,7 @@ describe('agent git configuration', () => {
     // Operator configuration that rewrites HTTPS to SSH, enables commit signing, and sets a credential helper.
     writeFileSync(join(home, '.gitconfig'), '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n[commit]\n\tgpgsign = true\n[credential]\n\thelper = osxkeychain\n')
     const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: '/opt/agent tools/gh' } })
-    await writeEnvironment(deployment, [])
+    await writeEnvironment(deployment, [], [])
     // Operator identity variables and git's fallback from the OS username must not apply to worker commits.
     const operator = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com' }
     const env = workerEnv({ ...operator, ...agentVariables(dir), ...agentIdentity(deployment.github) })
@@ -220,7 +258,7 @@ it('fails instead of asking the operator\'s askpass helpers when the agent\'s cr
   const askpass = program(join(dir, 'askpass'), `echo asked >> ${log}; echo operator-secret`)
   const agent = program(join(dir, 'real', 'gh'), 'exit 0')
   const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: agent } })
-  await writeEnvironment(deployment, [])
+  await writeEnvironment(deployment, [], [])
   const env = workerEnv({ PATH: process.env.PATH, HOME: dir, GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, ...agentVariables(dir) })
   await exec('git', ['init', '-q', 'repo'], { cwd: dir, env })
   await exec('git', ['-C', 'repo', 'config', 'core.askPass', askpass], { cwd: dir, env })
