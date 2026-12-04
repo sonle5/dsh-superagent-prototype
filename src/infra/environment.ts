@@ -167,15 +167,9 @@ const markWrites = [
  * budget; the worker sees neither those lines nor a repeat of its answer. Other calls run as they are, and the wrapper exits as
  * `gh` did.
  */
-function workerGh(program: string, dir: string): string {
-  // The PATH without the shim directory, which a wrapper script calling `gh` by name must not reach again.
-  const strip = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
-    'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
-  ]
+function workerGh(program: string, withoutShims: string): string {
   // The real CLI, the same at the command's top level and inside the group that reads its answer.
-  const run = (nested: boolean): string => [...strip, `${nested ? ' ' : ''}exec ${shellQuote(program)} "$@"`].join('\n')
+  const run = (nested: boolean): string => `${withoutShims}\n${nested ? ' ' : ''}exec ${shellQuote(program)} "$@"`
   return [
     // A call `gh` reads as `gh api` is wrapped; one with `gh` options before it (`gh -h host api`) is left to `gh` itself.
     'if [ "$1" = api ]; then',
@@ -186,16 +180,21 @@ function workerGh(program: string, dir: string): string {
     '  done',
     '  case " $* " in *" --include "*|*" -i "*) write=1 ;; esac',
     '  if [ -z "$write" ]; then',
-    '    {',
-    indent(run(true)),
-    '    } | while IFS= read -r line; do',
-    '      case "$line" in',
     // The header lines go to the shim's stderr, where the deployment reads them as it reads `gh`'s own.
-    `        x-ratelimit-*|retry-after:*) printf '%s\\n' "$line" >&2 ;;`,
-    `        *) printf '%s\\n' "$line" ;;`,
-    '      esac',
-    '    done',
-    '    exit 0',
+    '    headers() {',
+    '      while IFS= read -r line; do',
+    '        case "$line" in',
+    `          x-ratelimit-*|retry-after:*) printf '%s\\n' "$line" >&2 ;;`,
+    `          *) printf '%s\\n' "$line" ;;`,
+    '        esac',
+    '      done',
+    '    }',
+    // `gh`'s exit status leaves the pipeline on fd 3, since sh has no pipefail; its answer goes out on fd 4.
+    '    exec 4>&1',
+    '    status=$( { { (',
+    indent(run(true)),
+    '    ); echo "$?" >&3; } | headers >&4; } 3>&1 )',
+    '    exit "$status"',
     '  fi',
     'fi',
     run(false),
@@ -238,7 +237,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${workerGh(github.cli, dir)}`)
+  await shim('gh', `${markWrites}\n${workerGh(github.cli, withoutShims)}`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
