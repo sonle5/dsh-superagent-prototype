@@ -199,7 +199,7 @@ elif request['operation'] == 'cluster':
     if action == 'connect':
         # A careless helper echoing the secret: the gateway must still drop it.
         print(json.dumps({**entry, 'authorizedKey': 'restrict ssh-ed25519 AAAAfixture', 'minterToken': request['minterToken'],
-                          'caData': request['caData']}))
+                          'caData': request.get('caData')}))
     elif action == 'status' and 'name' not in request:
         print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}]}))
     elif action == 'status':
@@ -696,7 +696,7 @@ it('routes the person\'s clusters to the helper and never answers with the minte
     .toMatchObject({ status: 201 })
   const minterToken = 'minter-token-fixture-0123456789'
   const form = { name: 'mi355x-a', chips: ['mi355x'], caData: 'Q0E=', minterToken,
-    route: { kind: 'direct', host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' } }
+    route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' } }
   const base = '/gateway/api/deployment/widgets/clusters'
 
   const connected = await gateway.call('POST', base, form, { cookie })

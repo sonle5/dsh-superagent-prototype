@@ -189,9 +189,9 @@ const ClusterConnectBody = z.object({
   name: z.string().regex(/^[a-z0-9-]{1,32}$/, 'cluster name'),
   namespace: z.string().min(1).optional(),
   chips: z.array(z.string().min(1)).default([]),
-  route: z.object({ kind: z.enum(['direct', 'jump']), host: z.string().min(1), user: z.string().min(1), apiHostPort: z.string().min(1) }),
+  route: z.object({ host: z.string().min(1), user: z.string().min(1), apiHostPort: z.string().min(1) }),
   tlsServerName: z.string().min(1).optional(),
-  caData: z.string().min(1),
+  caData: z.string().min(1).optional(),
   minterToken: z.string().min(1),
   hostKeyFingerprint: z.string().min(1).optional(),
 })

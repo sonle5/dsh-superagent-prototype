@@ -194,7 +194,6 @@ it('connects a cluster after the host key is confirmed and never redisplays the 
   await type(field<HTMLInputElement>(zh.accessClustersHost), 'bastion.example.com')
   await type(field<HTMLInputElement>(zh.accessClustersUser), 'ops')
   await type(field<HTMLInputElement>(zh.accessClustersApi), '10.0.0.10:6443')
-  await type(field<HTMLTextAreaElement>(zh.accessClustersCa), 'Q0E=\n')
   await type(field<HTMLInputElement>(zh.accessClustersMinter), 'minter-token-fixture-0123456789')
   await click(zh.accessClustersConnect)
   // The first submit only scans the host key: the person adds the key line on the far end and confirms the fingerprint.
@@ -202,8 +201,8 @@ it('connects a cluster after the host key is confirmed and never redisplays the 
   expect(text()).toContain('restrict,port-forwarding ssh-ed25519 AAAAfixture')
   expect(text()).toContain('SHA256:fixtureFixtureFixtureFixtureFixtureFixture0')
   await click(zh.accessClustersConfirm)
-  expect(server.clusterForms.at(-1)).toEqual({ name: 'mi355x-a', chips: [], caData: 'Q0E=', minterToken: 'minter-token-fixture-0123456789',
-    route: { kind: 'direct', host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+  expect(server.clusterForms.at(-1)).toEqual({ name: 'mi355x-a', chips: [], minterToken: 'minter-token-fixture-0123456789',
+    route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
     hostKeyFingerprint: 'SHA256:fixtureFixtureFixtureFixtureFixtureFixture0' })
   await settle()
   const card = all('.dt-access-card').find(item => item.textContent?.includes('mi355x-a'))!

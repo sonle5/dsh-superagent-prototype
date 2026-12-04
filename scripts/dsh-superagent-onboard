@@ -1324,14 +1324,46 @@ def needs_renewal(issued, expires, now):
 
 
 def cluster_route(value):
-    if not isinstance(value, dict) or value.get("kind") not in {"direct", "jump"}:
-        raise OnboardingError("route.kind must be direct or jump")
+    """Every cluster is reached through a bastion: ssh to host as user, forwarding only to the API address."""
+    if not isinstance(value, dict):
+        raise OnboardingError("route must name the bastion host, user, and API address")
     host = require(value.get("host"), HOST, "route.host")
     user = require(value.get("user"), NAME, "route.user")
     api = require(value.get("apiHostPort"), API_HOST_PORT, "route.apiHostPort")
     if not 1 <= int(API_HOST_PORT.fullmatch(api).group("port")) <= 65535:
         raise OnboardingError("invalid route.apiHostPort")
-    return {"kind": value["kind"], "host": host, "user": user, "apiHostPort": api}
+    return {"host": host, "user": user, "apiHostPort": api}
+
+
+def cluster_ca(value):
+    ca_data = require(value, CA_DATA, "caData")
+    try:
+        ca_pem = base64.b64decode(ca_data, validate=True).decode()
+    except (ValueError, UnicodeDecodeError) as error:
+        raise OnboardingError("invalid caData") from error
+    if "-----BEGIN CERTIFICATE-----" not in ca_pem:
+        raise OnboardingError("caData must be a base64 PEM certificate")
+    return ca_data
+
+
+def public_address(request, host):
+    """The address the bastion sees this server connect from, for the key line's from=: the registry's
+    onboarding.clusters.publicAddress when set (a server behind NAT), else this server's source address toward the
+    bastion."""
+    settings = request.get("clusters")
+    address = settings.get("publicAddress") if isinstance(settings, dict) else None
+    if address is None:
+        try:
+            family, kind, _proto, _name, target = socket.getaddrinfo(host, 22, type=socket.SOCK_DGRAM)[0]
+            with socket.socket(family, kind) as probe:
+                probe.connect(target)  # UDP: picks the route and source address, sends nothing
+                address = probe.getsockname()[0]
+        except OSError as error:
+            raise OnboardingError("could not find this server's address toward the bastion") from error
+    try:
+        return str(ipaddress.ip_address(address))
+    except (TypeError, ValueError) as error:
+        raise OnboardingError("clusters.publicAddress must be the server's public IP address") from error
 
 
 def cluster_connect_input(request):
@@ -1347,27 +1379,18 @@ def cluster_connect_input(request):
     tls_server_name = request.get("tlsServerName") or api_host
     if tls_server_name != api_host:
         require(tls_server_name, HOST, "tlsServerName")
-    ca_data = require(request.get("caData"), CA_DATA, "caData")
-    try:
-        ca_pem = base64.b64decode(ca_data, validate=True).decode()
-    except (ValueError, UnicodeDecodeError) as error:
-        raise OnboardingError("invalid caData") from error
-    if "-----BEGIN CERTIFICATE-----" not in ca_pem:
-        raise OnboardingError("caData must be a base64 PEM certificate")
+    # Without a CA the helper reads it from the cluster's kube-public cluster-info once the tunnel is up.
+    ca_data = None if request.get("caData") is None else cluster_ca(request.get("caData"))
     fingerprint = request.get("hostKeyFingerprint")
     if fingerprint is not None:
         require(fingerprint, HOST_KEY_FINGERPRINT, "hostKeyFingerprint")
     minter = request.get("minterToken")
     if minter is not None or fingerprint is not None:
         require(minter, MINTER_TOKEN, "minter token")
-    settings = request.get("clusters")
-    address = settings.get("publicAddress") if isinstance(settings, dict) else None
-    try:
-        public = str(ipaddress.ip_address(address))
-    except (TypeError, ValueError) as error:
-        raise OnboardingError("clusters.publicAddress must be the server's public IP address") from error
+    if isinstance(request.get("clusters"), dict) and request["clusters"].get("publicAddress") is not None:
+        public_address(request, route["host"])  # an override is checked here; detection needs the live server
     return {"name": name, "namespace": namespace, "chips": chips, "route": route, "tlsServerName": tls_server_name,
-            "caData": ca_data, "publicAddress": public}, fingerprint, minter
+            "caData": ca_data}, fingerprint, minter
 
 
 def authorized_key_line(public_key, api_host_port, public_address):
@@ -1452,8 +1475,47 @@ class ClusterConnection(http.client.HTTPSConnection):
         self.sock = self.cluster_context.wrap_socket(connection, server_hostname=self.server_name)
 
 
+CLUSTER_INFO_PATH = "/api/v1/namespaces/kube-public/configmaps/cluster-info"
+
+
+def cluster_info_ca(raw):
+    """The CA in a cluster-info ConfigMap body, in both forms Kubernetes writes: the kubeconfig, and ca.crt."""
+    try:
+        data = json.loads(raw)["data"]
+        if data.get("ca.crt"):
+            return cluster_ca(base64.b64encode(data["ca.crt"].encode()).decode())
+        kubeconfig = yaml.safe_load(data["kubeconfig"])
+        return cluster_ca(kubeconfig["clusters"][0]["cluster"]["certificate-authority-data"])
+    except (ValueError, KeyError, IndexError, TypeError, yaml.YAMLError) as error:
+        raise OnboardingError("cluster-info has no CA") from error
+
+
+def discover_cluster_ca(settings):
+    """Trust on first use: the CA from the cluster's anonymous kube-public cluster-info (kubeadm publishes it), read
+    through the tunnel to the bastion whose host key the person confirmed. Every later call verifies against it."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection("127.0.0.1", settings["port"], context=context, timeout=10)
+    try:
+        connection.request("GET", CLUSTER_INFO_PATH, headers={"accept": "application/json"})
+        response = connection.getresponse()
+        body = response.read(MAX_OUTPUT)
+        # A decoded body over the cap is truncated, and its CA with it.
+        if response.status != 200 or response.length:
+            return False
+        settings["caData"] = cluster_info_ca(body)
+    except (OSError, http.client.HTTPException, OnboardingError):
+        return False
+    finally:
+        connection.close()
+    return True
+
+
 def cluster_call(settings, method, path, token, body=None):
     """Return (status, JSON or None); None as the status means the tunnel did not answer."""
+    if not settings.get("caData") and not discover_cluster_ca(settings):
+        return None, None
     connection = ClusterConnection(settings["port"], settings["caData"], settings["tlsServerName"])
     headers = {"authorization": f"Bearer {token}", "accept": "application/json"}
     data = None
@@ -1566,9 +1628,9 @@ def cluster_kubeconfig(entries):
     clusters, users, contexts = [], [], []
     for directory, settings in entries:
         context = cluster_context(settings["name"], settings["namespace"])
+        ca = {"certificate-authority-data": settings["caData"]} if settings.get("caData") else {}
         clusters.append({"name": context, "cluster": {
-            "server": f"https://127.0.0.1:{settings['port']}", "certificate-authority-data": settings["caData"],
-            "tls-server-name": settings["tlsServerName"]}})
+            "server": f"https://127.0.0.1:{settings['port']}", **ca, "tls-server-name": settings["tlsServerName"]}})
         token = read_secret(directory / "agent-token")
         users.append({"name": context, "user": {"token": token} if token else {}})
         contexts.append({"name": context, "context": {"cluster": context, "user": context,
@@ -1679,6 +1741,7 @@ def cluster_connect(request, dry):
         create_person(login, base, False)
         user, directory, key_dir = ensure_tunnel_key(login, name, base)
         public_key = (key_dir / "id_ed25519.pub").read_text()
+        settings["publicAddress"] = public_address(request, settings["route"]["host"])
         plan["authorizedKey"] = authorized_key_line(public_key, settings["route"]["apiHostPort"],
                                                     settings["publicAddress"])
         host_line, offered = host_key_scan(settings["route"]["host"])
