@@ -1922,6 +1922,8 @@ def deployment(request, dry):
     write(health_unit_path,
           health_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name, recover_unit_name),
           mode=0o644)
+    # `unit_name` last and explicit: the recovery unit restarts exactly this unit, so a caller that reorders the
+    # arguments would silently point it at a different deployment.
     write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name), mode=0o644)
     write(health_timer_path, timer_unit_content(health_unit_name), mode=0o644)
     write(tmpfiles_path, tmpfiles_content(state_dir), mode=0o644)
