@@ -215,7 +215,7 @@ const TEXT = {
   accessClustersApi: ['API 地址（主机:端口）', 'API address (host:port)'],
   accessClustersMinter: ['minter token', 'Minter token'],
   accessClustersMinterHint: ['nexus-compiler-minter ServiceAccount 的 token；它只能为 nexus-compiler-agent 签发 token。', 'A token of the nexus-compiler-minter ServiceAccount; it can only mint tokens for nexus-compiler-agent.'],
-  accessClustersAddKey: ['以 root 在跳板机 {host} 上运行下面这条命令，把公钥加入 {user} 的 authorized_keys：', 'Run the command below as root on the bastion ({host}) to add the key to {user}\'s authorized_keys:'],
+  accessClustersAddKey: ['在能以 root ssh 到 {host} 的机器上运行这条命令，把密钥加入 {user} 的 authorized_keys（跳板机需已用 nexus-bastion setup 配置）：', 'Run this where you have root ssh to {host}; it adds the key to {user}\'s authorized_keys (the bastion is set up with nexus-bastion setup):'],
   accessClustersCopyCommand: ['复制命令', 'Copy command'],
   accessClustersCopyFailed: ['无法复制，请手动选中命令', 'Could not copy; select the command instead'],
   accessClustersDeleteKey: ['从远端 authorized_keys 中删除这一行：', 'Delete this line from the far end\'s authorized_keys:'],

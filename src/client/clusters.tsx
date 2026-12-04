@@ -27,11 +27,10 @@ function formOf(fields: typeof EMPTY, hostKeyFingerprint?: string): ClusterForm 
   }
 }
 
-/** The command that appends the key line to the bastion user's authorized_keys as root on the bastion. The line is
- * single-quoted for the shell, and appended only if it is not already there, as Connect can be retried. */
-function addKeyCommand(host: string, user: string, line: string): string {
-  return `printf '%s\\n' '${line.replaceAll("'", "'\\''")}' | ssh root@${host.trim()} sh -c `
-    + `'grep -qxF -- "$(cat)" ~${user.trim()}/.ssh/authorized_keys || printf "%s\\n" "$(cat)" >> ~${user.trim()}/.ssh/authorized_keys'`
+/** The command that adds the key line on a bastion set up with nexus-compiler's platform/bastion.sh (installed as
+ * nexus-bastion, whose add-key checks the line's shape and appends it once), single-quoted for the shell. */
+function addKeyCommand(host: string, line: string): string {
+  return `printf '%s\\n' '${line.replaceAll("'", "'\\''")}' | ssh root@${host.trim()} nexus-bastion add-key`
 }
 
 export function AccessClusters({ signedIn }: { signedIn: boolean }) {
@@ -112,10 +111,10 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
         </Fields>
         {pending ? <>
           <p className="dt-hint" role="status">{t('accessClustersAddKey', { host: fields.host.trim(), user: fields.user.trim() })}</p>
-          <pre className="dt-mono dt-access-key">{addKeyCommand(fields.host, fields.user, pending.authorizedKey)}</pre>
+          <pre className="dt-mono dt-access-key">{addKeyCommand(fields.host, pending.authorizedKey)}</pre>
           <div className="dt-row-buttons">
             <Button variant="outline" size="sm" icon={<Icon name="copy" />} onClick={() => {
-              void navigator.clipboard.writeText(addKeyCommand(fields.host, fields.user, pending.authorizedKey))
+              void navigator.clipboard.writeText(addKeyCommand(fields.host, pending.authorizedKey))
                 .then(() => notify(t('copied')), () => notify(t('accessClustersCopyFailed')))
             }}>{t('accessClustersCopyCommand')}</Button>
           </div>
