@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
@@ -693,6 +693,7 @@ const clusterRequest = (overrides: Record<string, unknown> = {}) => ({
   caData, minterToken: 'minter-token-fixture-0123456789',
   ...overrides,
 })
+const clusterModule = `module = runpy.run_path(${JSON.stringify(script)})`
 
 it('plans a cluster connect as a per-person tunnel unit without echoing the minter token', async () => {
   const result = await run(clusterRequest())
@@ -707,6 +708,9 @@ it('plans a cluster connect as a per-person tunnel unit without echoing the mint
   })
   expect(plan.unitContent).toContain('Restart=always')
   expect(plan.unitContent).toMatch(/-N .*-L 127\.0\.0\.1:\d+:10\.0\.0\.10:6443 ops@bastion\.example\.com/)
+  // ssh writes a learned host key next to known_hosts and renames it, so that directory is the unit's writable path.
+  expect(plan.unitContent).toContain('-o UserKnownHostsFile=/var/lib/dsh-superagent/clusters/alice/mi355x-a/known_hosts')
+  expect(plan.unitContent).toContain('ReadWritePaths=/var/lib/dsh-superagent/clusters/alice/mi355x-a\n')
   expect(result.stdout).not.toContain('minter-token-fixture')
   expect(result.stdout).not.toContain(caData)
 })
@@ -720,6 +724,7 @@ it('refuses cluster requests carrying paths, shell text, or an unknown action', 
     clusterRequest({ namespace: 'ns;rm -rf /' }),
     clusterRequest({ namespace: '/etc/passwd' }),
     clusterRequest({ chips: ['$(id)'] }),
+    clusterRequest({ chips: [1] }),
     clusterRequest({ route: { kind: 'direct', host: 'host;id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
     clusterRequest({ route: { kind: 'direct', host: '-oProxyCommand=id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
     clusterRequest({ route: { kind: 'direct', host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443 -R 1:x:1' } }),
@@ -736,6 +741,61 @@ it('refuses cluster requests carrying paths, shell text, or an unknown action', 
     expect(result.stdout).not.toContain('minter-token-fixture')
   }
 })
+
+it('records the confirmed host key under the name the unit connects to, beside any other name the scan printed', () => {
+  // Host selection, run as a function of the route's host and the scanned line, by replacing that one expression.
+  const hostsFor = (hostLine: string, host = 'bastion.example.com') => JSON.parse(execFileSync('python3', ['-c', [
+    'import json, textwrap',
+    'from pathlib import Path',
+    'source = Path(' + JSON.stringify(script) + ').read_text()',
+    'begin = source.index(' + JSON.stringify('        hosts = [host_line.split()[0]]') + ')',
+    'end = source.index(' + JSON.stringify('        write(directory / "known_hosts"') + ', begin)',
+    'block = source[begin:end]',
+    'body = textwrap.dedent(block).replace(' + JSON.stringify('settings["route"]["host"]') + ', ' + JSON.stringify('host') + ') + chr(10)',
+    'code = "def host_names(host, host_line):" + chr(10) + textwrap.indent(body, "    ") + "    return hosts" + chr(10)',
+    'namespace = {}',
+    "exec(compile(code, 'host_names', 'exec'), namespace)",
+    'host_line = ' + JSON.stringify(hostLine),
+    "print(json.dumps([name + ' ' + host_line.split(' ', 1)[1] for name in namespace['host_names'](" + JSON.stringify(host) + ', host_line)]))',
+  ].join('\n')], { encoding: 'utf8' })) as string[]
+  // ssh reads known_hosts under the host as typed, at port 22 (ssh -p 0 asks for the port ssh-keyscan scanned). The
+  // scan prints the address it reached, or a hashed name it resolved, which on its own would leave ssh without the
+  // key. The confirmed fingerprint covers every line recorded.
+  const key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture'
+  expect(hostsFor(`192.0.2.10 ${key}`)).toEqual([`192.0.2.10 ${key}`, `bastion.example.com ${key}`])
+  expect(hostsFor(`bastion.example.com ${key}`)).toEqual([`bastion.example.com ${key}`])
+  expect(hostsFor(`|1|abc=|def= ${key}`)).toEqual([`|1|abc=|def= ${key}`, `bastion.example.com ${key}`])
+})
+
+it('gives the rewritten kubeconfig and index to the worker with a mask that lets it read them', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    clusterModule,
+    'commands = []',
+    "bindings = module['write_cluster_views'].__globals__",
+    "bindings['subprocess'].run = lambda *args, **kwargs: types.SimpleNamespace(returncode=0)",
+    'def checked(command):',
+    '    commands.append(command)',
+    "bindings['run_checked'] = checked",
+    "bindings['shutil'].chown = lambda *args, **kwargs: None",
+    'base = Path(tempfile.mkdtemp())',
+    "(base / 'people/alice/.kube').mkdir(parents=True)",
+    "module['write_cluster_views']('alice', base)",
+    "sys.stdout.write(json.dumps([str(base), commands]))",
+  ].join('\n')], { encoding: 'utf8' })
+  const [base, commands] = JSON.parse(output) as [string, string[][]]
+  const kube = `${base}/people/alice/.kube`
+  // The directory keeps default entries so the files this call rewrites carry them too.
+  expect(commands[0]).toEqual(['runuser', '-u', 'dsh-alice', '--', 'setfacl', '-P', '-m',
+    'u:dsh-alice-w:rX,d:u:dsh-alice-w:rX', kube])
+  // "r" alone masks the group bits off a 0640 file, so the worker would read nothing.
+  expect(commands[1]).toEqual(['runuser', '-u', 'dsh-alice', '--', 'setfacl', '-P', '-m', 'u:dsh-alice-w:rx',
+    `${kube}/clusters`, `${kube}/clusters.json`])
+})
+
+
+
 
 it('names cluster contexts, renews at a third of the lifetime, and keeps secrets out of the index', () => {
   const output = execFileSync('python3', ['-c', [
@@ -771,8 +831,8 @@ it('names cluster contexts, renews at a third of the lifetime, and keeps secrets
 
 it('defaults the TLS server name to the API host', () => {
   const output = execFileSync('python3', ['-c', [
-    'import json, runpy, sys',
-    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'import json, runpy, sys, types',
+    clusterModule,
     `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest()))})`,
     "settings, fingerprint, minter = module['cluster_connect_input'](request)",
     "sys.stdout.write(json.dumps([settings['tlsServerName'], settings['namespace'], fingerprint]))",

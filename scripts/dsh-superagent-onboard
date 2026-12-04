@@ -1341,7 +1341,7 @@ def cluster_connect_input(request):
     chips = request.get("chips", [])
     if not isinstance(chips, list) or len(chips) > 16:
         raise OnboardingError("chips must be a list of at most 16 names")
-    chips = [require(chip, CHIP, "chip") for chip in chips]
+    chips = [require(chip, isinstance(chip, str) and CHIP, "chip") for chip in chips]
     route = cluster_route(request.get("route"))
     api_host = API_HOST_PORT.fullmatch(route["apiHostPort"]).group("host").strip("[]")
     tls_server_name = request.get("tlsServerName") or api_host
@@ -1375,14 +1375,14 @@ def authorized_key_line(public_key, api_host_port, public_address):
             f'from="{public_address}",command="/bin/false" {public_key.strip()}')
 
 
-def cluster_tunnel_unit_content(user, key_dir, port, route):
+def cluster_tunnel_unit_content(user, known_hosts, port, route):
     ssh = " ".join([
         "/usr/bin/ssh", "-N", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
         "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "IdentitiesOnly=yes",
-        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={key_dir}/known_hosts",
-        "-o", "GlobalKnownHostsFile=/dev/null", "-i", f"{key_dir}/id_ed25519",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-i", f"{known_hosts.parent}/id_ed25519",
         "-L", f"127.0.0.1:{port}:{route['apiHostPort']}", f"{route['user']}@{route['host']}"])
-    return hardened_proxy_unit(user, f"Cluster API tunnel for {user}", "", ssh, key_dir, restart="always")
+    return hardened_proxy_unit(user, f"Cluster API tunnel for {user}", "", ssh, known_hosts.parent, restart="always")
 
 
 def cluster_renew_unit_content(checkout, request_path):
@@ -1426,9 +1426,10 @@ def allocate_cluster_port(login, name, base, start, end):
                 if isinstance(port, int):
                     occupied.add(port)
     for candidate in (base / "clusters").glob("*/*/cluster.json"):
-        port = (read_json_file(candidate) or {}).get("port")
-        if isinstance(port, int):
-            occupied.add(port)
+        if candidate.parent != cluster_root(login, base) / name:
+            port = (read_json_file(candidate) or {}).get("port")
+            if isinstance(port, int):
+                occupied.add(port)
     count = end - start + 1
     offset = int(hashlib.sha256(f"cluster:{login.lower()}:{name}".encode()).hexdigest()[:8], 16) % count
     for index in range(count):
@@ -1600,8 +1601,8 @@ def write_cluster_views(login, base):
     if subprocess.run(["getent", "passwd", worker_user], capture_output=True).returncode == 0:
         as_person = ["runuser", "-u", person_user, "--", "setfacl", "-P", "-m"]
         run_checked([*as_person, f"u:{worker_user}:rX,d:u:{worker_user}:rX", str(kube)])
-        # The rewritten files are new inodes, without the worker's entry.
-        run_checked([*as_person, f"u:{worker_user}:r", str(kubeconfig), str(index)])
+        # The rewritten files are new inodes, without the worker's entry; x on the directory is what lets it read them.
+        run_checked([*as_person, f"u:{worker_user}:rx", str(kubeconfig), str(index)])
     return [cluster_index_entry(settings) for _directory, settings in entries]
 
 
@@ -1673,11 +1674,12 @@ def cluster_connect(request, dry):
             "renewTimer": renew_timer, "kubeconfig": str(kubeconfig), "index": str(index)}
     if dry:
         return {**plan, "state": "host-key-pending" if fingerprint is None else "tunnel-down",
-                "unitContent": cluster_tunnel_unit_content(cluster_tunnel_user(login), directory / "tunnel", start,
-                                                           settings["route"])}
+                "unitContent": cluster_tunnel_unit_content(cluster_tunnel_user(login), directory / "known_hosts",
+                                                           start, settings["route"])}
     with model_proxy_lock(base):
         create_person(login, base, False)
         user, directory, key_dir = ensure_tunnel_key(login, name, base)
+        known_hosts = directory / "known_hosts"
         public_key = (key_dir / "id_ed25519.pub").read_text()
         plan["authorizedKey"] = authorized_key_line(public_key, settings["route"]["apiHostPort"],
                                                     settings["publicAddress"])
@@ -1686,14 +1688,21 @@ def cluster_connect(request, dry):
             return {**plan, "state": "host-key-pending", "hostKeyFingerprint": offered}
         if fingerprint != offered:
             raise OnboardingError("the host key fingerprint does not match the confirmed one")
-        write(key_dir / "known_hosts", host_line + "\n", user=user, group=user)
+        # ssh reads known_hosts under the host as typed (ssh -p 0 asks for the port ssh-keyscan actually scanned, 22),
+        # while ssh-keyscan prints the address it reached, or a hashed ("|1|…") name it resolved. Recording both keeps
+        # the unit reachable whichever the scan printed, and the confirmed fingerprint covers both lines.
+        hosts = [host_line.split()[0]]
+        if hosts[0] != settings["route"]["host"]:
+            hosts.append(settings["route"]["host"])
+        write(directory / "known_hosts", "".join(f"{host} {host_line.split(' ', 1)[1]}\n" for host in hosts),
+              user=user, group=user)
         settings["port"] = allocate_cluster_port(login, name, base, start, end)
         previous = read_json_file(directory / "cluster.json") or {}
         settings.update({key: previous[key] for key in ("issuedAt", "expiresAt") if key in previous})
         write(directory / "minter-token", minter)
         write(directory / "cluster.json", json.dumps({**settings, "state": "tunnel-down"}))
         write(Path("/etc/systemd/system") / unit,
-              cluster_tunnel_unit_content(user, key_dir, settings["port"], settings["route"]), mode=0o644)
+              cluster_tunnel_unit_content(user, known_hosts, settings["port"], settings["route"]), mode=0o644)
         request_path = cluster_root(login, base) / "renew.json"
         write(request_path, json.dumps({"operation": "cluster", "action": "renew", "login": login,
                                         **{key: request[key] for key in
