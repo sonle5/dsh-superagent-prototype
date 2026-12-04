@@ -20,7 +20,8 @@ The default rules are replaced by the single `agentic-compiler` rule. Every infe
 The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork. `prepare.sh` reads these issue-form headings, using the first non-empty line under each:
 
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
-- `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`.
+- `### Start root`: the directory holding `lock.json`, such as `/data/sc-run/start/<task>`, or where turn 0 writes the lock it takes;
+- `### Lock` (optional): a built `lock.json` to reuse when the start root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself. The fork's template needs this optional field for issues to name a lock.
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
