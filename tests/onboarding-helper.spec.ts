@@ -682,3 +682,100 @@ it('adds supported OpenAI replay models without dropping existing provider model
     cooling: true,
   })
 })
+
+const caData = Buffer.from('-----BEGIN CERTIFICATE-----\nMIIfixture\n-----END CERTIFICATE-----\n').toString('base64')
+const clusterRequest = (overrides: Record<string, unknown> = {}) => ({
+  operation: 'cluster', action: 'connect', login: 'alice', gatewayUser: 'gateway', gatewayGroup: 'gateway',
+  checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+  modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
+  clusters: { publicAddress: '203.0.113.7' },
+  name: 'mi355x-a', chips: ['mi355x'], route: { kind: 'direct', host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+  caData, minterToken: 'minter-token-fixture-0123456789',
+  ...overrides,
+})
+
+it('plans a cluster connect as a per-person tunnel unit without echoing the minter token', async () => {
+  const result = await run(clusterRequest())
+  expect(result).toMatchObject({ code: 0 })
+  const plan = JSON.parse(result.stdout) as Record<string, string>
+  expect(plan).toMatchObject({
+    name: 'mi355x-a', context: 'mi355x-a', state: 'host-key-pending',
+    unit: 'dsh-superagent-person-alice-cluster-mi355x-a.service',
+    renewTimer: 'dsh-superagent-person-alice-cluster-renew.timer',
+    kubeconfig: '/var/lib/dsh-superagent/people/alice/.kube/clusters',
+    index: '/var/lib/dsh-superagent/people/alice/.kube/clusters.json',
+  })
+  expect(plan.unitContent).toContain('Restart=always')
+  expect(plan.unitContent).toMatch(/-N .*-L 127\.0\.0\.1:\d+:10\.0\.0\.10:6443 ops@bastion\.example\.com/)
+  expect(result.stdout).not.toContain('minter-token-fixture')
+  expect(result.stdout).not.toContain(caData)
+})
+
+it('refuses cluster requests carrying paths, shell text, or an unknown action', async () => {
+  const refused = [
+    clusterRequest({ action: 'exec' }),
+    clusterRequest({ name: '../etc' }),
+    clusterRequest({ name: 'Upper' }),
+    clusterRequest({ name: 'a'.repeat(33) }),
+    clusterRequest({ namespace: 'ns;rm -rf /' }),
+    clusterRequest({ namespace: '/etc/passwd' }),
+    clusterRequest({ chips: ['$(id)'] }),
+    clusterRequest({ route: { kind: 'direct', host: 'host;id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { kind: 'direct', host: '-oProxyCommand=id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { kind: 'direct', host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443 -R 1:x:1' } }),
+    clusterRequest({ route: { kind: 'direct', host: 'bastion', user: 'ops', apiHostPort: '/run/sock:6443' } }),
+    clusterRequest({ route: { kind: 'shell', host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ tlsServerName: 'name`id`' }),
+    clusterRequest({ caData: 'bm90IGEgY2VydA==' }),
+    clusterRequest({ minterToken: 'short' }),
+    clusterRequest({ clusters: { publicAddress: 'not-an-ip' } }),
+  ]
+  for (const request of refused) {
+    const result = await run(request)
+    expect(result.code, JSON.stringify(request)).not.toBe(0)
+    expect(result.stdout).not.toContain('minter-token-fixture')
+  }
+})
+
+it('names cluster contexts, renews at a third of the lifetime, and keeps secrets out of the index', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, yaml',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    "settings = {'name': 'a', 'namespace': 'other', 'chips': ['mi355x'], 'state': 'connected', 'expiresAt': '2026-12-05T00:00:00Z',",
+    "            'caData': 'Q0E=', 'tlsServerName': '10.0.0.10', 'port': 8400, 'minterToken': 'never'}",
+    'directory = Path(tempfile.mkdtemp())',
+    "(directory / 'agent-token').write_text('agent-token-fixture')",
+    'sys.stdout.write(json.dumps({',
+    "  'contexts': [module['cluster_context']('a', 'supercompiler'), module['cluster_context']('a', 'other')],",
+    "  'renew': [module['needs_renewal'](0, 86400, now) for now in (57599, 57601)],",
+    "  'index': module['cluster_index_entry'](settings),",
+    "  'key': module['authorized_key_line']('ssh-ed25519 AAAAkey tunnel\\n', '10.0.0.10:6443', '203.0.113.7'),",
+    "  'kubeconfig': yaml.safe_load(module['cluster_kubeconfig']([(directory, settings)])),",
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as {
+    contexts: string[]; renew: boolean[]; index: Record<string, unknown>; key: string
+    kubeconfig: { clusters: { name: string; cluster: Record<string, string> }[]; contexts: { name: string; context: Record<string, string> }[]; 'current-context': string }
+  }
+  expect(result.contexts).toEqual(['a', 'a/other'])
+  expect(result.renew).toEqual([false, true])
+  expect(result.index).toEqual({ name: 'a', context: 'a/other', namespace: 'other', chips: ['mi355x'], state: 'connected', expiresAt: '2026-12-05T00:00:00Z' })
+  expect(result.key).toBe('restrict,port-forwarding,permitopen="10.0.0.10:6443",permitlisten="127.0.0.1:1",'
+    + 'from="203.0.113.7",command="/bin/false" ssh-ed25519 AAAAkey tunnel')
+  expect(result.kubeconfig.clusters[0]).toEqual({ name: 'a/other', cluster: {
+    server: 'https://127.0.0.1:8400', 'certificate-authority-data': 'Q0E=', 'tls-server-name': '10.0.0.10' } })
+  expect(result.kubeconfig.contexts[0]).toEqual({ name: 'a/other', context: { cluster: 'a/other', user: 'a/other', namespace: 'other' } })
+  expect(result.kubeconfig['current-context']).toBe('a/other')
+})
+
+it('defaults the TLS server name to the API host', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest()))})`,
+    "settings, fingerprint, minter = module['cluster_connect_input'](request)",
+    "sys.stdout.write(json.dumps([settings['tlsServerName'], settings['namespace'], fingerprint]))",
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual(['10.0.0.10', 'supercompiler', null])
+})

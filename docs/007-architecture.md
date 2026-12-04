@@ -397,6 +397,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/fleet.tsx` | The native fleet page: deployment health, load, recent Tickets and Trigger Threads, workspace paths, logs, lifecycle actions and context switching |
 | `src/client/limits.tsx` | Model route and GitHub token usability: the Available, Rate-limited and Failing tags of an account, the hold banner with Resume now, and the stated budget |
 | `src/client/access.tsx` | The cloud identity and credential plane: human sign-out, deployment agent token, protected Claude/OneNexus/OpenAI gateway status and write-only actions, deployment migration, and effective Eval/Executor routes |
+| `src/client/clusters.tsx` | Access → Clusters: the person's connected Kubernetes clusters with state and token expiry, the two-step connect form (host-key fingerprint confirmation; the minter token is write-only), renew, and remove with the key line to delete on the far end |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
