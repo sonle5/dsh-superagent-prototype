@@ -13,6 +13,8 @@ Do not push while one of them fails; if one cannot run here, say why in the PR d
 Never skip the repository's git hooks (`--no-verify`, `LEFTHOOK=0`, `core.hooksPath`); a hook that cannot run here is such a check.
 Open a new PR as a draft with `gh pr create --draft` and mark it ready with `gh pr ready <number>` only after your own verification passes.
 Rebase a PR branch only for a conflict or a base change it needs.
+A failed `gh` call is no finding: `gh pr create` also fails transiently with "does not have the correct permissions to execute `CreatePullRequest`".
+Retry it, or use `gh api ./pulls --method POST -f title=… -f head=<branch> -f base=<base> -f draft=true -F body=@<file>`, and read `gh api ./collaborators/<login>/permission --jq '.permission'` before you name any permission.
 
 Request the reviews the matched rules, assignment, prompts or repository ask for.
 Never enable auto-merge as the agent account: use only the merge CLI this section names, as `<merge CLI> pr merge <number> --auto --merge --match-head-commit <sha> --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY`.

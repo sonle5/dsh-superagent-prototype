@@ -461,6 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/push-discipline.spec.ts` | The reviewer-credit commands of the Delivery requirements, replayed on a local remote: a review answer and its credit arrive in one push |
+| `tests/gh-permission-claim.spec.ts` | The Delivery requirements' second opinion on a failed `gh pr create`, replayed with a `gh` that fails as on deepseek-harness#223 and still opens the PR |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux`, `dsh` and management API processes |
