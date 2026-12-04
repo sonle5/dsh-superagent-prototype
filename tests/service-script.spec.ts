@@ -331,6 +331,34 @@ it('checks only the recorded and tmux pane PIDs, never the whole process table',
   expect(listing).toEqual(['list-panes', '-s', '-t', '=dsh-superagent', '-F', '#{pane_pid}', ''])
 })
 
+it('reuses the profile\'s tmux session when it holds a pane that is not the service', async () => {
+  const url = await answering(READY, true)
+  const stranger = sleeper()
+  // The session outlives the service: its pane is some other program, and nothing answers as a DSH service.
+  panes(stranger)
+  processes(`${stranger} sleep sleep 60`)
+  expect(await run('start', '--url', url, '--timeout', '5'))
+    .toMatchObject({ code: 1, stderr: expect.stringContaining('An existing orchestrator answers at this URL') })
+  // It never reached `new-session`, which would have refused the session that already exists.
+  expect(readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').filter(Boolean).map(call => call.split('\n')[0]))
+    .toEqual(['list-panes', 'has-session'])
+}, 20_000)
+
+it('adds a window to the profile\'s stale tmux session instead of failing on new-session', async () => {
+  // The session survived its service: the pane now runs something else, and nothing answers at the URL.
+  const url = await answering(READY)
+  const stranger = sleeper()
+  tmux(0) // the session exists
+  panes(stranger)
+  processes(`${stranger} sleep sleep 60`)
+  writeFileSync(join(root, 'pane'), `${sleeper()}\n`) // the fake tmux prints this as the new pane's PID
+  const result = await run('start', '--url', url, '--timeout', '5')
+  expect(result.stderr).not.toContain('duplicate session')
+  const calls = readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').filter(Boolean)
+  // The existing session is reused with a new window; `new-session` is never attempted.
+  expect(calls.map(call => call.split('\n')[0]).slice(0, 3)).toEqual(['list-panes', 'has-session', 'new-window'])
+}, 20_000)
+
 it('lets the recovery unit restart only the launcher status code that monitoring can recover', async () => {
   const recoverRoot = mkdtempSync(join(tmpdir(), 'dsh recover '))
   cleanupDirectories.push(recoverRoot)

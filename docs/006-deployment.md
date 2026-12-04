@@ -223,6 +223,8 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile <profile> --url <url
 
 `--respect-stop` preserves an intentional stop. Only `stop` writes the marker, and not when systemd stops a failed unit (`SERVICE_RESULT` other than `success`); `start` clears it. `restart` writes no marker, so the check can recover a restart whose shutdown timed out.
 
+This hourly check is one of two ways to recover a stopped service, and they are not interchangeable. A deployment installed with the health and recovery units (see `010-cloud-deployment.md`) is recovered by the recovery unit, which reads `status` itself and then restarts the deployment unit as root; its health unit does not use `--respect-stop` at all. Add the hourly check above only where those units are absent, such as a hand-run deployment.
+
 ## Settings
 
 Setup must succeed before polling or work starts. Overview lists missing requirements and links to their settings. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
