@@ -31,6 +31,12 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
+### Shared limits
+
+While a shared limit holds a model route or the GitHub token, the Execution page shows a banner per held route, such as **Model unavailable since 10:02 (one-nexus / dsv41f)**, with its last error and **Resume now**; a GitHub token down to the reserve kept for queued writes is named there too. The Access settings show each account's credential state and, beside it, whether it can be used: **Available**, **Rate-limited, next check …** in amber, or **Failing** in red with the last error. The agent GitHub account also shows its budget, such as **@onenexus-superagent · 120/5000 left, resets 14:13**. The same holds drive the `limits` health entry, so all three places agree.
+
+Access → Clusters lists the person's connected Kubernetes clusters, one card each with its name, chips, state (`connected`, `tunnel-down`, `auth-failed` or `minter-expired`) and token expiry, plus **Renew now** and **Remove**. The Connect form takes the name, namespace, chips, ssh route, API address, optional TLS server name, cluster CA and the minter token. The first submit returns the ssh host key fingerprint and the `authorized_keys` line for the far end; confirming the fingerprint finishes the connection. Remove shows the key line to delete on the far end. The minter token is never shown again.
+
 ## Settings groups
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
@@ -39,6 +45,7 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.
 
   An upgrade that changes an overridden default marks it **Default updated** (默认内容已更新). The panel compares the old and new defaults above the team's text. If the old default was not recorded, it compares the team's text with the new default instead. Choose **Keep my text** or **Use the new default**. Overrides for removed parts are listed below the tab bar and dropped on the next save.
+- **Access:** the person's GitHub sign-in, the agent GitHub account, the model gateway providers, **Clusters**, and the effective model routes.
 - **Deployment:** startup problems with **Check again**, the state directory and machine limits. Saved limits apply without restart. The DeepSeek Harness Plugin Manager exposes the same page.
 
 ## Search

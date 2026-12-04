@@ -116,6 +116,10 @@ export interface PanelServer {
   gatewayStatus: ApiResponse<'GET gateway/status'>
   /** Answer to the next agent-account device poll. */
   agentSession: ApiResponse<'POST gateway/deployment/:id/agent-session'>
+  /** The person's connected clusters, as the gateway index lists them. */
+  clusters: ApiResponse<'GET gateway/deployment/:id/clusters'>['clusters']
+  /** Every cluster connect form the panel sent, in order. */
+  clusterForms: Api['POST gateway/deployment/:id/clusters']['body'][]
   /** Gateway address of the device sign-in in progress, as the controller remembers it. */
   gatewaySignIn?: string
   modelProxy: ModelProxyView
@@ -128,6 +132,8 @@ export interface PanelServer {
   fleetLoading?: Promise<void>
   /** Reject repository-scoped routes that omit their deployment prefix, as the controller does before selection. */
   requiresDeploymentPrefix?: boolean
+  /** The model routes and GitHub token the state view reports as held. */
+  holds: StateView['holds']
 }
 export let server: PanelServer
 
@@ -181,7 +187,8 @@ const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
   // The panel does not read health; the service script does.
-  health: {},
+  health: {}, holds: server.holds, github: { login: 'agent-bot', readsWait: false, budget: { remaining: 4_800, limit: 5_000,
+    resetAt: '2026-09-23T14:13:00Z', at: '2026-09-23T14:00:00Z' } },
 })
 const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',
@@ -298,7 +305,7 @@ function initial(): PanelServer {
     catalog: modelCatalog,
   })
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [], holds: [],
     fleet: {
       configured: true, registryPath: '/srv/dsh-superagent/fleet.json', updatedAt: '2026-11-02T00:00:00Z',
       deployments: [{
@@ -325,6 +332,8 @@ function initial(): PanelServer {
     providerControls: { 'inference-support-loop': providerControl(), sglang: providerControl() },
     gatewayStatus: { configured: false },
     agentSession: { pending: 'authorization_pending' },
+    clusters: [],
+    clusterForms: [],
     modelProxy: {
       status: 'ready',
       baseURL: 'http://127.0.0.1:8317/v1',
@@ -450,6 +459,26 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     expires_in: 900, interval: 1,
   }) },
   'POST gateway/deployment/:id/agent-session': { body: true, answer: () => server.agentSession },
+  'GET gateway/deployment/:id/clusters': { answer: () => ({ clusters: server.clusters }) },
+  'POST gateway/deployment/:id/clusters': { body: true, answer: ({ body }) => {
+    server.clusterForms.push(body)
+    const authorizedKey = 'restrict,port-forwarding ssh-ed25519 AAAAfixture'
+    if (!body.hostKeyFingerprint) {
+      return { name: body.name, context: body.name, state: 'host-key-pending', authorizedKey,
+        hostKeyFingerprint: 'SHA256:fixtureFixtureFixtureFixtureFixtureFixture0' }
+    }
+    const entry = { name: body.name, context: body.name, namespace: body.namespace ?? 'supercompiler', chips: body.chips,
+      state: 'connected' as const, expiresAt: '2026-12-05T00:00:00Z' }
+    server.clusters = [...server.clusters.filter(item => item.name !== body.name), entry]
+    return { ...entry, authorizedKey }
+  } },
+  'GET gateway/deployment/:id/clusters/:name/status': { answer: ({ params }) =>
+    server.clusters.find(item => item.name === params.name) ?? refuse(404, `Cluster not found: ${params.name}`) },
+  'POST gateway/deployment/:id/clusters/:name/renew': { answer: ({ params }) => ({ clusters: server.clusters, renewed: [params.name] }) },
+  'DELETE gateway/deployment/:id/clusters/:name': { answer: ({ params }) => {
+    server.clusters = server.clusters.filter(item => item.name !== params.name)
+    return { name: params.name, removed: true, authorizedKey: 'restrict,port-forwarding ssh-ed25519 AAAAfixture' }
+  } },
   'POST deployments/:id/select': { answer: ({ params }) => {
     if (!server.fleet.deployments.some(deployment => deployment.id === params.id)) {
       return refuse(404, `Deployment not found: ${params.id}`)
@@ -603,6 +632,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
+  } },
+  'POST limits/resume': { answer: () => {
+    const resumed = server.holds.length
+    server.holds = []
+    return { resumed, tickets: [] }
   } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }

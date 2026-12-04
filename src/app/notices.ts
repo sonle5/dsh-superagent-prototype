@@ -106,16 +106,19 @@ export function followupRelay(message: { trigger_id: string },
   return { id: `followup:${message.trigger_id}`, text: JSON.stringify({ kind: 'follow_up', ...message, delivered_to: tickets,
     note: FOLLOWUP_NOTE }) }
 }
-/** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
-export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
+/**
+ * Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`);
+ * `replyTo` names the human question trigger an answer to it took up.
+ */
+export function resultRelay(ticket: Ticket, state: WorkerReport['state'], text: string, replyTo?: string): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
     ...summary, read: `ticket/${ticket.id}/result` }
   const latest = latestAssignment(ticket)?.report
-  // A `dropped` report ends the ticket without a message, so it never gets a fallback result.
+  // Only a report about the work is settled: a progress line is not one, and a `dropped` ticket ends without a message.
   const result = !replyTo && latest && latest.state === state
-    && (state === 'ready' || state === 'blocked' || state === 'failed')
+    && (state === 'waiting' || state === 'ready' || state === 'blocked' || state === 'failed')
     ? { ticketId: ticket.id, reportAt: latest.at, state, summary: latest.summary }
     : undefined
   return { id: `report:${id}`, text: JSON.stringify(report), ...result ? { result } : {} }
@@ -145,11 +148,15 @@ export function fallbackResultText(result: Pick<ResultSettlement, 'state' | 'sum
   const lead = result.state === 'ready' ? 'Completed.'
     : result.state === 'blocked' ? 'Needs attention:'
       : result.state === 'failed' ? 'Could not complete:' : 'Work stopped:'
+  return `${lead} ${boundedResultText(result, source, lead)}`
+}
+/**
+ * A settlement's own words, shortened to fit the lead it goes out with and, on Feishu, the IM limit the chat enforces: an
+ * over-long summary is truncated there, never refused, or the settlement would be retried without end.
+ */
+export function boundedResultText(result: Pick<ResultSettlement, 'state' | 'summary'>, source: string | undefined, lead = ''): string {
   const text = result.state === 'failed' ? briefFailure(result.summary) : result.summary
-  const summary = source === 'feishu'
-    ? fitWords(text, Math.max(1, IM_WORDS - wordCount(lead)))
-    : text
-  return `${lead} ${summary}`
+  return source === 'feishu' ? fitWords(text, Math.max(1, IM_WORDS - wordCount(lead))) : text
 }
 /**
  * Converts a worker report recorded on `ticket` into a main-Session relay: a question for a person produces a

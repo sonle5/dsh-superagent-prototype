@@ -5,6 +5,7 @@
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
+import type { Budget, Hold } from './app/limit-holds.ts'
 import type { ProviderCooldown } from './core/model.ts'
 import type { Retry } from './sources/github.ts'
 
@@ -30,9 +31,10 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id'), /** The latest model provider cooldown; later ones belong to the same outage until a day passed or a call succeeded. */
-    modelCooldown: record<ProviderCooldown>('model-cooldown') },
+  /** Runtime: the main Session's ID, and the latest model provider cooldown, whose later ones belong to the same outage until a day passed or a call succeeded. */
+  runtime: { masterId: record<string>('master-id'), modelCooldown: record<ProviderCooldown>('model-cooldown') },
+  /** Limit holds: the model routes and GitHub tokens whose latest call failed a shared limit, until a probe works or a person resumes them. */
+  limits: { holds: record<Hold[]>('limit-holds') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -42,19 +44,22 @@ export const KV = {
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
-   * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
-   * counts reported CI changes so each produces a distinct Trigger ID); when each own PR was last swept; when open assignments
+   * per-stream cursor, start times by kind, and ETag; default-branch CI state; per-PR CI fingerprint, revision, reported failing
+   * checks, and the last head whose checks finished (`revision` counts reported CI changes so each produces a distinct Trigger
+   * ID); when each own PR was last swept; when open assignments
    * and review requests were last reconciled; and the state of the declared review and merge workflow.
    */
   github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
     cursor: family<string, [number: number]>('github-cursor:'),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:'),
+    ci: family<{ fingerprint: string; revision: number; failures?: string[]; finished?: string }, [number: number]>('github-ci:'),
     sweep: family<string, [number: number]>('github-sweep:'), reconcile: record<string>('github-reconcile'),
     /** The declared workflow: the head each PR's reviewer was requested on and its merge tried at, and merges whose Issues await closing. */
     flowReview: family<string, [number: number]>('github-flow-review:'), flowMerge: family<string, [number: number]>('github-flow-merge:'),
-    flowClose: record<Record<string, { sha: string; issues: number[] }>>('github-flow-close') },
+    flowClose: record<Record<string, { sha: string; issues: number[] }>>('github-flow-close'),
+    /** Each token's budget from its latest response (`started` names the token's linking, so a new token starts a new budget). */
+    budgets: record<{ login: string; started: number; budget: Budget }[]>('github-budgets') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

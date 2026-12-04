@@ -41,7 +41,7 @@ function host(overrides: Partial<SourceContextDeps> = {}) {
   const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
   // Record outbound messages in the store without sending them.
   const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
-    ready: Promise.resolve(), configured: () => true, receive, ...overrides }
+    ready: Promise.resolve(), configured: () => true, receive, github: () => ({ login: 'agent-bot', readsWait: false }), ...overrides }
   // The Sources' functions take the context; plugin entries and kind callbacks take the host, which builds each kind's context.
   const value = { ...parts, context: (kind: { kind: string; health: readonly string[] }) => sourceContextOf(parts, kind) }
   const context = sourceContextOf(parts, { kind: 'feishu', health: ['github', 'feishu', 'history'] })
@@ -603,6 +603,105 @@ describe('github source', () => {
     expect(h.store.tickets.get('t9')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
+  it('reports a PR\'s CI when its failing checks change or its checks finish on a head, not on each running check', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+      subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+    const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+      user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+    const run = (name: string, conclusion: string | null) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion })
+    const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+      'commits/abc/check-runs': { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', 'success')] } }
+    github(h, routes)
+    const texts = () => h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci).map(trigger => trigger.text.split('\n')[0])
+    await pollRound(h)
+    // A new head whose checks are still running, with the same failing check, reports nothing while more checks finish.
+    routes['pulls/9'] = pr('def')
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', null), run('test', null)] }
+    await pollRound(h)
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', null)] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    expect(h.store.threads.get('github:9')!.meta.facts).toMatchObject({ ci: { value: '1' } })
+    // The head's checks finishing is reported once, even though the failing checks are the same as on the previous head.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'success'), run('test', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI failed 1/3 on PR #9 at def: gate'])
+    // A newly failing check is reported while other checks still run.
+    routes['pulls/9'] = pr('fed')
+    routes['commits/fed/check-runs'] = { check_runs: [run('gate', 'failure'), run('lint', 'failure'), run('test', null)] }
+    await pollRound(h)
+    expect(texts()).toHaveLength(2)
+    expect(texts()[1]).toMatch(/^CI failed 2\/3 on PR #9 at fed: gate, lint; still running: test/)
+    h.store.close()
+  })
+  it('reports a head once its checks finish when none failed, including a head first seen before its checks started', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+    h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+      subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+    const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+      user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+    const run = (name: string, conclusion: string | null) => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion })
+    const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+      'commits/abc/check-runs': { check_runs: [run('gate', 'success')] } }
+    github(h, routes)
+    const texts = () => h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci).map(trigger => trigger.text.split('\n')[0])
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // The next head is seen before its checks start: the read is empty, so it is not reported yet.
+    routes['pulls/9'] = pr('def')
+    routes['commits/def/check-runs'] = { check_runs: [] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // Its checks start running, still with nothing failed.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', null), run('lint', null)] }
+    await pollRound(h)
+    expect(texts()).toEqual([])
+    // Its checks all pass: one message for that head, and none on the next poll.
+    routes['commits/def/check-runs'] = { check_runs: [run('gate', 'success'), run('lint', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI passed 2/2 on PR #9 at def'])
+    // A later head whose checks pass first time is reported once as well, though no failure was ever reported.
+    routes['pulls/9'] = pr('fed')
+    routes['commits/fed/check-runs'] = { check_runs: [run('gate', 'success')] }
+    await pollRound(h)
+    await pollRound(h)
+    expect(texts()).toEqual(['CI passed 2/2 on PR #9 at def', 'CI passed 1/1 on PR #9 at fed'])
+    h.store.close()
+  })
+  it('reports a head\'s checks finished while only a configured review gate is pending', async () => {
+    const reported = async (reviewGates?: { name: string }[]) => {
+      const h = host()
+      h.store.saveSettings({ ...h.store.settings(), sources: { ...h.store.settings().sources,
+        github: { enabled: true, config: reviewGates ? { reviewGates } : {} } } })
+      h.store.tickets.save({ ...openTicket('t9'), ...pulled(9) })
+      h.store.threads.save({ key: 'github:9', ref: { source: 'github', id: '9' }, createdAt: '', lastAt: new Date().toISOString(),
+        subscriptions: ['t9'], correlated: [], pending: [], meta: { number: 9, isPr: true, title: 'Fix' } })
+      const pr = (sha: string) => ({ number: 9, title: 'Fix', state: 'open', html_url: 'https://github.com/acme/widgets/pull/9',
+        user: { login: 'agent-bot' }, head: { sha, ref: 'agent/nine', repo: { full_name: 'acme/widgets' } } })
+      const routes: Record<string, unknown> = { notifications: [], 'pulls/9': pr('abc'),
+        'commits/abc/check-runs': { check_runs: [{ name: 'gate', status: 'completed', conclusion: 'success' }] } }
+      github(h, routes)
+      await pollRound(h)
+      routes['pulls/9'] = pr('def')
+      routes['commits/def/check-runs'] = { check_runs: [{ name: 'gate', status: 'in_progress', conclusion: null }] }
+      routes['commits/def/statuses'] = [{ context: 'weighted approval', state: 'pending' }]
+      await pollRound(h)
+      routes['commits/def/check-runs'] = { check_runs: [{ name: 'gate', status: 'completed', conclusion: 'success' }] }
+      await pollRound(h)
+      await pollRound(h)
+      const ci = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.ci)
+      h.store.close()
+      return ci.map(trigger => [trigger.text.split('\n')[0], trigger.meta.finished])
+    }
+    // The review gate waits on a review that the finished-CI report wakes, so it does not hold that report back.
+    expect(await reported([{ name: 'weighted approval' }])).toEqual([['CI running 1/2 on PR #9 at def: weighted approval', true]])
+    expect(await reported()).toEqual([])
+  })
   describe('sweep of the agent\'s own pull requests', () => {
     const LONG_AGO = '2026-01-01T00:00:00.000Z'
     /** A live ticket that opened agent PR #9 on its branch and last reported `report`, with the sweep switched on. */
@@ -883,7 +982,7 @@ describe('github source', () => {
     const requested = h.receive.mock.calls.map(([trigger]) => trigger).filter(trigger => trigger.meta.kind === 'review_request')
     expect(requested).toEqual([expect.objectContaining({ id: key('github-review-request', '9', '3'), addressed: 'mention',
       actor: { source: 'github', id: 'alice' }, human: true, text: '@alice requested your review of this pull request.\n\nFix the margin\n\nAdds padding',
-      meta: { number: 9, isPr: true, prAuthor: 'carol', kind: 'review_request' } })])
+      meta: { number: 9, isPr: true, prAuthor: 'carol', kind: 'review_request', head: 'abc' } })])
     // An allowed requester asks explicitly.
     expect(h.engine.candidate(requested[0]!.id)?.strength).toBe('explicit')
     // A notification for any other reason reads no review requests.
@@ -1086,6 +1185,32 @@ describe('github source', () => {
       await vi.waitFor(() => expect(flaky.value.health.github).toMatchObject({ state: 'error', code: 'pollFailures', values: { count: '2' } }))
       await flaky.stop()
       run.mockRestore()
+    } finally { vi.useRealTimers() }
+  })
+  it('pauses GitHub reads while the token is held or down to its reserve, and reads again once it has budget', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let readsWait = true
+      const board = new HealthBoard()
+      const settings = SettingsSchema.parse({ sources: { github: { enabled: true, config: {} } } })
+      const sources = new SourceRegistry(() => settings, board)
+      healthOf.set(sources, board)
+      const value = host({ sources, github: () => ({ login: 'agent-bot', readsWait,
+        budget: { remaining: 120, limit: 5000, resetAt: '2026-12-02T14:13:00Z', at: '2026-12-02T14:00:00Z' } }) })
+      const disposers: (() => unknown)[] = []
+      applyGithub({ orchestrator: value, effect: (effect: () => () => unknown) => { disposers.push(effect()) } } as never)
+      const run = vi.spyOn(Commands.prototype, 'run')
+      // A held token makes no GitHub call at all: the Source reports the wait instead of failing the round.
+      await vi.waitFor(() => expect(value.health.github).toMatchObject({ state: 'paused', detail: expect.stringContaining('rate-limited') }))
+      expect(run).not.toHaveBeenCalled()
+      expect(value.health.github?.detail).toContain('120 left')
+      // Once a response shows the token has its budget back, the Source reads again.
+      readsWait = false
+      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.waitFor(() => expect(run).toHaveBeenCalled())
+      for (const dispose of disposers) await dispose()
+      run.mockRestore()
+      value.store.close()
     } finally { vi.useRealTimers() }
   })
   it('reports a failure that escapes the polling loop as its health instead of an unhandled rejection', async () => {
@@ -1390,7 +1515,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, idlePollSeconds: 600, failuresBeforeError: 3, notifications: true, reviewRequests: false, assignments: false, observeIssues: false,
-    observePulls: false, observeComments: false, observeCi: false, sweepSeconds: 3600, staleDraftSeconds: 3600, approvedSeconds: 3600 })
+    observePulls: false, observeComments: false, observeCi: false, sweepSeconds: 3600, staleDraftSeconds: 3600, approvedSeconds: 3600, reviewGates: [] })
 })
 describe('feishu event consumer', () => {
   let dir: string
@@ -1443,7 +1568,7 @@ describe('feishu event consumer', () => {
     const health = board.all
     const commands = new Commands(() => deployment, {}, controller.signal)
     const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment, ready: Promise.resolve(), configured: () => true,
-      receive: (trigger: Trigger) => engine.receive(trigger) }
+      receive: (trigger: Trigger) => engine.receive(trigger), github: () => ({ login: 'agent-bot', readsWait: false }) }
     const turnOff = () => store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: false, config: { chats: [] } } } }))
     return { ctx: sourceContextOf(deps, feishuKind), health, store, turnOff }
   }

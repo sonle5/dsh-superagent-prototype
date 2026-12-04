@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
+import { HoldsBanner } from './limits.tsx'
 import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
@@ -26,6 +27,7 @@ export function ExecutionStatus({ filter: current, state, reload }: {
   const action = paused ? 'resumeProcessing' : 'pauseProcessing'
   return <>
     <StatusHead hint={t('executionStatusIntro')} settings="execution" />
+    <HoldsBanner state={state} reload={reload} />
     <div className="dt-row-meta dt-status-line">
       <span className="dt-status-text" data-state={status.tone}>{status.label}</span>
       {!state.setup.problem && <>

@@ -8,7 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { FleetView } from './fleet.ts'
+import type { ClusterConnectForm, FleetView } from './fleet.ts'
 import type { ProviderControlView } from './providers.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
@@ -18,6 +18,15 @@ export type ThreadFilter = typeof THREAD_FILTERS[number]
 interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
+/** One connected cluster as Access → Clusters shows it; it never carries a token, key, or CA. */
+export interface ClusterView {
+  name: string
+  context: string
+  namespace: string
+  chips: string[]
+  state: 'connected' | 'tunnel-down' | 'auth-failed' | 'minter-expired'
+  expiresAt: string | null
+}
 export type ModelProxyProviderId = 'claude' | 'one-nexus' | 'openai'
 export interface ModelProxyView {
   status: string
@@ -102,6 +111,22 @@ export interface Api {
     restarting: boolean
     agentLogin: string
   } | { pending: string } }
+  'GET gateway/deployment/:id/clusters': { response: { clusters: ClusterView[] } }
+  /** `host-key-pending` asks the person to confirm `hostKeyFingerprint` and resend the form with it. */
+  'POST gateway/deployment/:id/clusters': { body: ClusterConnectForm; response: {
+    name: string
+    context: string
+    state: 'host-key-pending' | ClusterView['state']
+    authorizedKey: string
+    hostKeyFingerprint?: string
+    namespace?: string
+    chips?: string[]
+    expiresAt?: string | null
+  } }
+  'GET gateway/deployment/:id/clusters/:name/status': { response: ClusterView }
+  'POST gateway/deployment/:id/clusters/:name/renew': { response: { clusters: ClusterView[]; renewed: string[] } }
+  /** `authorizedKey` is the line to delete from the far end's authorized_keys. */
+  'DELETE gateway/deployment/:id/clusters/:name': { response: { name: string; removed: true; authorizedKey: string | null } }
   'DELETE gateway/session': { response: { signedOut: true } }
   'GET gateway/model-proxy': { response: ModelProxyView }
   'POST gateway/model-proxy/claude/connect': { response: { url: string; expiresAt: string } }
@@ -156,6 +181,7 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
+  'POST limits/resume': { response: { resumed: number; tickets: string[] } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
   'POST policy-sync/:id': { response: { policy: unknown } }
@@ -175,6 +201,11 @@ export const FLEET_ROUTES = [
   'POST gateway/deployment/:id/credentials',
   'POST gateway/deployment/:id/agent-device',
   'POST gateway/deployment/:id/agent-session',
+  'GET gateway/deployment/:id/clusters',
+  'POST gateway/deployment/:id/clusters',
+  'GET gateway/deployment/:id/clusters/:name/status',
+  'POST gateway/deployment/:id/clusters/:name/renew',
+  'DELETE gateway/deployment/:id/clusters/:name',
   'DELETE gateway/session',
   'GET gateway/model-proxy',
   'POST gateway/model-proxy/claude/connect',
@@ -210,6 +241,7 @@ export const DEPLOYMENT_ROUTES = [
   'POST tickets/:id/retry',
   'POST tickets/:id/stop',
   'POST executor/pause',
+  'POST limits/resume',
   'PUT settings/:block',
   'GET policy/history',
   'POST policy-sync/:id',

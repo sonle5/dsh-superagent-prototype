@@ -73,7 +73,7 @@ The prepare command and Executor instructions receive the same execution variabl
 | `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
 | `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
-Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
+Worker git takes its author and committer from the environment, set to the agent account and its no-reply email; `git commit --author` names another author, an amend keeps the commit's author, and the committer stays the agent account. Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
@@ -124,7 +124,7 @@ The workflow runs in the deployment whose account is listed first under `review.
 - **Linked Issues.** With `close_linked_issues`, it closes as completed each open Issue of the repository that the merged pull request's description names with a closing keyword, such as `Fixes #12`, and links the merge on it. GitHub does not apply closing keywords to every merge, so the Source closes them itself, and retries a close that failed on the next round.
 - **Evidence.** A pull request labelled with one of `evidence.areas` gets one notice per head commit unless the section of its description under `evidence.heading` holds an image or starts a line with `N/A — no user-visible change`. Images elsewhere in the description do not count.
 
-The Source's sweep then posts no "approved, but not merging" notice on the agent's own pull requests: the declared workflow merges them or says why not. A file that does not validate fails the poll round and shows in the Source's health. Review agents still never approve while a required check is red or still running on the head commit.
+The Source's sweep then posts no "approved, but not merging" notice on the agent's own pull requests: the declared workflow merges them or says why not. A file that does not validate fails the poll round and shows in the Source's health. Review agents still never approve while a required check is red or still running on the head commit. A review agent reports its findings by requesting changes and does not push to the pull request it reviews. When a person asks it to make the change, it pushes and requests that person's review instead of approving. The worker `gh` shim refuses an approval of a head commit the agent account authored or committed.
 
 ## How a Ticket ends
 
@@ -154,6 +154,8 @@ A Ticket a person spoke into after it started is marked `steered`, with the firs
 
 Sources poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. The GitHub Source reads a Thread without a live Ticket at most once per `idlePollSeconds` (default 600), starting from its read cursor. Afterwards, messages arrive only through ordinary intake: GitHub notifications or Feishu live events.
 
+A subscribed pull request's CI is a Trigger when its failing checks change, and once per head commit when its checks finish. Checks and commit statuses named in the GitHub Source's `reviewGates`, such as a `weighted approval` status that waits on a review, do not hold back that finished report, because the review they wait on may need it to wake.
+
 The GitHub Source also sweeps each open pull request the agent opened for a live Ticket, at most once per `sweepSeconds` (default 3600). A conflict with the base branch is a Trigger asking the worker to merge or rebase the base and resolve it, once per head commit. A draft whose Ticket last reported `ready`, `waiting` or `dropped` at least `staleDraftSeconds` (default 3600) ago is a Trigger asking the worker to finish it or close it with a reason, once per report. A pull request approved at least `approvedSeconds` (default 3600) ago that is not merging, because auto-merge is off, the branch rules block it, or CI failed or is running without auto-merge, gets one notice naming why per head commit and approval; the sweep reports CI and does not retry it. The Source marks a draft pull request's Thread with `draft`, and a Ticket's result posts no completion notice on it.
 
 With `reviewRequests` or `assignments` on, the GitHub Source also lists, at most once per `sweepSeconds`, the open Issues and pull requests assigned to the agent and the open pull requests that request its review, and reads each one's request events whatever their age. A request GitHub sent no notification for, such as a review request made with a workflow's `GITHUB_TOKEN`, therefore still arrives. Trigger IDs make requests already taken in duplicates. A failed listing or read fails the round and is retried in the next round.
@@ -164,8 +166,8 @@ With `reviewRequests` or `assignments` on, the GitHub Source also lists, at most
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx, a refused, reset or timed-out connection, or the normalized
-`TIMEOUT`, `TRANSPORT`, `SERVER`, `RATE_LIMIT` or `EMPTY_RESPONSE` code, is tried again first, three times with a growing backoff: a launch
+A passing failure of the model provider or the network, an HTTP 408 or 5xx, a refused, reset or timed-out connection, or the normalized
+`TIMEOUT`, `TRANSPORT`, `SERVER` or `EMPTY_RESPONSE` code, is tried again first, three times with a growing backoff: a launch
 runs again, and a worker whose turn failed is told to go on. A turn that exhausts its output-token ceiling follows the same continuation
 policy, up to the same three retries. A failed prepare command, such as one that ran out of disk space, clears the Ticket directory and runs again after 5 seconds, doubling up to 5 minutes, up to `executor.prepareRetries` times (20 by default, 0 to 100); a run that could not clear the directory is not tried again.
 
@@ -188,6 +190,24 @@ Its tools stay available, so a person can continue in the Session directly.
 
 Apart from those retries, a launch that failed is not tried again on its own. A failed Ticket retains the provider and model route, the failed stage, the Executor
 attempt and the provider retry count, so the panel can distinguish a provider outage from work that needs a different decision.
+
+### Shared limits hold work instead of failing it
+
+A provider cooldown (`429 model_cooldown`) is still held in place where the provider names it, as above, and its route is reported in the holds below. Any other spent shared limit — an HTTP 429, a rate limit or an exhausted quota — does not fail its Ticket. The Executor records a **hold** on the route that failed (provider and model, or the GitHub token), and the Ticket stays open and claimed. A held Executor route keeps launches and Input delivery back, and the worker's turn is cut off without a Report. The silence rule does not count time spent under a hold.
+
+A hard failure of the route itself is held the same way, and is not retried: a model the provider does not serve (`404 model_not_found`, such as `Model 'dsv41f' not found or no router available`) or no healthy worker behind it (`503 no_available_workers`, such as `No available workers (all circuits open or unhealthy)`). Waiting cannot change either, so the route is held until the settings name another one, a probe turn works, or a person resumes it, and no Ticket posts the provider's body per turn. Any other 404, such as a path the agent may not read, keeps its ordinary failure.
+
+A 401, or a credential that cannot be used, is no such limit: waiting does not renew it, so it fails the Ticket and shows on its account as **Failing**. A 429 that names no route keeps the passing retries below, as it had before holds existed.
+
+A hold ends on whichever comes first:
+
+1. **The settings change the route.** A save that switches the deployment's provider or model ends the holds on the old route at once through `Settings`' save listeners. A credential rotated through the provider's own profile is picked up by the next call, whose failure holds the route again.
+2. **A probe turn works.** The held route is probed with one spare turn that runs on it, in a spare probe Session of the deployment's own — never a Ticket's worker Session or a person's main Session, so nothing the probe says reaches them — or in the main Session while that one is idle and runs on the held route. The turn goes out on a backoff of 2 minutes doubling to 15, one spare turn at a time; a stated reset (`Retry-After`, a cooldown, `x-ratelimit-reset`) names one more check at that time and never keeps a hold alive. Only the turn's own end settles the probe: a turn that fails holds the route again with its failure, and a turn DSH never reports the end of settles nothing (`Sessions.probe` rejects with the failure; `LimitHolds.probeEnded` records it).
+3. **A person resumes it.** `POST limits/resume`, or **Resume now** in the panel, lifts every hold.
+
+The `limits` health entry names each held route, its last error, the reset the provider stated and the next check. When a hold ends, the tickets that waited go on by themselves, on whatever route the settings name then.
+
+GitHub follows the same rule for the deployment's own calls. Every response's rate-limit headers and the status of a refused one — a 429, or GitHub's secondary rate limit — update and can hold its token; a 401 is no hold, since waiting does not renew a credential, so it fails the read and shows as **Failing** on the account. A held token is probed on the same backoff with one read of its own, `gh api rate_limit`, which the hold never keeps back: a working answer shows the token's budget again and ends the hold, and a refusal counts as a failed probe. On the reading side: the deployment keeps that budget in the state directory for the GitHub Source's reads, and a token down to the 200 requests kept for queued writes, or held, pauses GitHub reads, which the Source reports as a paused state and ends its round at once without failing it, while comments, reviews and merges still go out. A worker's own `gh` is not wrapped, so what it spends of the token does not reach that budget; linking a token again starts a new one.
 
 A message to people about a failure keeps at most four lines of it: progress lines that commands such as `git checkout` redraw are dropped, and the full text stays in the Ticket's result.
 

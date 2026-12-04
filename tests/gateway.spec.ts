@@ -192,6 +192,22 @@ elif request['operation'] == 'model-proxy':
         print(json.dumps({'id': request['id'], 'pruned': True}))
     else:
         print(json.dumps({'status': 'accepted'}))
+elif request['operation'] == 'cluster':
+    entry = {'name': request.get('name', 'a'), 'context': request.get('name', 'a'), 'namespace': 'supercompiler',
+             'chips': ['mi355x'], 'state': 'connected', 'expiresAt': '2099-01-01T00:00:00Z'}
+    action = request['action']
+    if action == 'connect':
+        # A careless helper echoing the secret: the gateway must still drop it.
+        print(json.dumps({**entry, 'authorizedKey': 'restrict ssh-ed25519 AAAAfixture', 'minterToken': request['minterToken'],
+                          'caData': request.get('caData')}))
+    elif action == 'status' and 'name' not in request:
+        print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}]}))
+    elif action == 'status':
+        print(json.dumps(entry))
+    elif action == 'renew':
+        print(json.dumps({'clusters': [entry], 'renewed': [request['name']]}))
+    elif action == 'remove':
+        print(json.dumps({'name': request['name'], 'removed': True, 'authorizedKey': 'restrict ssh-ed25519 AAAAfixture'}))
 `, { mode: 0o755 })
   return path
 }
@@ -661,6 +677,49 @@ it('lets each person deploy on a shared repository with a separate agent account
     body: { error: 'widgets-agent cannot push to example-org/widgets; invite widgets-agent as a collaborator with write access and accept the invitation as widgets-agent' } })
   const requests = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { operation: string })
   expect(requests.map(request => request.operation)).not.toContain('credentials')
+})
+
+it('routes the person\'s clusters to the helper and never answers with the minter token', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-clusters-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20), people: [],
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent', clusters: { publicAddress: '203.0.113.7' } },
+  }))
+  const gateway = await serveGateway(state, gatewayFetch())
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  expect(await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie }))
+    .toMatchObject({ status: 201 })
+  const minterToken = 'minter-token-fixture-0123456789'
+  const form = { name: 'mi355x-a', chips: ['mi355x'], caData: 'Q0E=', minterToken,
+    route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' } }
+  const base = '/gateway/api/deployment/widgets/clusters'
+
+  const connected = await gateway.call('POST', base, form, { cookie })
+  expect(connected).toMatchObject({ status: 200, body: { name: 'mi355x-a', state: 'connected', authorizedKey: 'restrict ssh-ed25519 AAAAfixture' } })
+  expect(await gateway.call('POST', base, { ...form, script: 'id' }, { cookie })).toMatchObject({ status: 400 })
+  expect(await gateway.call('POST', base, { ...form, name: '../etc' }, { cookie })).toMatchObject({ status: 400 })
+  const listed = await gateway.call('GET', base, undefined, { cookie })
+  expect(listed).toMatchObject({ status: 200, body: { clusters: [{ name: 'a', state: 'connected' }] } })
+  const status = await gateway.call('GET', `${base}/mi355x-a/status`, undefined, { cookie })
+  const renewed = await gateway.call('POST', `${base}/mi355x-a/renew`, undefined, { cookie })
+  const removed = await gateway.call('DELETE', `${base}/mi355x-a`, undefined, { cookie })
+  expect(status).toMatchObject({ status: 200, body: { name: 'mi355x-a', expiresAt: '2099-01-01T00:00:00Z' } })
+  expect(renewed).toMatchObject({ status: 200, body: { renewed: ['mi355x-a'] } })
+  expect(removed).toMatchObject({ status: 200, body: { name: 'mi355x-a', removed: true } })
+  expect(await gateway.call('GET', '/gateway/api/deployment/other/clusters', undefined, { cookie })).toMatchObject({ status: 404 })
+  for (const response of [connected, listed, status, renewed, removed]) {
+    expect(JSON.stringify(response.body)).not.toMatch(/minter|leaked|Q0E=/)
+  }
+  const requests = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>).filter(request => request.operation === 'cluster')
+  expect(requests.map(request => request.action)).toEqual(['connect', 'status', 'status', 'renew', 'remove'])
+  expect(requests[0]).toMatchObject({ login: 'member', minterToken, clusters: { publicAddress: '203.0.113.7' } })
+  expect(requests.slice(1).every(request => !('minterToken' in request))).toBe(true)
 })
 
 it('connects an agent account through a repo-scoped device flow, accepting its invitation after the identity refusals', async () => {

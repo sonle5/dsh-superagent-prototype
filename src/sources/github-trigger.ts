@@ -108,14 +108,14 @@ export type GithubIssueEvent = z.infer<typeof IssueEventSchema>
 export const eventSender = (event: GithubIssueEvent): { login: string; type?: string } => event.assigner ?? event.actor
 /**
  * Builds the trigger for a request that the agent review a PR; the requester is its actor and the request addresses the agent.
- * The ID names the request event, so requesting the agent again produces a new Trigger.
+ * The ID names the request event, so requesting the agent again produces a new Trigger. `head` is the commit it asked about.
  */
-export function reviewRequestTrigger(pull: Opened, request: GithubIssueEvent): Trigger {
+export function reviewRequestTrigger(pull: Opened, request: GithubIssueEvent, head?: string): Trigger {
   return { id: key('github-review-request', String(pull.number), String(request.id)), source: SOURCE,
     threads: [{ source: SOURCE, id: String(pull.number) }], ...author(request.actor), at: request.created_at,
     text: `@${request.actor.login} requested your review of this pull request.\n\n${pull.title}\n\n${pull.body ?? ''}`.trimEnd(),
     addressed: 'mention', channel: githubChannel(pull.number, pull.html_url), url: pull.html_url,
-    meta: { number: pull.number, isPr: true, prAuthor: pull.user.login, kind: 'review_request' } }
+    meta: { number: pull.number, isPr: true, prAuthor: pull.user.login, kind: 'review_request', ...head ? { head } : {} } }
 }
 /**
  * Builds the trigger for assigning the agent to an Issue or PR; the assigner is its actor and the assignment addresses the agent.
@@ -136,9 +136,10 @@ export function branchCiTrigger(branch: string, sha: string, revision: number, s
     threads: [{ source: SOURCE, id: `ci:${branch}` }], actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
     text: summary, url, meta: { ci: true, branch, sha, revision } }
 }
-export function ciTrigger(pr: { number: number; html_url: string; user: { login: string } }, revision: number, summary: string): Trigger {
+export function ciTrigger(pr: { number: number; html_url: string; user: { login: string } }, revision: number, summary: string,
+  finished = false): Trigger {
   return { id: key('github-ci', String(pr.number), String(revision)), source: SOURCE, threads: [{ source: SOURCE, id: String(pr.number) }],
     actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
     text: summary, channel: githubChannel(pr.number), url: pr.html_url,
-    meta: { number: pr.number, isPr: true, prAuthor: pr.user.login, ci: true, revision } }
+    meta: { number: pr.number, isPr: true, prAuthor: pr.user.login, ci: true, revision, ...finished ? { finished: true } : {} } }
 }

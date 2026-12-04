@@ -33,6 +33,7 @@ import { legacyRequestRejection, matchesNativeToken } from './native-auth.ts'
 import { ProviderControlError, addProxyProvider, providerControl, resetProvider, saveProvider, syncProxyProviders,
   setProviderCredential } from './providers.ts'
 import { LIMITS } from '../limits.ts'
+import type { LimitHolds } from './limit-holds.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -44,6 +45,8 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
+  /** The model routes and GitHub tokens whose latest call failed a shared limit. */
+  readonly limits: Pick<LimitHolds, 'list' | 'resumeAll' | 'githubWaiting' | 'budget'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -129,9 +132,14 @@ function setupView(runtime: HttpHost) {
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
+  // The GitHub account's usability comes from the holds and the budget its latest response stated; its credential is what
+  // the deployment resolved at setup, unchanged.
+  const login = runtime.configured() ? runtime.deployment.github.login : undefined
+  const budget = login === undefined ? undefined : runtime.limits.budget(login)
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health }
+    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, holds: runtime.limits.list(),
+    ...login === undefined ? {} : { github: { login, readsWait: runtime.limits.githubWaiting(login), ...budget === undefined ? {} : { budget } } } }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
@@ -165,6 +173,9 @@ type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gate
   | 'PUT gateway/model-proxy/provider/:provider'
   | 'POST gateway/person' | 'POST gateway/deployment' | 'POST gateway/deployment/:id/credentials'
   | 'POST gateway/deployment/:id/agent-device' | 'POST gateway/deployment/:id/agent-session'
+  | 'GET gateway/deployment/:id/clusters' | 'POST gateway/deployment/:id/clusters'
+  | 'GET gateway/deployment/:id/clusters/:name/status' | 'POST gateway/deployment/:id/clusters/:name/renew'
+  | 'DELETE gateway/deployment/:id/clusters/:name'
 type FleetRouteKey = 'GET fleet' | 'POST deployments/:id/select' | 'POST fleet/:id/start' | 'POST fleet/:id/stop'
   | 'POST fleet/:id/restart' | 'POST fleet/:id/model-proxy/providers/:provider'
 type ControllerRouteKey = GatewayRouteKey | FleetRouteKey
@@ -174,6 +185,16 @@ type RouteHandler<K extends keyof Api> = (input: Input<K>) => ApiResponse<K> | P
 type Routes = { [K in Exclude<keyof Api, GatewayRouteKey | ProviderRouteKey>]: RouteHandler<K> }
 type ControllerRoutes = { [K in ControllerRouteKey | ProviderRouteKey]: RouteHandler<K> }
 type RouteTable = { [K in keyof Api]?: RouteHandler<K> }
+const ClusterConnectBody = z.object({
+  name: z.string().regex(/^[a-z0-9-]{1,32}$/, 'cluster name'),
+  namespace: z.string().min(1).optional(),
+  chips: z.array(z.string().min(1)).default([]),
+  route: z.object({ host: z.string().min(1), user: z.string().min(1), apiHostPort: z.string().min(1) }),
+  tlsServerName: z.string().min(1).optional(),
+  caData: z.string().min(1).optional(),
+  minterToken: z.string().min(1),
+  hostKeyFingerprint: z.string().min(1).optional(),
+})
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
@@ -252,6 +273,8 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
+    // Resume now: lifts every hold, and starts the tickets that waited on one on the route the settings name now.
+    'POST limits/resume': () => runtime.limits.resumeAll(),
     'PUT settings/:block': async ({ params, body }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
@@ -353,6 +376,13 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
       const request = z.object({ device_code: z.string().min(1) }).parse(await body())
       return fleet.completeAgentDevice(params.id, request.device_code)
     }),
+    // The gateway and its helper validate the form; the panel's minter token goes no further than the gateway request.
+    'GET gateway/deployment/:id/clusters': ({ params }) => gateway(() => fleet.listGatewayClusters(params.id)),
+    'POST gateway/deployment/:id/clusters': async ({ params, body }) => gateway(async () =>
+      fleet.connectGatewayCluster(params.id, ClusterConnectBody.parse(await body()))),
+    'GET gateway/deployment/:id/clusters/:name/status': ({ params }) => gateway(() => fleet.gatewayClusterStatus(params.id, params.name)),
+    'POST gateway/deployment/:id/clusters/:name/renew': ({ params }) => gateway(() => fleet.renewGatewayCluster(params.id, params.name)),
+    'DELETE gateway/deployment/:id/clusters/:name': ({ params }) => gateway(() => fleet.removeGatewayCluster(params.id, params.name)),
     'POST deployments/:id/select': ({ params }) => select(params.id),
     'POST fleet/:id/start': ({ params }) => control(params.id, 'start'),
     'POST fleet/:id/stop': ({ params }) => control(params.id, 'stop'),

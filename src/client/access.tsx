@@ -2,9 +2,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import { usePoll, type SettingsView } from './api.ts'
+import { UsabilityTag, heldBy, type Hold } from './limits.tsx'
 import { Button, Icon, Input, Tag } from './controls.tsx'
-import { useAction, usePanel } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { AnthropicAccounts } from './providers.tsx'
+import { AccessClusters } from './clusters.tsx'
 import { Field, Fields } from './settings-kit.tsx'
 import { errorText, when } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
@@ -48,6 +50,8 @@ export function AccessSettings() {
     () => deployment && access.data?.proxy ? call('GET fleet/:id/providers', { id: deployment.id }) : Promise.resolve(undefined),
     [call, deployment?.id, access.data?.proxy?.baseURL],
   )
+  // How the model routes and the GitHub token can be used: the holds and budgets the deployment reports.
+  const panel = usePanelData()
   const roles = usePoll(
     () => deployment ? call('GET settings') : Promise.resolve<SettingsView | undefined>(undefined),
     [call, deployment?.id],
@@ -155,6 +159,9 @@ export function AccessSettings() {
   const gateway = access.data.gateway
   const proxy = access.data.proxy
   const connectedAgent = agentLogin ?? deployment?.agentLogin
+  const holds: Hold[] = panel.state?.holds ?? []
+  const github = panel.state?.github
+  const githubHold = holds.find(hold => hold.kind === 'github')
   const unprotected = proxy ? control.data?.providers.filter(item => item.baseURL && item.baseURL !== proxy.baseURL) ?? [] : []
   return <div className="dt-form dt-access">
     {access.error && <p className="dt-error" role="status">{access.error.message}</p>}
@@ -174,6 +181,10 @@ export function AccessSettings() {
       <div className="dt-access-row">
         <div>
           <strong>{connectedAgent ? t('accessAgentConnected', { login: connectedAgent }) : t('accessAgentNotConnected')}</strong>
+          <UsabilityTag hold={githubHold} />
+          {github?.budget && <p className="dt-hint">{t('limitsGithubBudget', { login: github.login,
+            remaining: String(github.budget.remaining), limit: String(github.budget.limit || '?'),
+            reset: github.budget.resetAt ? t('limitsGithubResets', { at: authTime(github.budget.resetAt, t('lang')) ?? '' }) : '' })}</p>}
           {deployment && <p className="dt-hint dt-mono">{deployment.repository}</p>}
         </div>
         {agentDevice ? <Button variant="ghost" size="sm" onClick={() => setAgentDevice(undefined)}>{t('accessAgentCancel')}</Button>
@@ -203,12 +214,18 @@ export function AccessSettings() {
       <Hint>{t('accessModelsHint')}</Hint>
       {!proxy ? <Hint>{t('gatewaySignIn')}</Hint> : <>
         <div className="dt-access-grid">
-          {proxy.providers.map(item => <article className="dt-card dt-access-card" key={item.id}>
+          {proxy.providers.map(item => {
+            // The account hold shows what the credential state cannot: a cooldown, a quota or the last error behind it.
+            const profile = control.data?.providers.find(provider => provider.id === item.id)
+            const held = heldBy(holds, item.id === 'claude' ? [item.id, ...proxy.anthropicAccounts.map(account => account.id)] : [item.id])
+            return <article className="dt-card dt-access-card" key={item.id}>
             <div className="dt-card-head"><span className="dt-card-title">{item.label}</span>
-              <Tag tone={tone(cardState(item, proxy.anthropicAccounts))}>{cardState(item, proxy.anthropicAccounts)}</Tag></div>
+              <Tag tone={tone(cardState(item, proxy.anthropicAccounts))}>{cardState(item, proxy.anthropicAccounts)}</Tag>
+              <UsabilityTag hold={held} /></div>
             <p className="dt-mono">{item.id}</p>
             {item.id === 'claude' && <>
-              <AnthropicAccounts accounts={proxy.anthropicAccounts} onRemoved={access.reload} />
+              <AnthropicAccounts accounts={proxy.anthropicAccounts} onRemoved={access.reload} holds={holds}
+                behind={profile?.baseURL === proxy.baseURL ? proxy.anthropicAccounts.map(account => account.id) : []} />
               <div className="dt-row-buttons">
                 <Button variant={proxy.anthropicAccounts.length ? 'outline' : 'primary'} size="sm" icon={<Icon name="shield" size={14} />}
                   disabled={claudeWaiting} onClick={() => { void connectClaude() }}>{claudeWaiting ? t('accessClaudeWaiting')
@@ -226,7 +243,7 @@ export function AccessSettings() {
             </p>}
             {item.id === 'claude' && loginUrl && <a className="dt-inline-link" href={loginUrl} target="_blank"
               rel="noopener noreferrer">{t('accessClaudeLink')}</a>}
-          </article>)}
+          </article> }) }
         </div>
         <form className="dt-form dt-access-provider" onSubmit={event => { void saveProvider.run(event) }}>
           <strong>{t('accessProviderKeyTitle')}</strong>
@@ -248,6 +265,7 @@ export function AccessSettings() {
           {t('accessUnprotected', { providers: unprotected.map(item => item.id).join(t('listSeparator')) })}</p>}
       </>}
     </Section>
+    <AccessClusters signedIn={Boolean(gateway.login)} />
     <Section title={t('accessRolesTitle')}>
       {roles.data ? <dl className="dt-kv dt-access-routes">
         <dt>{t('accessEvalRoute')}</dt><dd>{route(roles.data.blocks.eval.value) ?? t('accessRouteUnset')}</dd>

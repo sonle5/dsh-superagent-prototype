@@ -36,6 +36,8 @@ declare module '@deepseek-ai/cordis' {
 const NATIVE_API = '/orchestrator/native/api'
 /** How often the controller checks `gateway.json` for a sign-in or sign-out. */
 const GATEWAY_SESSION_POLL_MS = 1_000
+/** How often the controller checks the merged deployment list for added or removed deployments. */
+const FLEET_DEPLOYMENTS_POLL_MS = 5_000
 const NATIVE_MUX = '/orchestrator/native/remote.mux'
 const PEER_NATIVE_MUX = 'orchestrator/native/remote.mux'
 export const INTERNAL_REQUEST_HEADER = 'x-orchestrator-request'
@@ -1793,6 +1795,38 @@ function reconnectOnGatewaySignIn(stateDir: string, carriers: ReadonlySet<WebSoc
 }
 
 /**
+ * Close every Desktop carrier with 1012 when the merged deployment list gains or loses a deployment, so Desktop reopens
+ * merged streams that include deployments created after the carriers opened.
+ * @param stateDir - Controller state directory holding `fleet.json` and `gateway.json`.
+ * @param carriers - Open Desktop carriers.
+ * @returns Disposer stopping the poll.
+ */
+function reconnectOnFleetChange(stateDir: string, carriers: ReadonlySet<WebSocket>): () => void {
+  const fleet = new Fleet(stateDir)
+  let current: string | undefined
+  let checking = false
+  const check = async (): Promise<void> => {
+    if (checking) return
+    checking = true
+    try {
+      const next = (await fleet.deploymentIds()).join('\n')
+      if (current !== undefined && next !== current) {
+        for (const client of carriers) client.close(1012, 'Gateway fleet changed')
+      }
+      current = next
+    } catch {
+      // An unreadable registry or unreachable gateway reports its error through `Fleet`; the last list stays current.
+    } finally {
+      checking = false
+    }
+  }
+  void check()
+  const timer = setInterval(() => void check(), FLEET_DEPLOYMENTS_POLL_MS)
+  timer.unref()
+  return () => clearInterval(timer)
+}
+
+/**
  * Register the controller or repository half of native DSH Session routing.
  * @param ctx - Host context with Connection and Web server services.
  * @param stateDir - Controller registry directory.
@@ -1809,6 +1843,7 @@ export function registerNativeTransport(ctx: Context, stateDir: string, role: Na
   if (role === 'control') {
     const state: NativeControllerState = { eventClients: new Map(), carriers: new Set() }
     disposers.push(reconnectOnGatewaySignIn(stateDir, state.carriers))
+    disposers.push(reconnectOnFleetChange(stateDir, state.carriers))
     const auth = repositoryAuth(ctx)
     const localNonce = randomBytes(32).toString('base64url')
     const control = controllerUpgrade(ctx, stateDir, server, state)

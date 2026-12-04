@@ -40,6 +40,30 @@ it('shows the Anthropic card as connected and drops the pool tag once every acco
   expect(text()).not.toContain(zh.accessAnthropicNotShared)
 })
 
+it('shows each account as usable or not: the GitHub token with its budget, and a held model route as rate-limited', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  // The agent account the deployment was linked with, which its badge shows whatever the fleet registry recalls.
+  const linked = { ...server.fleet, deployments: server.fleet.deployments.map(item => ({ ...item, agentLogin: 'agent-bot' })) }
+  const fleet = server.fleet
+  server.fleet = linked
+  onTestFinished(() => { server.fleet = fleet })
+  server.holds = [{ kind: 'github', key: 'github:agent-bot', label: 'github / @agent-bot', provider: 'github', model: 'agent-bot',
+    error: '403 secondary rate limit', at: '2026-12-02T10:02:00.000Z', probes: 0 },
+  { kind: 'model', key: 'model:claude:*', label: 'claude / all models', provider: 'claude', model: '',
+    error: '429 model_cooldown: the Claude credential is cooling down', at: '2026-12-02T10:02:00.000Z', probes: 0 }]
+  accessPage()
+  await mount()
+  // The credential state is what it was; beside it, whether the account can be used, and the token's budget.
+  expect(text()).toContain(zh.accessAgentConnected.replace('{login}', 'agent-bot'))
+  expect(text()).toContain('限流中，下次检查')
+  expect(text()).toContain('4800/5000')
+  // The GitHub hold is the token's, so an account that works again says so: Available.
+  expect(all('.dt-access-accounts .dt-tag').map(tag => tag.textContent)).toContain(zh.limitsAvailable)
+  server.holds = []
+})
+
 it('writes agent and model credentials without redisplaying them', async () => {
   server.gatewayStatus = {
     configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
@@ -157,4 +181,35 @@ it('removes one Anthropic account from the pool only after confirmation', async 
   expect(server.requests).toContainEqual(expect.objectContaining({ method: 'DELETE',
     path: 'gateway/model-proxy/claude/accounts/nexus13-legacy.json' }))
   expect(all('.dt-access-accounts li').map(item => item.querySelector('span')?.textContent)).toEqual(['alice@example.com'])
+})
+
+it('connects a cluster after the host key is confirmed and never redisplays the minter token', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  accessPage()
+  await mount()
+  expect(text()).toContain(zh.accessClustersNone)
+  await type(field<HTMLInputElement>(zh.accessClustersName), 'mi355x-a')
+  await type(field<HTMLInputElement>(zh.accessClustersHost), 'bastion.example.com')
+  await type(field<HTMLInputElement>(zh.accessClustersUser), 'ops')
+  await type(field<HTMLInputElement>(zh.accessClustersApi), '10.0.0.10:6443')
+  await type(field<HTMLInputElement>(zh.accessClustersMinter), 'minter-token-fixture-0123456789')
+  await click(zh.accessClustersConnect)
+  // The first submit only scans the host key: the person adds the key line on the far end and confirms the fingerprint.
+  expect(server.clusterForms).toEqual([expect.not.objectContaining({ hostKeyFingerprint: expect.anything() })])
+  expect(text()).toContain('restrict,port-forwarding ssh-ed25519 AAAAfixture')
+  expect(text()).toContain('SHA256:fixtureFixtureFixtureFixtureFixtureFixture0')
+  await click(zh.accessClustersConfirm)
+  expect(server.clusterForms.at(-1)).toEqual({ name: 'mi355x-a', chips: [], minterToken: 'minter-token-fixture-0123456789',
+    route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+    hostKeyFingerprint: 'SHA256:fixtureFixtureFixtureFixtureFixtureFixture0' })
+  await settle()
+  const card = all('.dt-access-card').find(item => item.textContent?.includes('mi355x-a'))!
+  expect(card.textContent).toContain('connected')
+  expect(text()).not.toContain('minter-token-fixture')
+
+  await click([...card.querySelectorAll('button')].find(button => button.textContent === zh.accessClustersRemove)!)
+  expect(server.requests.some(request => request.method === 'DELETE' && request.path === 'gateway/deployment/inference-support-loop/clusters/mi355x-a')).toBe(true)
+  expect(text()).toContain(zh.accessClustersDeleteKey)
 })

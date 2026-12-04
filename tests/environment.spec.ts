@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, WORKER_MARKER, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -16,6 +16,8 @@ vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
+/** Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins and echoes every other call. */
+const headOf = (author: string, committer: string): string => `case "$*" in\n  "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;\n  "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;\n  *) for arg; do printf "%s|" "$arg"; done;;\nesac`
 /** Worker shell environment after DSH strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
@@ -32,6 +34,21 @@ describe('worker shims', () => {
     const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: path }, timeout: 10_000 })
     expect(JSON.parse(stdout)).toEqual({ login: 'agent-bot', config: `${dir}/agent-config`, path: [join(dir, 'venv'), join(dir, 'real'), '/usr/bin', '/bin'].join(':') })
   })
+  it('strip the shim directory from PATH under another spelling, and fail instead of running again when PATH still reaches it', async () => {
+    program(join(dir, 'real', 'gh'), 'echo real')
+    const wrapper = program(join(dir, 'gh-agent'), 'exec gh "$@"')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    const bin = workerBin(dir)
+    symlinkSync(bin, join(dir, 'bin-link'))
+    for (const spelling of [`${bin}/`, join(dir, 'bin-link')]) {
+      const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: [spelling, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 })
+      expect(stdout).toBe('real\n')
+    }
+    // A wrapper that puts the shim directory back on PATH would otherwise exec the shim and itself without end.
+    program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
+    await expect(exec(join(bin, 'gh'), ['api', 'user'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 }))
+      .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('reached itself again') })
+  })
   it('make `lark-cli` fail without a Feishu bot and each blocked command fail with the agent\'s login', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), ['personal-gh'])
     const bin = workerBin(dir)
@@ -47,7 +64,7 @@ describe('worker shims', () => {
     expect(readdirSync(bin)).not.toContain('git')
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
-    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
+    const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
     const run = async (...args: string[]) => (await exec(join(workerBin(dir), 'gh'), args)).stdout.split('|').slice(0, -1)
     const marked = (body: string) => body ? `${body}\n\n${WORKER_MARKER}` : WORKER_MARKER
@@ -73,10 +90,79 @@ describe('worker shims', () => {
     expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
     expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
   })
+  it('refuse an approval of a pull request whose head commit the agent account authored or committed', async () => {
+    const log = join(dir, 'gh.log')
+    const shim = join(workerBin(dir), 'gh')
+    const setup = async (author: string, committer: string) => {
+      const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, committer)}`)
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    }
+    for (const [author, committer] of [['agent-bot', 'web-flow'], ['alice', 'Agent-Bot']] as const) {
+      await setup(author, committer)
+      // `gh` accepts its global flags before the subcommand, so each of these reaches the same review; a guard that read
+      // only the first two arguments would let the `-R`/`--repo` forms through.
+      for (const args of [
+        ['pr', 'review', '7', '--approve'],
+        ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'],
+        ['pr', 'review', '--repo=o/r', '7', '-a'],
+        ['-R', 'o/r', 'pr', 'review', '7', '--approve'],
+        ['--repo', 'o/r', 'pr', 'review', '7', '--approve'],
+        ['--repo=o/r', 'pr', 'review', '7', '-a'],
+        ['pr', 'review', '7', '--approve=true'],
+      ]) {
+        await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
+      }
+    }
+    expect(readFileSync(log, 'utf8')).toContain('pr view 7 --repo o/r --json url,headRefOid')
+    expect(readFileSync(log, 'utf8')).toContain('api repos/o/r/commits/abc123')
+    expect(readFileSync(log, 'utf8')).not.toContain('pr review')
+    // A flag value that reads like the subcommand must not move where the subcommand is found.
+    await expect(exec(shim, ['pr', 'review', '7', '--approve', '-b', 'pr review'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
+    await setup('alice', 'web-flow')
+    expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    const broken = program(join(dir, 'gh-agent'), 'case "$1 $2" in "pr view") exit 1;; esac\nfor arg; do printf "%s|" "$arg"; done')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [])
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
+  })
+  it('read the head commit of an approval through a wrapper that calls `gh` by name once, and refuse the approval when the wrapper reaches the shim again', async () => {
+    const log = join(dir, 'gh.log')
+    program(join(dir, 'real', 'gh'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow')}`)
+    const wrapper = program(join(dir, 'gh-agent'), `echo wrapper >> ${log}\nexec gh "$@"`)
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [])
+    const bin = workerBin(dir)
+    const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
+    expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
+    // Each of the two lookups and the review runs the wrapper once; none passes through the shim again.
+    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(3)
+    program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
+    await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
+      .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
+  })
+  it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
+    const gh = program(join(dir, 'gh-agent'), 'for arg; do printf "%s|" "$arg"; done')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [])
+    const shim = join(workerBin(dir), 'gh')
+    // `--body-file` and `-F body=@file` read the file, and a file that holds only the path is refused as well.
+    writeFileSync(join(dir, 'path.md'), '@/tmp/reply.md\n')
+    for (const args of [['pr', 'comment', '7', '--body', '@/tmp/reply.md'], ['issue', 'comment', '7', '-b@/tmp/reply.md'], ['pr', 'review', '7', '--body=@reply.md'],
+      ['issue', 'close', '5', '-c', '@./reply.txt'], ['pr', 'comment', '7', '--body-file', join(dir, 'path.md')], ['pr', 'review', '7', '--approve', `-F${join(dir, 'path.md')}`],
+      ['api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-f', 'body=@/tmp/reply.md'], ['api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-F', `body=@${join(dir, 'path.md')}`]]) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('only the file name') })
+    }
+    const run = async (...args: string[]) => (await exec(shim, args)).stdout.split('|').slice(0, -1)
+    writeFileSync(join(dir, 'reply.md'), 'From a file\n')
+    expect(await run('pr', 'comment', '7', '--body-file', join(dir, 'reply.md'))).toEqual(['pr', 'comment', '7', '--body', `From a file\n\n${WORKER_MARKER}`])
+    expect(await run('api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-F', `body=@${join(dir, 'reply.md')}`)).toEqual(
+      ['api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-F', `body=From a file\n\n${WORKER_MARKER}`])
+    expect(await run('pr', 'comment', '7', '--body', '@sonle5')).toEqual(['pr', 'comment', '7', '--body', `@sonle5\n\n${WORKER_MARKER}`])
+    expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
+  })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
+    // `github-linked-at` records when the agent's token was saved, which starts its rate-limit budget.
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
@@ -93,20 +179,21 @@ describe('worker shims', () => {
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
     legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
   })
 })
 
 describe('agent git configuration', () => {
-  it('ignores the operator\'s global and system git configuration, also after DSH drops credential-shaped variables', async () => {
+  it('commits as the agent account and ignores the operator\'s global and system git configuration, also after DSH drops credential-shaped variables', async () => {
     const home = join(dir, 'home'); mkdirSync(home)
     // Operator configuration that rewrites HTTPS to SSH, enables commit signing, and sets a credential helper.
     writeFileSync(join(home, '.gitconfig'), '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n[commit]\n\tgpgsign = true\n[credential]\n\thelper = osxkeychain\n')
     const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: '/opt/agent tools/gh' } })
     await writeEnvironment(deployment, [])
     // Operator identity variables and git's fallback from the OS username must not apply to worker commits.
-    const env = workerEnv({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com', ...agentVariables(dir) })
+    const operator = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com' }
+    const env = workerEnv({ ...operator, ...agentVariables(dir), ...agentIdentity(deployment.github) })
     const git = async (...args: string[]): Promise<string> => (await exec('git', args, { cwd: dir, env })).stdout.trim()
     await git('init', '-q', 'repo')
     await exec('git', ['-C', 'repo', 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'], { cwd: dir, env })
@@ -115,11 +202,16 @@ describe('agent git configuration', () => {
     expect(await git('config', '--get-all', 'credential.helper')).toBe('')
     await expect(git('config', 'commit.gpgsign')).rejects.toThrow()
     await expect(git('config', 'core.abbrev')).rejects.toThrow()
-    expect(env).not.toHaveProperty('GIT_AUTHOR_NAME')
-    expect(env).not.toHaveProperty('GIT_COMMITTER_EMAIL')
-    await expect(git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'without identity')).rejects.toMatchObject({ stderr: expect.stringContaining('no email was given') })
-    await git('-C', 'repo', '-c', 'user.name=Alice', '-c', 'user.email=alice@example.com', 'commit', '--allow-empty', '-q', '-m', 'with identity')
-    expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <alice@example.com> / Alice <alice@example.com>')
+    await git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'as the agent')
+    expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('agent-bot <7+agent-bot@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
+    await git('-C', 'repo', 'commit', '--allow-empty', '-q', '--author', 'Alice <1+alice@users.noreply.github.com>', '-m', 'for a person')
+    expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <1+alice@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
+    // An amend keeps the commit's author and takes the committer from the agent identity.
+    await git('-C', 'repo', 'commit', '--amend', '--allow-empty', '--no-edit', '-q')
+    expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <1+alice@users.noreply.github.com> / agent-bot <7+agent-bot@users.noreply.github.com>')
+    // Without the agent identity, git refuses to commit rather than guess one.
+    const anonymous = workerEnv({ ...operator, ...agentVariables(dir) })
+    await expect(exec('git', ['-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'without identity'], { cwd: dir, env: anonymous })).rejects.toMatchObject({ stderr: expect.stringContaining('no email was given') })
   })
 })
 

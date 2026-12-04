@@ -28,7 +28,7 @@ import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { observePull, pullOf } from '../src/sources/github-pull.ts'
-import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { agentIdentity, agentVariables, credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
@@ -137,6 +137,8 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
 }
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
+  // Start without the variables the runtime sets, so the restore assertions hold when the suite runs inside a worker.
+  for (const name of Object.keys({ ...agentVariables(directory), ...agentIdentity({ login: '', noreply: '' }) })) vi.stubEnv(name, undefined)
   subprocess.spawn.mockClear()
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: `agent/${String(runtime.store.tickets.list()[0]?.execution?.name)}`, sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
@@ -219,7 +221,7 @@ beforeEach(async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
   deliveries.mockClear()
 })
-afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(directory, { recursive: true, force: true }) })
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
@@ -230,7 +232,9 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(ticket).not.toHaveProperty('ended')
   // The ticket's execution environment is fixed at accept time: its directory under the execution root, and the Sources' values from its Trigger.
   expect(ticket.execution!.directory).toBe(join(directory, 'work', ticket.execution!.name))
-  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
+  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '',
+    // The gateway's cluster views sit in the person's home, two levels above the deployment's state.
+    DSH_SUPERAGENT_KUBECONFIG: join(directory, '..', '..', '.kube', 'clusters'), DSH_SUPERAGENT_CLUSTERS: join(directory, '..', '..', '.kube', 'clusters.json') })
   expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String) })])
   expect(sessionId).toBe(`worker-${ticket.id}`)
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
@@ -1076,21 +1080,23 @@ it('runs setup again while the Feishu bot check failed, and restores the process
 
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
   expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
   expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
   expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
-  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
+  expect(process.env).toMatchObject({ GIT_AUTHOR_NAME: 'agent-bot', GIT_COMMITTER_EMAIL: '7+agent-bot@users.noreply.github.com' })
   expect(process.env.PATH?.split(':')[0]).toBe(bin)
   await next.stop()
   expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
+  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
   expect(process.env.PATH?.split(':')).not.toContain(bin)
 })
 
@@ -1108,9 +1114,10 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
   await save([])
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -1182,8 +1189,12 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 
 it('lets the agent approve as a requested reviewer, but never its own PR or for another reviewer', () => {
   const delivery = runtime.prompts.current().config.delivery
-  expect(delivery).toContain('When the agent account is a requested reviewer of a PR it did not open, submit an approving review once no finding of yours is open at the head commit')
-  expect(delivery).toContain('Never approve a PR the agent account opened, approve or merge on behalf of another reviewer, or merge a PR you did not open.')
+  expect(delivery).toContain('When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it')
+  expect(delivery).toContain('Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.')
+  // "Never merge a PR you did not open" must not read as a ban on approving such a PR (#64).
+  expect(delivery).toContain('Never merge a PR you did not open; this limits merging, not approving.')
+  expect(delivery).not.toContain('or merge a PR you did not open.')
+  expect(delivery).toContain("never push to the PR you review; its author makes the change.")
   expect(delivery).not.toContain('Never approve or merge on behalf of a reviewer.')
 })
 
@@ -1472,6 +1483,30 @@ it('records a report, the PR it binds and its relay together, or none of them', 
   expect(after.assignments).toEqual(before.assignments)
   await runtime.idle()
   expect(relays(runtime.masterId)).toEqual([])
+})
+
+it('refuses a ready or dropped report of a review request until the agent account has submitted a review on the head commit', async () => {
+  const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
+  const { ticket, sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  let reviews: object[] = [{ id: 1, user: { login: 'Agent-Bot' }, state: 'CHANGES_REQUESTED', commit_id: 'old-head' }, { id: 2, user: { login: 'agent-bot' }, state: 'PENDING', commit_id: 'head-64' }]
+  vi.mocked(Commands.prototype.gh).mockImplementation(async args => args[1]?.endsWith('/reviews?per_page=100') ? [reviews]
+    : args[1]?.includes('/pulls/') ? { state: args[1].endsWith('/64') ? 'open' : 'closed', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64', head: { ref: 'feature/x', sha: 'head-64', repo: { full_name: 'acme/widgets' } } }
+      : { default_branch: 'master', permissions: { push: true } })
+  // A review on an older head, or one still pending, is not a review of this head.
+  await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })).rejects.toThrow('agent-bot has submitted no review on #64 at commit head-64')
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).not.toHaveProperty('report')
+  await expect(runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'Follow-up needs nothing.' })).rejects.toThrow('has submitted no review on #64')
+  await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Cannot submit the review.' })
+  reviews = [...reviews, { id: 3, user: { login: 'agent-bot' }, state: 'CHANGES_REQUESTED', commit_id: 'head-64' }]
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Requested changes on #64.' })
+  // A closed PR needs no review.
+  const other = await acceptedTicket({ ...comment, id: 'review-request-65', threads: [{ source: 'github', id: '65' }], meta: { number: 65, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  reviews = []
+  await runTool(other.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Closed before review.' })
+  // A review of the commit an earlier head still names counts when the author pushes and requests the review again.
+  const again = await acceptedTicket({ ...comment, id: 'review-request-66', threads: [{ source: 'github', id: '66' }], meta: { number: 66, isPr: true, prAuthor: 'alice', kind: 'review_request', head: 'old-head' } })
+  reviews = [{ id: 4, user: { login: 'agent-bot' }, state: 'COMMENTED', commit_id: 'old-head' }]
+  await runTool(again.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Left findings on #66 at old-head.' })
 })
 
 it('tells the main Session of each requeue of the same Trigger', async () => {
@@ -1976,4 +2011,18 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('holds the GitHub token on a 429 or a secondary rate limit, and a 401 is no hold', () => {
+  const response = (headers: Record<string, string | undefined>) =>
+    (runtime as unknown as { githubResponse(headers: Record<string, string | undefined>): void }).githubResponse(headers)
+  const login = runtime.setup.configured() ? runtime.deployment.github.login : 'the agent'
+  // A 401 is no hold — waiting does not renew a credential — so it fails the read and holds nothing.
+  response({ status: '401', message: 'Bad credentials' })
+  expect(runtime.limits.githubHold(login)).toBeUndefined()
+  // A secondary rate limit is no spendable budget and states no end: the token is held, and its probe reads it again.
+  response({ status: '403', message: 'You have exceeded a secondary rate limit' })
+  expect(runtime.limits.githubHold(login)).toMatchObject({ error: expect.stringContaining('secondary rate limit') })
+  expect(runtime.limits.githubWaiting(login)).toBe(true)
+  expect(runtime.health.limits).toMatchObject({ state: 'paused', detail: expect.stringContaining(`github / @${login}`) })
 })

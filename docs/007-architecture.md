@@ -205,7 +205,7 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 Each launch arms an in-process check that runs every `executor.silenceMinutes`: when the Assignment is still the running one, its Session is not running, and it has no handing-off Report, no open question and no waiting Input, the check records a `failed` Report, which relays the failure and its fallback result. Failure text in relays and fallback results passes through `briefFailure` (`src/app/notices.ts`).
 
-Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. Normalized `TIMEOUT`, `TRANSPORT`, `SERVER`, `RATE_LIMIT` and `EMPTY_RESPONSE` failures use the same path, as does a turn that reaches its output-token ceiling. The final failed Report retains the provider route, model, failure stage, Executor attempt and provider retry count for the panel. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
+Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. Normalized `TIMEOUT`, `TRANSPORT`, `SERVER` and `EMPTY_RESPONSE` failures use the same path, as does a turn that reaches its output-token ceiling. A provider cooldown is held in place (above); any other spent shared limit on a named route (an HTTP 429, a rate limit or a quota) holds that route instead, keeping the ticket open and claimed until a probe turn on the route works (see [003 Execution](003-execution.md)); a 401 or a credential that cannot be used fails the ticket. The final failed Report retains the provider route, model, failure stage, Executor attempt and provider retry count for the panel. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
@@ -335,6 +335,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/sessions.ts` | Sessions |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
+| `src/app/limit-holds.ts` | `LimitHolds`: the stored holds on model routes and GitHub tokens, their probes on backoff and stated reset times, the GitHub budgets every response updates, and Resume now |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and applies the current role model to a Session's next request |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
@@ -394,7 +395,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/fleet.tsx` | The native fleet page: deployment health, load, recent Tickets and Trigger Threads, workspace paths, logs, lifecycle actions and context switching |
+| `src/client/limits.tsx` | Model route and GitHub token usability: the Available, Rate-limited and Failing tags of an account, the hold banner with Resume now, and the stated budget |
 | `src/client/access.tsx` | The cloud identity and credential plane: human sign-out, deployment agent token, protected Claude/OneNexus/OpenAI gateway status and write-only actions, deployment migration, and effective Eval/Executor routes |
+| `src/client/clusters.tsx` | Access → Clusters: the person's connected Kubernetes clusters with state and token expiry, the two-step connect form (host-key fingerprint confirmation; the minter token is write-only), renew, and remove with the key line to delete on the far end |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -440,6 +443,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/limit-holds.spec.ts` | Holds on model routes and GitHub tokens, their probes, a settings switch, Resume now, and a GitHub budget down to its reserve |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/gateway.spec.ts` | The public gateway: GitHub device and organization sign-in, session-cookie and native-token issuance, per-person registry isolation, self-service onboarding, agent- and model-credential provisioning, trusted-controller enforcement, same-origin admission, and deployment management/native HTTP/WebSocket forwarding |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
@@ -461,6 +465,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/push-discipline.spec.ts` | The reviewer-credit commands of the Delivery requirements, replayed on a local remote: a review answer and its credit arrive in one push |
+| `tests/gh-permission-claim.spec.ts` | The Delivery requirements' second opinion on a failed `gh pr create`, replayed with a `gh` that fails as on deepseek-harness#223 and still opens the PR |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux`, `dsh` and management API processes |
@@ -556,7 +561,7 @@ Each Executor has six application tools:
 | --- | --- |
 | `orchestrator_read` | Read resources available to its own Ticket |
 | `orchestrator_ack` | Acknowledge a request |
-| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules |
+| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules; a ticket started by a review request reports `ready` or `dropped` only after the agent account submitted a review on the commit the request named or the open PR's head |
 | `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
 | `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
 | `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |

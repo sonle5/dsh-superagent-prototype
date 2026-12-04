@@ -12,6 +12,8 @@ import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
 const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
+/** Variable a worker shim exports before running the real command; a shim that starts with it set refuses to run. */
+const SHIM_GUARD = 'DSH_SUPERAGENT_IN_SHIM'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
 /** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
@@ -52,9 +54,19 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
     // When the credential helper has no answer, git must fail rather than prompt; `GIT_ASKPASS: ''` also overrides `core.askPass` and `SSH_ASKPASS`.
     GIT_ASKPASS: '', SSH_ASKPASS: undefined, GIT_TERMINAL_PROMPT: '0',
-    // Clear operator commit identity variables; prompts specify commit identity and operator env vars would override what a worker sets.
+    // Clear operator commit identity variables; `agentIdentity` sets them once the agent account is known.
     GIT_AUTHOR_NAME: undefined, GIT_COMMITTER_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined,
   }
+}
+
+/**
+ * Returns git identity variables that make the agent account the author and committer of every worker commit.
+ * `git commit --author` still names another author; the committer stays the agent account.
+ * @param github - The resolved agent account.
+ * @returns `GIT_AUTHOR_*` and `GIT_COMMITTER_*` set to the account login and its no-reply email.
+ */
+export function agentIdentity(github: Pick<Deployment['github'], 'login' | 'noreply'>): Record<string, string> {
+  return { GIT_AUTHOR_NAME: github.login, GIT_AUTHOR_EMAIL: github.noreply, GIT_COMMITTER_NAME: github.login, GIT_COMMITTER_EMAIL: github.noreply }
 }
 
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
@@ -85,17 +97,27 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  * - a `body=` or `comments[][body]=` field of `gh api`, given by `-f`, `--raw-field`, `-F` or `--field`, separate or attached
  *   (`-F body=@file` is read here).
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, gets
- * the marker as its body. A body file that cannot be read stops the command.
+ * the marker as its body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text.
  */
 const markWrites = [
   `mark=${shellQuote(WORKER_MARKER)}`,
   `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
+  // gh posts `--body @file` as the text `@file`; a body that is only `@` and a path names a file the worker meant to post.
+  // This runs before the body is marked, and on a file's text before it is marked, so both forms are refused.
+  'check() {',
+  '  case "$1" in *[[:space:]]*) ;; @/*|@.*|@~*|@*.md|@*.txt)',
+  `    printf 'gh: the body is only the file name %s; pass the file with --body-file, or with -F body=%s in gh api.\\n' "\${1#@}" "$1" >&2; exit 1;;`,
+  '  esac',
+  '}',
   // `field <field|raw> <name=value>` prints the argument with a body field's value marked; `-F` reads a value of `@file`.
   'field() {',
   '  name=${2%%=*}; value=${2#*=}',
   `  case "$2:$name" in *=*:body|*=*:'comments[][body]') ;; *) printf '%s' "$2"; return;; esac`,
-  '  case "$1:$value" in field:@*) value=$(cat -- "${value#@}") || return 1;; esac',
-  `  printf '%s=%s' "$name" "$(marked "$value")"`,
+  '  case "$1:$value" in field:@*) from=$value; value=$(cat -- "${value#@}") || return 1;; esac',
+  '  case "$1" in field:@*) check "$from";; *) check "$value";; esac',
+  '  value=$(marked "$value") || return 1',
+  `  printf '%s=%s' "$name" "$value"`,
   '}',
   'case "$1 $2" in',
   "  'pr review'|'pr comment'|'issue comment') mode=$2;;",
@@ -109,8 +131,8 @@ const markWrites = [
   '    arg=$1; shift; n=$((n - 1))',
   '    if [ -n "$pending" ]; then',
   '      case "$pending:$arg" in',
-  '        body:*) arg=$(marked "$arg");;',
-  '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; arg=$(marked "$text");;',
+  '        body:*) check "$arg"; arg=$(marked "$arg");;',
+  '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text");;',
   '        field:*|raw:*) arg=$(field "$pending" "$arg") || exit 1;;',
   '      esac',
   '      pending=',
@@ -118,12 +140,13 @@ const markWrites = [
   '      case "$mode:$arg" in',
   '        review:-b|review:--body|comment:-b|comment:--body|close:-c|close:--comment) pending=body; seen=1;;',
   '        review:-F|review:--body-file|comment:-F|comment:--body-file) pending=file; seen=1; continue;;',
-  `        review:--body=*|comment:--body=*) arg="--body=$(marked "\${arg#--body=}")"; seen=1;;`,
-  `        review:-b?*|comment:-b?*) arg="-b$(marked "\${arg#-b}")"; seen=1;;`,
-  `        close:--comment=*) arg="--comment=$(marked "\${arg#--comment=}")";;`,
-  `        close:-c?*) arg="-c$(marked "\${arg#-c}")";;`,
-  `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
-  `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; arg=$(marked "$text"); seen=1;;`,
+  '        review:--body=*) check "\${arg#--body=}"; arg="--body=$(marked "\${arg#--body=}")"; seen=1;;',
+  '        comment:--body=*) check "\${arg#--body=}"; arg="--body=$(marked "\${arg#--body=}")"; seen=1;;',
+  '        review:-b?*|comment:-b?*) check "\${arg#-b}"; arg="-b$(marked "\${arg#-b}")"; seen=1;;',
+  '        close:--comment=*) check "\${arg#--comment=}"; arg="--comment=$(marked "\${arg#--comment=}")";;',
+  '        close:-c?*) check "\${arg#-c}"; arg="-c$(marked "\${arg#-c}")";;',
+  `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text"); seen=1;;`,
+  `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text"); seen=1;;`,
   '        api:-F|api:--field) pending=field;;',
   '        api:-f|api:--raw-field) pending=raw;;',
   `        api:--field=*) arg="--field=$(field field "\${arg#--field=}")" || exit 1;;`,
@@ -139,8 +162,58 @@ const markWrites = [
 ].join('\n')
 
 /**
+ * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
+ * request's head commit, read with the agent's CLI, so a reviewer that pushed to a pull request cannot approve its own commit.
+ * The command also stops when the head commit cannot be read. A login GitHub could not link to the commit reads as `null`
+ * and matches no account, so such a head is not refused.
+ *
+ * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
+ * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let an
+ * approval written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or
+ * body that happens to read `pr` or `review` cannot pose as the subcommand.
+ * @param github - The agent's CLI and login.
+ * @returns The shell lines.
+ */
+function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>): string {
+  return [
+    // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
+    // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
+    // space cannot shift the positions.
+    'approving=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
+    'for arg in "$@"; do',
+    '  if [ -n "$take" ]; then',
+    '    take=',
+    '    if [ -n "$takerepo" ]; then repo=$arg; takerepo=; fi',
+    '    continue',
+    '  fi',
+    '  case "$arg" in',
+    '    -a|--approve) approving=1;;',
+    '    --approve=*) approving=1;;',
+    '    -R|--repo) take=1; takerepo=1;;',
+    '    --repo=*) repo=${arg#--repo=};;',
+    '    -R?*) repo=${arg#-R};;',
+    '    --hostname|-b|--body|-F|--body-file|--hostname=*|--body=*|--body-file=*) take=1;;',
+    '    -*) ;;',
+    '    *) n=$((n + 1)); case $n in 1) word1=$arg;; 2) word2=$arg;; 3) word3=$arg;; esac;;',
+    '  esac',
+    'done',
+    'if [ "$word1 $word2" = "pr review" ] && [ -n "$approving" ]; then',
+    '  pr=$word3',
+    `  head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
+    `  url=\${head% *} && path=\${url#https://*/} &&`,
+    `  authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
+    `    echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
+    `  if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
+    `    echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
+    '  fi',
+    'fi',
+  ].join('\n')
+}
+
+/**
  * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
- * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `gh` or `lark-cli` by name reach the real binary.
+ * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
+ * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
  */
 export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
@@ -156,22 +229,35 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await rename(temporary, join(dir, name))
     kept.add(name)
   }
+  // PATH entries are compared by physical path, so `dir/` or a symlink to `dir` is removed too. A program that puts the
+  // shim directory back on PATH and runs the command again reaches a shim with SHIM_GUARD set, which fails instead of
+  // starting another copy of itself.
   const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
+    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
+    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`,
+    `self=${shellQuote(realpathSync(dir))}`, 'rest=', 'IFS=:', 'set -f',
+    'for entry in $PATH; do',
+    '  [ -d "$entry" ] && [ "$(cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$self" ] || rest="${rest:+$rest:}$entry"',
+    'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
+  // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('gh', `${markWrites}\n${run(github.cli)}`)
+  // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
+  // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
+  // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
+  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
+  // The moment this token was saved: the budget the Source reads from its responses belongs to this token.
+  await own(join(dir, 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
   await own(workerGitConfig(stateDir), [
     MARKER,
-    // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
+    // Make git refuse to commit without the identity from `agentIdentity` instead of guessing from the operator's OS user.
     '[user]', '\tuseConfigOnly = true',
     '[credential]', '\thelper =',
     '[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`,
@@ -179,6 +265,15 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
+}
+
+/**
+ * Writes down the moment the agent's GitHub token was saved, which is when its rate-limit budget started. A token linked
+ * again writes it again, so the budget kept from the previous token's responses is not taken for the new one's.
+ */
+export async function markLinked(stateDir: string): Promise<void> {
+  await mkdir(workerBin(stateDir), { recursive: true })
+  await own(join(workerBin(stateDir), 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
 }
 
 /** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */

@@ -45,6 +45,8 @@ it('plans a person and deployment with derived server paths', async () => {
     healthUnit: '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.service',
     recoverUnit: '/etc/systemd/system/dsh-superagent-person-alice-widgets-recover.service',
     healthTimer: '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.timer',
+    tmpDir: `${baseDir}/people/alice/deployments/widgets/tmp`,
+    tmpfiles: '/etc/tmpfiles.d/dsh-superagent-person-alice-widgets.conf',
   })
 
   const credentials = await run({
@@ -83,6 +85,25 @@ it('plans a person and deployment with derived server paths', async () => {
   expect(JSON.parse(logs.stdout)).toEqual({
     id: 'widgets', state: 'unchanged', unit: 'dsh-superagent-person-alice-widgets.service', tail: '',
   })
+})
+
+it('keeps a deployment\'s temporary files on its state disk and removes them after a day unused', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    "state = Path('/var/lib/people/alice/deployments/widgets')",
+    "sys.stdout.write(json.dumps([module['env_content']('superagent-widgets', 'http://127.0.0.1:3083', state, "
+      + "Path('/var/lib/people/alice/artifacts'), Path('/var/lib/people/alice/dsh-home')), module['tmpfiles_content'](state)]))",
+  ].join('\n')], { encoding: 'utf8' })
+  const [env, tmpfiles] = JSON.parse(output) as [string, string]
+  expect(env.split('\n')).toEqual(expect.arrayContaining([
+    'TMPDIR="/var/lib/people/alice/deployments/widgets/tmp"',
+    'NODE_COMPILE_CACHE="/var/lib/people/alice/deployments/widgets/tmp/node-compile-cache"',
+  ]))
+  // systemd reads the file as a shell would: a quoted path keeps a space in it part of the value.
+  expect(execFileSync('sh', ['-c', `${env}printf '%s' "$TMPDIR"`], { encoding: 'utf8' })).toBe('/var/lib/people/alice/deployments/widgets/tmp')
+  expect(tmpfiles).toBe('e /var/lib/people/alice/deployments/widgets/tmp - - - 1d\n')
 })
 
 it('checks as the person and restarts the deployment through its own unit when recovery may help', () => {
@@ -142,9 +163,9 @@ it('plans worker grants as the person, without following symbolic links, and non
   const baseDir = mkdtempSync(join(tmpdir(), 'dsh-onboard-worker-'))
   const home = `${baseDir}/people/alice`
   const state = `${home}/deployments/widgets`
-  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/dsh-home`, `${state}/work/ticket`, `${state}/worker-bin`])
+  execFileSync('mkdir', ['-p', `${home}/bin`, `${home}/.kube`, `${home}/dsh-home`, `${state}/work/ticket`, `${state}/worker-bin`, `${state}/tmp`])
   execFileSync('touch', [`${home}/bin/agent-widgets`, `${home}/bin/other`, `${home}/.kube/nexus-compiler-agent`,
-    `${home}/dsh-home/session`, `${state}/work/ticket/file`, `${state}/worker-bin/gh`, `${state}/orchestrator.sqlite`])
+    `${home}/dsh-home/session`, `${state}/work/ticket/file`, `${state}/worker-bin/gh`, `${state}/tmp/file`, `${state}/orchestrator.sqlite`])
   const outside = mkdtempSync(join(tmpdir(), 'dsh-onboard-outside-'))
   execFileSync('touch', [`${outside}/shadow`])
   execFileSync('ln', ['-s', `${outside}/shadow`, `${home}/.kube/config`])
@@ -184,6 +205,8 @@ it('plans worker grants as the person, without following symbolic links, and non
     [`${state}/work/ticket/file`]: 'u:dsh-alice-w:rwX',
     [`${state}/worker-bin`]: 'u:dsh-alice-w:rX,d:u:dsh-alice-w:rX',
     [`${state}/worker-bin/gh`]: 'u:dsh-alice-w:rX',
+    [`${state}/tmp`]: 'u:dsh-alice-w:rwX,d:u:dsh-alice-w:rwX,d:u:dsh-alice:rwX',
+    [`${state}/tmp/file`]: 'u:dsh-alice-w:rwX',
   })
 
   const long = await run({ operation: 'worker', login: 'a'.repeat(39), gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir })
@@ -663,4 +686,178 @@ it('adds supported OpenAI replay models without dropping existing provider model
     models: ['custom-model', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-5.6-sol'],
     cooling: true,
   })
+})
+
+const caData = Buffer.from('-----BEGIN CERTIFICATE-----\nMIIfixture\n-----END CERTIFICATE-----\n').toString('base64')
+const clusterRequest = (overrides: Record<string, unknown> = {}) => ({
+  operation: 'cluster', action: 'connect', login: 'alice', gatewayUser: 'gateway', gatewayGroup: 'gateway',
+  checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+  modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
+  clusters: { publicAddress: '203.0.113.7' },
+  name: 'mi355x-a', chips: ['mi355x'], route: { host: 'bastion.example.com', user: 'ops', apiHostPort: '10.0.0.10:6443' },
+  caData, minterToken: 'minter-token-fixture-0123456789',
+  ...overrides,
+})
+
+it('plans a cluster connect as a per-person tunnel unit without echoing the minter token', async () => {
+  const result = await run(clusterRequest())
+  expect(result).toMatchObject({ code: 0 })
+  const plan = JSON.parse(result.stdout) as Record<string, string>
+  expect(plan).toMatchObject({
+    name: 'mi355x-a', context: 'mi355x-a', state: 'host-key-pending',
+    unit: 'dsh-superagent-person-alice-cluster-mi355x-a.service',
+    renewTimer: 'dsh-superagent-person-alice-cluster-renew.timer',
+    kubeconfig: '/var/lib/dsh-superagent/people/alice/.kube/clusters',
+    index: '/var/lib/dsh-superagent/people/alice/.kube/clusters.json',
+  })
+  expect(plan.unitContent).toContain('Restart=always')
+  expect(plan.unitContent).toMatch(/-N .*-L 127\.0\.0\.1:\d+:10\.0\.0\.10:6443 ops@bastion\.example\.com/)
+  expect(result.stdout).not.toContain('minter-token-fixture')
+  expect(result.stdout).not.toContain(caData)
+})
+
+it('refuses cluster requests carrying paths, shell text, or an unknown action', async () => {
+  const refused = [
+    clusterRequest({ action: 'exec' }),
+    clusterRequest({ name: '../etc' }),
+    clusterRequest({ name: 'Upper' }),
+    clusterRequest({ name: 'a'.repeat(33) }),
+    clusterRequest({ namespace: 'ns;rm -rf /' }),
+    clusterRequest({ namespace: '/etc/passwd' }),
+    clusterRequest({ chips: ['$(id)'] }),
+    clusterRequest({ route: { host: 'host;id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { host: '-oProxyCommand=id', user: 'ops', apiHostPort: '10.0.0.10:6443' } }),
+    clusterRequest({ route: { host: 'bastion', user: 'ops', apiHostPort: '10.0.0.10:6443 -R 1:x:1' } }),
+    clusterRequest({ route: { host: 'bastion', user: 'ops', apiHostPort: '/run/sock:6443' } }),
+    clusterRequest({ route: 'bastion' }),
+    clusterRequest({ tlsServerName: 'name`id`' }),
+    clusterRequest({ caData: 'bm90IGEgY2VydA==' }),
+    clusterRequest({ minterToken: 'short' }),
+    clusterRequest({ clusters: { publicAddress: 'not-an-ip' } }),
+  ]
+  for (const request of refused) {
+    const result = await run(request)
+    expect(result.code, JSON.stringify(request)).not.toBe(0)
+    expect(result.stdout).not.toContain('minter-token-fixture')
+  }
+})
+
+it('names cluster contexts, renews at a third of the lifetime, and keeps secrets out of the index', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, yaml',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    "settings = {'name': 'a', 'namespace': 'other', 'chips': ['mi355x'], 'state': 'connected', 'expiresAt': '2026-12-05T00:00:00Z',",
+    "            'caData': 'Q0E=', 'tlsServerName': '10.0.0.10', 'port': 8400, 'minterToken': 'never'}",
+    'directory = Path(tempfile.mkdtemp())',
+    "(directory / 'agent-token').write_text('agent-token-fixture')",
+    'sys.stdout.write(json.dumps({',
+    "  'contexts': [module['cluster_context']('a', 'supercompiler'), module['cluster_context']('a', 'other')],",
+    "  'renew': [module['needs_renewal'](0, 86400, now) for now in (57599, 57601)],",
+    "  'index': module['cluster_index_entry'](settings),",
+    "  'key': module['authorized_key_line']('ssh-ed25519 AAAAkey tunnel\\n', '10.0.0.10:6443', '203.0.113.7'),",
+    "  'kubeconfig': yaml.safe_load(module['cluster_kubeconfig']([(directory, settings)])),",
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as {
+    contexts: string[]; renew: boolean[]; index: Record<string, unknown>; key: string
+    kubeconfig: { clusters: { name: string; cluster: Record<string, string> }[]; contexts: { name: string; context: Record<string, string> }[]; 'current-context': string }
+  }
+  expect(result.contexts).toEqual(['a', 'a/other'])
+  expect(result.renew).toEqual([false, true])
+  expect(result.index).toEqual({ name: 'a', context: 'a/other', namespace: 'other', chips: ['mi355x'], state: 'connected', expiresAt: '2026-12-05T00:00:00Z' })
+  expect(result.key).toBe('restrict,port-forwarding,permitopen="10.0.0.10:6443",permitlisten="127.0.0.1:1",'
+    + 'from="203.0.113.7",command="/bin/false" ssh-ed25519 AAAAkey tunnel')
+  expect(result.kubeconfig.clusters[0]).toEqual({ name: 'a/other', cluster: {
+    server: 'https://127.0.0.1:8400', 'certificate-authority-data': 'Q0E=', 'tls-server-name': '10.0.0.10' } })
+  expect(result.kubeconfig.contexts[0]).toEqual({ name: 'a/other', context: { cluster: 'a/other', user: 'a/other', namespace: 'other' } })
+  expect(result.kubeconfig['current-context']).toBe('a/other')
+})
+
+it('defaults the TLS server name to the API host', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest()))})`,
+    "settings, fingerprint, minter = module['cluster_connect_input'](request)",
+    "sys.stdout.write(json.dumps([settings['tlsServerName'], settings['namespace'], fingerprint]))",
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual(['10.0.0.10', 'supercompiler', null])
+})
+
+it('finds the key line address and the cluster CA without asking the person', () => {
+  // The kubeconfig as kubeadm writes it: quoted, so a base64 line over 76 columns is not folded.
+  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: "${caData}"\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest({ caData: undefined, clusters: undefined })))})`,
+    "settings, _fingerprint, _minter = module['cluster_connect_input'](request)",
+    'sys.stdout.write(json.dumps({',
+    "  'caData': settings['caData'],",
+    "  'detected': module['public_address']({}, '127.0.0.1'),",
+    "  'override': module['public_address']({'clusters': {'publicAddress': '203.0.113.7'}}, '127.0.0.1'),",
+    `  'discovered': module['cluster_info_ca'](${JSON.stringify(clusterInfo)}),`,
+    "  'kubeconfig': module['cluster_kubeconfig']([(module['Path']('/nonexistent'), {**settings, 'port': 8400})]),",
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as Record<string, string | null>
+  expect(result).toMatchObject({ caData: null, detected: '127.0.0.1', override: '203.0.113.7', discovered: caData })
+  expect(result.kubeconfig).not.toContain('certificate-authority-data')
+})
+
+it('reads the cluster CA from cluster-info whether it carries a kubeconfig or ca.crt', () => {
+  const caPem = Buffer.from(caData, 'base64').toString()
+  const kubeconfig = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: ${caData}\n    server: https://10.0.0.10:6443\n  name: ""\n` } })
+  // ca.crt with a kubeconfig that Kubernetes did not publish: the PEM is what counts.
+  const caCrt = JSON.stringify({ apiVersion: 'v1', kind: 'ConfigMap', data: { 'ca.crt': caPem, kubeconfig: 'clusters: []\n' } })
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'sys.stdout.write(json.dumps({',
+    `  'kubeconfig': module['cluster_info_ca'](${JSON.stringify(kubeconfig)}),`,
+    `  'caCrt': module['cluster_info_ca'](${JSON.stringify(caCrt)}),`,
+    '}))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual({ kubeconfig: caData, caCrt: caData })
+})
+
+it('discovers the cluster CA through the tunnel, and refuses a body over the cap', () => {
+  const certs = mkdtempSync(join(tmpdir(), 'dsh-cluster-certs-'))
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(certs, 'key.pem'),
+    '-out', join(certs, 'cert.pem'), '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'],
+  { stdio: 'ignore' })
+  const clusterInfo = JSON.stringify({ data: { kubeconfig: `clusters:\n- cluster:\n    certificate-authority-data: "${caData}"\n` } })
+  // Two listeners: the first answers cluster-info, the second a body over the helper's cap.
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, socket, ssl, sys, threading',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    `cluster_info = ${JSON.stringify(clusterInfo)}`,
+    'context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)',
+    `context.load_cert_chain(${JSON.stringify(join(certs, 'cert.pem'))}, ${JSON.stringify(join(certs, 'key.pem'))})`,
+    'def listen(body):',
+    "    listener = socket.create_server(('127.0.0.1', 0))",
+    '    def serve():',
+    '        while True:',
+    '            connection, _address = listener.accept()',
+    '            def answer(connection=connection):',
+    '                try:',
+    '                    stream = context.wrap_socket(connection, server_side=True)',
+    '                    request = stream.makefile("rb")',
+    '                    request.readline()',
+    "                    stream.sendall(b'HTTP/1.1 200 OK\\r\\ncontent-type: application/json\\r\\ncontent-length: %d\\r\\n\\r\\n' % len(body) + body)",
+    '                    stream.close()',
+    '                except OSError:',
+    '                    pass',
+    '            threading.Thread(target=answer, daemon=True).start()',
+    '    threading.Thread(target=serve, daemon=True).start()',
+    '    return listener.getsockname()[1]',
+    "reachable, oversized = listen(cluster_info.encode()), listen((cluster_info + ' ' * (70 * 1024)).encode())",
+    'results = []',
+    'for port in (reachable, oversized):',
+    "    settings = {'port': port, 'caData': None}",
+    "    results.append([module['discover_cluster_ca'](settings), settings['caData']])",
+    'sys.stdout.write(json.dumps(results))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual([[true, caData], [false, null]])
 })

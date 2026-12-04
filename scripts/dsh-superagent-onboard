@@ -6,6 +6,7 @@ this helper never accepts an arbitrary command, unit name, credential, profile n
 """
 
 import argparse
+import base64
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -17,7 +18,10 @@ import secrets
 import shlex
 import shutil
 import hashlib
+import http.client
+import ipaddress
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -60,6 +64,19 @@ SYSTEMCTL_STOP_TIMEOUT_SECONDS = 340
 MODEL_PROXY_KEY = re.compile(r"^[A-Za-z0-9_-]{16,256}$")
 TICKET = re.compile(r"^[0-9a-f]{32}$")
 AUTH_FILE = re.compile(r"^[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,250}\.json$")
+CLUSTER_ACTIONS = {"connect", "status", "renew", "remove"}
+CLUSTER_NAME = re.compile(r"^[a-z0-9-]{1,32}$")
+NAMESPACE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+HOST = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")
+API_HOST_PORT = re.compile(r"^(?P<host>[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\]):(?P<port>[0-9]{1,5})$")
+CHIP = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+CA_DATA = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+MINTER_TOKEN = re.compile(r"^[A-Za-z0-9._-]{20,8192}$")
+HOST_KEY_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+DEFAULT_NAMESPACE = "supercompiler"
+AGENT_SERVICE_ACCOUNT = "nexus-compiler-agent"
+AGENT_TOKEN_SECONDS = 86400
+CLUSTER_STATES = {"connected", "tunnel-down", "auth-failed", "minter-expired"}
 
 
 class OnboardingError(Exception):
@@ -178,6 +195,8 @@ def worker_grants(user, person_user, person_home):
             commands.append(tree(state / "work", edit))
         if real(state / "worker-bin"):
             commands.append(tree(state / "worker-bin", read))
+        if real(state / "tmp"):
+            commands.append(tree(state / "tmp", edit))
     return commands
 
 
@@ -387,12 +406,22 @@ def profile_has_bundle(profile_dir, bundle):
 
 
 def env_content(profile, url, state_dir, artifacts, dsh_home):
-    return f"""DSH_HOME={dsh_home}
-DSH_SUPERAGENT_PROFILE={profile}
-DSH_SUPERAGENT_URL={url}
-DSH_SUPERAGENT_STATE_DIR={state_dir}
-DSH_SUPERAGENT_ARTIFACTS={artifacts}
+    """The deployment's environment file. Temporary files and the Node compile cache go to the deployment's tmp directory
+    on the state disk instead of /tmp on the root disk."""
+    return f"""DSH_HOME="{dsh_home}"
+DSH_SUPERAGENT_PROFILE="{profile}"
+DSH_SUPERAGENT_URL="{url}"
+DSH_SUPERAGENT_STATE_DIR="{state_dir}"
+DSH_SUPERAGENT_ARTIFACTS="{artifacts}"
+TMPDIR="{state_dir / "tmp"}"
+NODE_COMPILE_CACHE="{state_dir / "tmp" / "node-compile-cache"}"
 """
+
+
+def tmpfiles_content(state_dir):
+    """A systemd-tmpfiles rule that removes what the deployment's tmp directory holds once it is unused for a day.
+    `e` leaves the directory, its owner, mode, and ACLs as they are."""
+    return f"e {state_dir / 'tmp'} - - - 1d\n"
 
 
 def unit_content(user, checkout, env_path, profile, url, state_dir):
@@ -426,7 +455,7 @@ def model_proxy_unit_content(user, binary, state_dir, port):
                                f"{binary} -config {state_dir}/config.yaml", state_dir)
 
 
-def hardened_proxy_unit(user, description, environment, exec_start, state_dir):
+def hardened_proxy_unit(user, description, environment, exec_start, state_dir, restart="on-failure"):
     return f"""[Unit]
 Description={description}
 After=network-online.target
@@ -440,7 +469,7 @@ WorkingDirectory={state_dir}
 Environment=HOME={state_dir}
 {environment}UMask=0077
 ExecStart={exec_start}
-Restart=on-failure
+Restart={restart}
 RestartSec=5s
 NoNewPrivileges=true
 PrivateDevices=true
@@ -1266,6 +1295,577 @@ def model_proxy(request, dry):
     return handler(request, dry)
 
 
+def cluster_tunnel_user(login):
+    safe = login.lower()
+    candidate = f"dsh-{safe}-tunnel"
+    return candidate if len(candidate) <= 32 else f"dsh-t-{hashlib.sha256(safe.encode()).hexdigest()[:16]}"
+
+
+def cluster_root(login, base):
+    """Root-owned (0711) so the tunnel user reaches only its own key directories below."""
+    return base / "clusters" / login
+
+
+def cluster_unit(login, name):
+    return f"dsh-superagent-person-{login}-cluster-{name}.service"
+
+
+def cluster_renew_units(login):
+    stem = f"dsh-superagent-person-{login}-cluster-renew"
+    return f"{stem}.service", f"{stem}.timer"
+
+
+def cluster_context(name, namespace):
+    """The kubeconfig context, cluster, and user name: the bare name for the default namespace."""
+    return name if namespace == DEFAULT_NAMESPACE else f"{name}/{namespace}"
+
+
+def needs_renewal(issued, expires, now):
+    """Re-mint once less than a third of the token's lifetime is left."""
+    return expires - now < (expires - issued) / 3
+
+
+def cluster_route(value):
+    """Every cluster is reached through a bastion: ssh to host as user, forwarding only to the API address."""
+    if not isinstance(value, dict):
+        raise OnboardingError("route must name the bastion host, user, and API address")
+    host = require(value.get("host"), HOST, "route.host")
+    user = require(value.get("user"), NAME, "route.user")
+    api = require(value.get("apiHostPort"), API_HOST_PORT, "route.apiHostPort")
+    if not 1 <= int(API_HOST_PORT.fullmatch(api).group("port")) <= 65535:
+        raise OnboardingError("invalid route.apiHostPort")
+    return {"host": host, "user": user, "apiHostPort": api}
+
+
+def cluster_ca(value):
+    ca_data = require(value, CA_DATA, "caData")
+    try:
+        ca_pem = base64.b64decode(ca_data, validate=True).decode()
+    except (ValueError, UnicodeDecodeError) as error:
+        raise OnboardingError("invalid caData") from error
+    if "-----BEGIN CERTIFICATE-----" not in ca_pem:
+        raise OnboardingError("caData must be a base64 PEM certificate")
+    return ca_data
+
+
+def public_address(request, host):
+    """The address the bastion sees this server connect from, for the key line's from=: the registry's
+    onboarding.clusters.publicAddress when set (a server behind NAT), else this server's source address toward the
+    bastion."""
+    settings = request.get("clusters")
+    address = settings.get("publicAddress") if isinstance(settings, dict) else None
+    if address is None:
+        try:
+            family, kind, _proto, _name, target = socket.getaddrinfo(host, 22, type=socket.SOCK_DGRAM)[0]
+            with socket.socket(family, kind) as probe:
+                probe.connect(target)  # UDP: picks the route and source address, sends nothing
+                address = probe.getsockname()[0]
+        except OSError as error:
+            raise OnboardingError("could not find this server's address toward the bastion") from error
+    try:
+        return str(ipaddress.ip_address(address))
+    except (TypeError, ValueError) as error:
+        raise OnboardingError("clusters.publicAddress must be the server's public IP address") from error
+
+
+def cluster_connect_input(request):
+    """Every connect field, validated before anything is planned or written. Nothing here reaches a shell."""
+    name = require(request.get("name"), CLUSTER_NAME, "cluster name")
+    namespace = require(request.get("namespace", DEFAULT_NAMESPACE), NAMESPACE, "namespace")
+    chips = request.get("chips", [])
+    if not isinstance(chips, list) or len(chips) > 16:
+        raise OnboardingError("chips must be a list of at most 16 names")
+    chips = [require(chip, CHIP, "chip") for chip in chips]
+    route = cluster_route(request.get("route"))
+    api_host = API_HOST_PORT.fullmatch(route["apiHostPort"]).group("host").strip("[]")
+    tls_server_name = request.get("tlsServerName") or api_host
+    if tls_server_name != api_host:
+        require(tls_server_name, HOST, "tlsServerName")
+    # Without a CA the helper reads it from the cluster's kube-public cluster-info once the tunnel is up.
+    ca_data = None if request.get("caData") is None else cluster_ca(request.get("caData"))
+    fingerprint = request.get("hostKeyFingerprint")
+    if fingerprint is not None:
+        require(fingerprint, HOST_KEY_FINGERPRINT, "hostKeyFingerprint")
+    minter = request.get("minterToken")
+    if minter is not None or fingerprint is not None:
+        require(minter, MINTER_TOKEN, "minter token")
+    if isinstance(request.get("clusters"), dict) and request["clusters"].get("publicAddress") is not None:
+        public_address(request, route["host"])  # an override is checked here; detection needs the live server
+    return {"name": name, "namespace": namespace, "chips": chips, "route": route, "tlsServerName": tls_server_name,
+            "caData": ca_data}, fingerprint, minter
+
+
+def authorized_key_line(public_key, api_host_port, public_address):
+    return (f'restrict,port-forwarding,permitopen="{api_host_port}",permitlisten="127.0.0.1:1",'
+            f'from="{public_address}",command="/bin/false" {public_key.strip()}')
+
+
+def cluster_tunnel_unit_content(user, key_dir, port, route):
+    ssh = " ".join([
+        "/usr/bin/ssh", "-N", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={key_dir}/known_hosts",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-i", f"{key_dir}/id_ed25519",
+        "-L", f"127.0.0.1:{port}:{route['apiHostPort']}", f"{route['user']}@{route['host']}"])
+    return hardened_proxy_unit(user, f"Cluster API tunnel for {user}", "", ssh, key_dir, restart="always")
+
+
+def cluster_renew_unit_content(checkout, request_path):
+    return f"""[Unit]
+Description=DeepSeek Harness Superagent cluster token renewal
+After=network-online.target
+
+[Service]
+Type=oneshot
+StandardInput=file:{request_path}
+ExecStart=/usr/bin/python3 -I {checkout}/scripts/dsh-superagent-onboard
+"""
+
+
+def cluster_renew_timer_content(service):
+    return f"""[Unit]
+Description=DeepSeek Harness Superagent cluster token renewal timer
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10m
+Persistent=true
+Unit={service}
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def allocate_cluster_port(login, name, base, start, end):
+    """A stable loopback port in the person's proxy range that no proxy, meter, or other tunnel records."""
+    current = (read_json_file(cluster_root(login, base) / name / "cluster.json") or {}).get("port")
+    if isinstance(current, int) and start <= current <= end:
+        return current
+    occupied = set()
+    proxies = base / "model-proxies"
+    if proxies.exists():
+        for candidate in proxies.iterdir():
+            for port in (configured_model_proxy_port(candidate),
+                         (read_json_file(candidate / "meter.json") or {}).get("port")):
+                if isinstance(port, int):
+                    occupied.add(port)
+    for candidate in (base / "clusters").glob("*/*/cluster.json"):
+        port = (read_json_file(candidate) or {}).get("port")
+        if isinstance(port, int):
+            occupied.add(port)
+    count = end - start + 1
+    offset = int(hashlib.sha256(f"cluster:{login.lower()}:{name}".encode()).hexdigest()[:8], 16) % count
+    for index in range(count):
+        port = start + ((offset + index) % count)
+        if port not in occupied and port_is_available(port):
+            return port
+    raise OnboardingError("no cluster tunnel port is available")
+
+
+class ClusterConnection(http.client.HTTPSConnection):
+    """HTTPS to the tunnel's loopback end, verified against the cluster CA and its TLS server name."""
+
+    def __init__(self, port, ca_data, server_name):
+        context = ssl.create_default_context(cadata=base64.b64decode(ca_data).decode())
+        super().__init__("127.0.0.1", port, context=context, timeout=10)
+        self.cluster_context = context
+        self.server_name = server_name
+
+    def connect(self):
+        connection = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self.cluster_context.wrap_socket(connection, server_hostname=self.server_name)
+
+
+CLUSTER_INFO_PATH = "/api/v1/namespaces/kube-public/configmaps/cluster-info"
+
+
+def cluster_info_ca(raw):
+    """The CA in a cluster-info ConfigMap body, in both forms Kubernetes writes: the kubeconfig, and ca.crt."""
+    try:
+        data = json.loads(raw)["data"]
+        if data.get("ca.crt"):
+            return cluster_ca(base64.b64encode(data["ca.crt"].encode()).decode())
+        kubeconfig = yaml.safe_load(data["kubeconfig"])
+        return cluster_ca(kubeconfig["clusters"][0]["cluster"]["certificate-authority-data"])
+    except (ValueError, KeyError, IndexError, TypeError, yaml.YAMLError) as error:
+        raise OnboardingError("cluster-info has no CA") from error
+
+
+def discover_cluster_ca(settings):
+    """Trust on first use: the CA from the cluster's anonymous kube-public cluster-info (kubeadm publishes it), read
+    through the tunnel to the bastion whose host key the person confirmed. Every later call verifies against it."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection("127.0.0.1", settings["port"], context=context, timeout=10)
+    try:
+        connection.request("GET", CLUSTER_INFO_PATH, headers={"accept": "application/json"})
+        response = connection.getresponse()
+        body = response.read(MAX_OUTPUT)
+        # A decoded body over the cap is truncated, and its CA with it.
+        if response.status != 200 or response.length:
+            return False
+        settings["caData"] = cluster_info_ca(body)
+    except (OSError, http.client.HTTPException, OnboardingError):
+        return False
+    finally:
+        connection.close()
+    return True
+
+
+def cluster_call(settings, method, path, token, body=None):
+    """Return (status, JSON or None); None as the status means the tunnel did not answer."""
+    if not settings.get("caData") and not discover_cluster_ca(settings):
+        return None, None
+    connection = ClusterConnection(settings["port"], settings["caData"], settings["tlsServerName"])
+    headers = {"authorization": f"Bearer {token}", "accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["content-type"] = "application/json"
+    try:
+        connection.request(method, path, body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read(MAX_OUTPUT)
+    except (OSError, http.client.HTTPException):
+        return None, None
+    finally:
+        connection.close()
+    try:
+        return response.status, json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        return response.status, None
+
+
+def token_request_path(namespace):
+    return f"/api/v1/namespaces/{namespace}/serviceaccounts/{AGENT_SERVICE_ACCOUNT}/token"
+
+
+def token_request_body():
+    return {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+            "spec": {"expirationSeconds": AGENT_TOKEN_SECONDS}}
+
+
+def minter_state(status):
+    return "tunnel-down" if status is None else "minter-expired" if status == 401 else "auth-failed"
+
+
+def read_secret(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def mint_agent_token(directory, settings, now):
+    """TokenRequest with the minter token; on success the agent token and its times replace the old ones."""
+    status, data = cluster_call(settings, "POST", token_request_path(settings["namespace"]),
+                                read_secret(directory / "minter-token"), token_request_body())
+    body = data if isinstance(data, dict) and status in {200, 201} else {}
+    issued = body.get("status") if isinstance(body.get("status"), dict) else {}
+    token = issued.get("token")
+    if not isinstance(token, str) or not token:
+        return minter_state(status)
+    expires = parse_auth_time(issued.get("expirationTimestamp")) or now + timedelta(seconds=AGENT_TOKEN_SECONDS)
+    write(directory / "agent-token", token)
+    settings["issuedAt"] = auth_time_text(now)
+    settings["expiresAt"] = auth_time_text(expires)
+    return None
+
+
+def agent_state(directory, settings):
+    token = read_secret(directory / "agent-token")
+    if not token:
+        return "auth-failed"
+    status, _data = cluster_call(settings, "GET", "/readyz", token)
+    return "tunnel-down" if status is None else "connected" if status == 200 else "auth-failed"
+
+
+def check_cluster(directory, settings, now):
+    """/readyz with the agent token through the tunnel, then a TokenRequest with the minter token. The TokenRequest is
+    a real mint (the token subresource has no dry run), so a passing check also leaves a fresh agent token."""
+    state = agent_state(directory, settings)
+    if state == "tunnel-down":
+        return state
+    return mint_agent_token(directory, settings, now) or agent_state(directory, settings)
+
+
+def renew_cluster(directory, force, now):
+    settings = read_json_file(directory / "cluster.json")
+    if settings is None:
+        raise OnboardingError("cluster is not connected")
+    issued = parse_auth_time(settings.get("issuedAt"))
+    expires = parse_auth_time(settings.get("expiresAt"))
+    renewed = False
+    state = None
+    if force or issued is None or expires is None or not (directory / "agent-token").exists() \
+            or needs_renewal(issued, expires, now):
+        state = mint_agent_token(directory, settings, now)
+        renewed = state is None
+    settings["state"] = state or agent_state(directory, settings)
+    write(directory / "cluster.json", json.dumps(settings))
+    return settings, renewed
+
+
+def cluster_entries(login, base):
+    root = cluster_root(login, base)
+    entries = []
+    for path in sorted(root.glob("*/cluster.json")) if root.is_dir() else []:
+        settings = read_json_file(path)
+        if settings is not None and CLUSTER_NAME.fullmatch(str(settings.get("name", ""))):
+            entries.append((path.parent, settings))
+    return entries
+
+
+def cluster_index_entry(settings):
+    """What the index and every response carry: never a token, key, or CA."""
+    state = settings.get("state")
+    return {"name": settings["name"], "context": cluster_context(settings["name"], settings["namespace"]),
+            "namespace": settings["namespace"], "chips": settings.get("chips", []),
+            "state": state if state in CLUSTER_STATES else "tunnel-down", "expiresAt": settings.get("expiresAt")}
+
+
+def cluster_kubeconfig(entries):
+    clusters, users, contexts = [], [], []
+    for directory, settings in entries:
+        context = cluster_context(settings["name"], settings["namespace"])
+        ca = {"certificate-authority-data": settings["caData"]} if settings.get("caData") else {}
+        clusters.append({"name": context, "cluster": {
+            "server": f"https://127.0.0.1:{settings['port']}", **ca, "tls-server-name": settings["tlsServerName"]}})
+        token = read_secret(directory / "agent-token")
+        users.append({"name": context, "user": {"token": token} if token else {}})
+        contexts.append({"name": context, "context": {"cluster": context, "user": context,
+                                                      "namespace": settings["namespace"]}})
+    config = {"apiVersion": "v1", "kind": "Config", "clusters": clusters, "users": users, "contexts": contexts}
+    if len(contexts) == 1:
+        config["current-context"] = contexts[0]["name"]
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def cluster_views(login, base):
+    person_user, person_home, _person_result = person_plan(login, base)
+    kube = person_home / ".kube"
+    return person_user, kube / "clusters", kube / "clusters.json"
+
+
+def write_cluster_views(login, base):
+    """Rewrite the merged kubeconfig and the index atomically; only the person and the worker (by ACL) read them."""
+    entries = cluster_entries(login, base)
+    person_user, kubeconfig, index = cluster_views(login, base)
+    kube = kubeconfig.parent
+    if not kube.exists():
+        kube.mkdir(mode=0o750)
+        shutil.chown(kube, user=person_user, group=person_user)
+    write(kubeconfig, cluster_kubeconfig(entries), mode=0o640, user=person_user, group=person_user)
+    write(index, json.dumps([cluster_index_entry(settings) for _directory, settings in entries]), mode=0o640,
+          user=person_user, group=person_user)
+    worker_user = worker_plan(login, base)[0]
+    if subprocess.run(["getent", "passwd", worker_user], capture_output=True).returncode == 0:
+        as_person = ["runuser", "-u", person_user, "--", "setfacl", "-P", "-m"]
+        run_checked([*as_person, f"u:{worker_user}:rX,d:u:{worker_user}:rX", str(kube)])
+        # The rewritten files are new inodes, without the worker's entry.
+        run_checked([*as_person, f"u:{worker_user}:r", str(kubeconfig), str(index)])
+    return [cluster_index_entry(settings) for _directory, settings in entries]
+
+
+def host_key_scan(host):
+    """The far end's ed25519 host key line and its SHA256 fingerprint."""
+    try:
+        scan = subprocess.run(["ssh-keyscan", "-T", "10", "-t", "ed25519", host], capture_output=True, text=True,
+                              timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise OnboardingError("ssh-keyscan timed out") from error
+    lines = [line for line in scan.stdout.splitlines() if line and not line.startswith("#")]
+    if len(lines) != 1:
+        raise OnboardingError("the host did not offer exactly one ed25519 host key")
+    listing = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f", "-"], input=lines[0], capture_output=True,
+                             text=True, timeout=15, check=True)
+    fields = listing.stdout.split()
+    if len(fields) < 2 or HOST_KEY_FINGERPRINT.fullmatch(fields[1]) is None:
+        raise OnboardingError("could not read the host key fingerprint")
+    return lines[0], fields[1]
+
+
+def ensure_tunnel_key(login, name, base):
+    user = cluster_tunnel_user(login)
+    root = cluster_root(login, base)
+    if subprocess.run(["getent", "passwd", user], capture_output=True).returncode != 0:
+        run_checked(["useradd", "--system", "--user-group", "--home-dir", str(root), "--no-create-home",
+                     "--shell", "/usr/sbin/nologin", user])
+    directory = root / name
+    key_dir = directory / "tunnel"
+    for path, mode in ((base / "clusters", 0o711), (root, 0o711), (directory, 0o711)):
+        path.mkdir(parents=True, exist_ok=True)
+        shutil.chown(path, user="root", group="root")
+        os.chmod(path, mode)
+    key_dir.mkdir(exist_ok=True)
+    shutil.chown(key_dir, user=user, group=user)
+    os.chmod(key_dir, 0o700)
+    key = key_dir / "id_ed25519"
+    if not key.exists():
+        run_checked(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"dsh-superagent-{login}-{name}",
+                     "-f", str(key)])
+    for path in (key, key_dir / "id_ed25519.pub"):
+        shutil.chown(path, user=user, group=user)
+        os.chmod(path, 0o600)
+    return user, directory, key_dir
+
+
+def wait_for_port(port, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.5)
+    return False
+
+
+def cluster_connect(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    _gateway_user, _gateway_group, checkout, base = config(request)
+    _binary, start, end = model_proxy_config(request)
+    settings, fingerprint, minter = cluster_connect_input(request)
+    name = settings["name"]
+    unit = cluster_unit(login, name)
+    renew_service, renew_timer = cluster_renew_units(login)
+    directory = cluster_root(login, base) / name
+    _person_user, kubeconfig, index = cluster_views(login, base)
+    plan = {"name": name, "context": cluster_context(name, settings["namespace"]), "unit": unit,
+            "renewTimer": renew_timer, "kubeconfig": str(kubeconfig), "index": str(index)}
+    if dry:
+        return {**plan, "state": "host-key-pending" if fingerprint is None else "tunnel-down",
+                "unitContent": cluster_tunnel_unit_content(cluster_tunnel_user(login), directory / "tunnel", start,
+                                                           settings["route"])}
+    with model_proxy_lock(base):
+        create_person(login, base, False)
+        user, directory, key_dir = ensure_tunnel_key(login, name, base)
+        public_key = (key_dir / "id_ed25519.pub").read_text()
+        settings["publicAddress"] = public_address(request, settings["route"]["host"])
+        plan["authorizedKey"] = authorized_key_line(public_key, settings["route"]["apiHostPort"],
+                                                    settings["publicAddress"])
+        host_line, offered = host_key_scan(settings["route"]["host"])
+        if fingerprint is None:
+            return {**plan, "state": "host-key-pending", "hostKeyFingerprint": offered}
+        if fingerprint != offered:
+            raise OnboardingError("the host key fingerprint does not match the confirmed one")
+        write(key_dir / "known_hosts", host_line + "\n", user=user, group=user)
+        settings["port"] = allocate_cluster_port(login, name, base, start, end)
+        previous = read_json_file(directory / "cluster.json") or {}
+        settings.update({key: previous[key] for key in ("issuedAt", "expiresAt") if key in previous})
+        write(directory / "minter-token", minter)
+        write(directory / "cluster.json", json.dumps({**settings, "state": "tunnel-down"}))
+        write(Path("/etc/systemd/system") / unit,
+              cluster_tunnel_unit_content(user, key_dir, settings["port"], settings["route"]), mode=0o644)
+        request_path = cluster_root(login, base) / "renew.json"
+        write(request_path, json.dumps({"operation": "cluster", "action": "renew", "login": login,
+                                        **{key: request[key] for key in
+                                           ("gatewayUser", "gatewayGroup", "checkout", "baseDir")}}))
+        write(Path("/etc/systemd/system") / renew_service, cluster_renew_unit_content(checkout, request_path),
+              mode=0o644)
+        write(Path("/etc/systemd/system") / renew_timer, cluster_renew_timer_content(renew_service), mode=0o644)
+        run_checked(["systemctl", "daemon-reload"])
+        run_checked(["systemctl", "enable", unit])
+        run_checked(["systemctl", "restart", unit])
+        run_checked(["systemctl", "enable", "--now", renew_timer])
+        if wait_for_port(settings["port"], 20):
+            renew_cluster(directory, True, datetime.now(timezone.utc))
+        entries = write_cluster_views(login, base)
+    entry = next(item for item in entries if item["name"] == name)
+    return {**plan, **entry}
+
+
+def cluster_status(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    name = request.get("name")
+    if name is None:
+        # Without a name: the recorded index, with no call to any cluster.
+        if dry:
+            return {"clusters": []}
+        return {"clusters": [cluster_index_entry(settings) for _directory, settings in cluster_entries(login, base)]}
+    require(name, CLUSTER_NAME, "cluster name")
+    if dry:
+        return {"name": name, "state": "tunnel-down", "expiresAt": None}
+    with model_proxy_lock(base):
+        directory = cluster_root(login, base) / name
+        settings = read_json_file(directory / "cluster.json")
+        if settings is None:
+            raise OnboardingError("cluster is not connected")
+        settings["state"] = check_cluster(directory, settings, datetime.now(timezone.utc))
+        write(directory / "cluster.json", json.dumps(settings))
+        entries = write_cluster_views(login, base)
+    return next(item for item in entries if item["name"] == name)
+
+
+def cluster_renew(request, dry):
+    """With a name (Renew now) always re-mints that cluster; without one (the timer) re-mints each cluster that is
+    past two thirds of its token lifetime."""
+    login = require(request.get("login"), LOGIN, "login")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    name = request.get("name")
+    if name is not None:
+        require(name, CLUSTER_NAME, "cluster name")
+    if dry:
+        return {"clusters": [], "renewed": []}
+    renewed = []
+    now = datetime.now(timezone.utc)
+    with model_proxy_lock(base):
+        for directory, settings in cluster_entries(login, base):
+            if name is None or settings["name"] == name:
+                _settings, minted = renew_cluster(directory, name is not None, now)
+                if minted:
+                    renewed.append(settings["name"])
+        if name is not None and not (cluster_root(login, base) / name / "cluster.json").exists():
+            raise OnboardingError("cluster is not connected")
+        entries = write_cluster_views(login, base)
+    return {"clusters": entries if name is None else [item for item in entries if item["name"] == name],
+            "renewed": renewed}
+
+
+def cluster_remove(request, dry):
+    login = require(request.get("login"), LOGIN, "login")
+    name = require(request.get("name"), CLUSTER_NAME, "cluster name")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    unit = cluster_unit(login, name)
+    if dry:
+        return {"name": name, "removed": True, "unit": unit, "authorizedKey": None}
+    with model_proxy_lock(base):
+        directory = cluster_root(login, base) / name
+        settings = read_json_file(directory / "cluster.json") or {}
+        public_key = read_secret(directory / "tunnel" / "id_ed25519.pub")
+        line = authorized_key_line(public_key, settings["route"]["apiHostPort"], settings["publicAddress"]) \
+            if public_key and isinstance(settings.get("route"), dict) and "publicAddress" in settings else None
+        unit_path = Path("/etc/systemd/system") / unit
+        if unit_path.exists():
+            subprocess.run(["systemctl", "disable", "--now", unit], check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            unit_path.unlink()
+        if directory.exists():
+            shutil.rmtree(directory)
+        if not cluster_entries(login, base):
+            renew_service, renew_timer = cluster_renew_units(login)
+            subprocess.run(["systemctl", "disable", "--now", renew_timer], check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            for path in (Path("/etc/systemd/system") / renew_timer, Path("/etc/systemd/system") / renew_service,
+                         cluster_root(login, base) / "renew.json"):
+                path.unlink(missing_ok=True)
+        run_checked(["systemctl", "daemon-reload"])
+        write_cluster_views(login, base)
+    return {"name": name, "removed": True, "unit": unit, "authorizedKey": line}
+
+
+def cluster(request, dry):
+    """Connect, check, renew, or remove one cluster tunnel; the action is one of four fixed names."""
+    action = request.get("action")
+    if action not in CLUSTER_ACTIONS:
+        raise OnboardingError("unknown cluster action")
+    return {"connect": cluster_connect, "status": cluster_status, "renew": cluster_renew,
+            "remove": cluster_remove}[action](request, dry)
+
+
 def person(request, dry):
     login = require(request.get("login"), LOGIN, "login")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -1292,6 +1892,7 @@ def deployment(request, dry):
     health_unit_path = Path("/etc/systemd/system") / health_unit_name
     recover_unit_path = Path("/etc/systemd/system") / recover_unit_name
     health_timer_path = Path("/etc/systemd/system") / health_timer_name
+    tmpfiles_path = Path("/etc/tmpfiles.d") / f"dsh-superagent-person-{login}-{deployment_id}.conf"
     env_path = Path("/etc/dsh-superagent/deployments") / f"person-{login}-{deployment_id}.env"
     patch_path = person_home / "dsh-home" / "profiles" / profile / "cordis.patch.yml"
     url = f"http://127.0.0.1:{port}"
@@ -1301,9 +1902,10 @@ def deployment(request, dry):
             "profileTemplate": PROFILE_TEMPLATE,
             "stateDir": str(state_dir), "workspace": str(workspace), "tokenDir": str(token_dir), "unit": str(unit_path),
         "healthUnit": str(health_unit_path), "recoverUnit": str(recover_unit_path), "healthTimer": str(health_timer_path),
+        "tmpDir": str(state_dir / "tmp"), "tmpfiles": str(tmpfiles_path),
         }
     create_person(login, base, False)
-    for path in [state_dir, workspace, artifacts]:
+    for path in [state_dir, state_dir / "tmp", workspace, artifacts]:
         path.mkdir(parents=True, exist_ok=True)
         shutil.chown(path, user=person_user, group=person_user)
     profile_dir = person_home / "dsh-home" / "profiles" / profile
@@ -1322,6 +1924,7 @@ def deployment(request, dry):
           mode=0o644)
     write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name), mode=0o644)
     write(health_timer_path, timer_unit_content(health_unit_name), mode=0o644)
+    write(tmpfiles_path, tmpfiles_content(state_dir), mode=0o644)
     run_checked(["systemctl", "daemon-reload"])
     run_checked(["systemctl", "enable", "--now", unit_name])
     run_checked(["systemctl", "enable", "--now", health_timer_name])
@@ -1432,6 +2035,8 @@ def main():
             result = logs(request, args.dry_run)
         elif operation == "model-proxy":
             result = model_proxy(request, args.dry_run)
+        elif operation == "cluster":
+            result = cluster(request, args.dry_run)
         else:
             raise OnboardingError("unknown operation")
     except (json.JSONDecodeError, OnboardingError, subprocess.SubprocessError) as error:

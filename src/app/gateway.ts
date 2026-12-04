@@ -60,6 +60,9 @@ const Onboarding = z.object({
     }).refine(range => range.end >= range.start, 'Model proxy port range must be ascending')
       .refine(range => range.end - range.start < 1_000, 'Model proxy port range may contain at most 1000 ports'),
   }).optional(),
+  /** Overrides the address each cluster's bastion key line admits with `from=` (a server behind NAT); by default the
+   * helper uses this server's source address toward the bastion. */
+  clusters: z.object({ publicAddress: z.union([z.ipv4(), z.ipv6()]) }).optional(),
 })
 const Registry = z.object({
   version: z.literal(1),
@@ -109,6 +112,44 @@ const OnboardingCredentials = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase deployment id'),
   cli: z.string().refine(isAbsolute, 'Absolute path'),
 })
+const ClusterName = z.string().regex(/^[a-z0-9-]{1,32}$/, 'cluster name')
+/** One connected cluster as the helper's index records it: no token, key, or CA. */
+const ClusterEntry = z.object({
+  name: ClusterName,
+  context: z.string(),
+  namespace: z.string(),
+  chips: z.array(z.string()),
+  state: z.enum(['connected', 'tunnel-down', 'auth-failed', 'minter-expired']),
+  expiresAt: z.string().nullable(),
+})
+/** The connect form. Only the helper validates it fully; the minter token goes on to the helper and nowhere else. */
+const ClusterConnectRequest = z.object({
+  name: ClusterName,
+  namespace: z.string().regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/).optional(),
+  chips: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{0,31}$/)).max(16).default([]),
+  route: z.object({
+    host: z.string().min(1).max(253),
+    user: z.string().regex(/^[a-z_][a-z0-9-]*$/),
+    apiHostPort: z.string().min(3).max(300),
+  }).strict(),
+  tlsServerName: z.string().max(253).optional(),
+  caData: z.string().regex(/^[A-Za-z0-9+/]+={0,2}$/).max(64 * 1024).optional(),
+  minterToken: z.string().regex(/^[A-Za-z0-9._-]{20,8192}$/, 'minter token'),
+  hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/).optional(),
+}).strict()
+const ClusterConnected = z.object({
+  name: ClusterName,
+  context: z.string(),
+  state: z.enum(['host-key-pending', 'connected', 'tunnel-down', 'auth-failed', 'minter-expired']),
+  authorizedKey: z.string(),
+  hostKeyFingerprint: z.string().optional(),
+  namespace: z.string().optional(),
+  chips: z.array(z.string()).optional(),
+  expiresAt: z.string().nullable().optional(),
+})
+const ClusterList = z.object({ clusters: z.array(ClusterEntry) })
+const ClusterRenewed = z.object({ clusters: z.array(ClusterEntry), renewed: z.array(ClusterName) })
+const ClusterRemoved = z.object({ name: ClusterName, removed: z.literal(true), authorizedKey: z.string().nullable() })
 const SettingsSources = z.object({
   sources: z.array(z.object({
     id: z.string().min(1),
@@ -801,6 +842,8 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const credentialPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/credentials$/
   const agentDevicePath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/agent-device$/
   const agentSessionPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/agent-session$/
+  const clustersPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters$/
+  const clusterPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters\/([a-z0-9-]{1,32})(?:\/(status|renew))?$/
   const nativePath = /^\/gateway\/native\/([a-z0-9][a-z0-9-]*)\/api(?:\/.*)?$/
   type NativeRoute = { dispose: () => void; close: () => void }
   const nativeRoutes: NativeRoute[] = []
@@ -1143,6 +1186,36 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
         if (!deployment) throw new GatewayError(404, `Deployment not found: ${credentials[1]}`)
         const request = z.object({ githubToken: AgentToken }).parse(await jsonBody(req))
         json(res, 200, await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, request.githubToken, false))
+        return
+      }
+      // Clusters belong to the person; the deployment in the path scopes the route like the credentials route.
+      const clusters = clustersPath.exec(url.pathname)
+      if (clusters && (req.method === 'GET' || req.method === 'POST')) {
+        if (!findDeployment(registry, login, clusters[1]!)) throw new GatewayError(404, `Deployment not found: ${clusters[1]}`)
+        if (req.method === 'GET') {
+          json(res, 200, ClusterList.parse(await runOnboarding(registry.onboarding, {
+            operation: 'cluster', action: 'status', login, ...registry.onboarding,
+          })))
+          return
+        }
+        const form = ClusterConnectRequest.parse(await jsonBody(req))
+        // The response is rebuilt from the helper's known fields, so no form secret can come back.
+        json(res, 200, ClusterConnected.parse(await runOnboarding(registry.onboarding, {
+          ...form, operation: 'cluster', action: 'connect', login, ...registry.onboarding,
+        })))
+        return
+      }
+      const cluster = clusterPath.exec(url.pathname)
+      const clusterAction = cluster && (cluster[3] === undefined && req.method === 'DELETE' ? 'remove'
+        : cluster[3] === 'status' && req.method === 'GET' ? 'status' : cluster[3] === 'renew' && req.method === 'POST' ? 'renew'
+        : undefined)
+      if (cluster && clusterAction) {
+        if (!findDeployment(registry, login, cluster[1]!)) throw new GatewayError(404, `Deployment not found: ${cluster[1]}`)
+        const result = await runOnboarding(registry.onboarding, {
+          operation: 'cluster', action: clusterAction, login, name: cluster[2], ...registry.onboarding,
+        })
+        json(res, 200, clusterAction === 'remove' ? ClusterRemoved.parse(result)
+          : clusterAction === 'renew' ? ClusterRenewed.parse(result) : ClusterEntry.parse(result))
         return
       }
       const agentDevice = agentDevicePath.exec(url.pathname)
