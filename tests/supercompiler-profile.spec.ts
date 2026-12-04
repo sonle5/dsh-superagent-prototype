@@ -78,6 +78,20 @@ it('prepare reads the budget from the issue, creates the Ticket worktree and sta
   expect(run.log).not.toContain('--allocation')
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
+  // #525: with no "Lock" field, turn 0 takes the start root's lock or runs the lock CPU pass itself.
+  expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
+})
+
+it('prepare passes the issue\'s optional lock to turn 0 and refuses one that is not a plain path', { timeout: 30_000 }, () => {
+  const lock = '/data/sc-run/locks/dsv41flash/lock.json'
+  const run = runPrepare(`${issue('2.5')}\n### Lock\n\n${lock}\n`)
+  expect(run.status).toBe(0)
+  expect(run.log).toContain('--task "$2/task.json" ${5:+--lock "$5"}')
+  expect(run.log).toMatch(new RegExp(String.raw`2.5 ${START_COMMIT} ${lock}$`, 'm'))
+  const bad = runPrepare(`${issue('2.5')}\n### Lock\n\n/data/lock.json; rm -rf /\n`)
+  expect(bad.status).toBe(1)
+  expect(bad.output).toContain('the lock must be a plain path')
+  expect(bad.log).not.toMatch(/^(git|kubectl) /m)
 })
 
 it('prepare resumes a Ticket on its pushed branch, starts a new one from the fork\'s default branch, and stops on other fetch errors', { timeout: 30_000 }, () => {
@@ -114,7 +128,23 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   expect(skill).toContain('cb build --root "$ROOT"')
   // A failed short baseline leaves turn0.json behind, so failure is read from zero.log alone, and it reruns without a build.
-  expect(skill).toContain('the last line of zero.log starts with `error:`, whether or not turn0.json exists')
+  expect(skill).toContain('zero.log ends in an `error:` message, whether or not turn0.json exists')
+  // #497: the log tail follows the error: line; #498: a ruled launch reruns turn 0 through --launch and --ruling.
+  expect(skill).toContain('the lines after `error:` are part of it')
+  expect(skill).toContain('[--launch "$LAUNCH_JSON" --ruling "$RULING_URL"]')
+  expect(skill).toContain('cb resolve --root "$ROOT" --start-root "$START" --launch')
+  expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
+  expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
+  // #522: the published launch resolves in its own env and image; #521: derived or absent values are named.
+  for (const read of ['cb resolve --root "$ROOT" --start-root "$START" --published', '`world_size_source`, `attn_dp_source`, `kv_bytes_source`']) expect(skill).toContain(read)
+  for (const removed of ['--image <published image>', "resolves both argvs in the lock's launch environment"]) expect(skill).not.toContain(removed)
+  // #525: turn 0 takes its own lock and reports a lock another commit measured; the agent decides whether to re-rank.
+  for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT" --start-root "$START"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
+  for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
+  // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
+  for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
+  // #498's decision rules: no engine patch, no rerun of a refused launch, a ruling from an allow-listed person only.
+  for (const rule of ['Never patch the engine to accept a removed or renamed flag', 'A rejection with no ruled launch is not a go: report blocked', 'do not rerun it or change it', 'only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --start-root "\$START" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
