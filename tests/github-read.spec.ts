@@ -43,6 +43,18 @@ it('keeps only the latest run of each check so superseded reruns do not count', 
   expect(ciCounts(result)).toEqual({ failed: 1, running: 0 })
 })
 
+it('reads the output title of a check run, so a check is named by what it reports rather than its name', async () => {
+  vi.spyOn(commands, 'gh').mockResolvedValue([{ check_runs: [
+    { id: 1, name: 'weighted approval decision', status: 'completed', conclusion: 'failure', output: { title: '2 blocking change requests.', summary: 'x' } },
+    { id: 2, name: 'unit', status: 'completed', conclusion: 'success', output: { title: null } },
+  ] }])
+  vi.spyOn(commands, 'pages').mockResolvedValue([])
+  expect((await pullChecks(commands, 'abc')).checks).toEqual([
+    { name: 'unit', status: 'completed', conclusion: 'success' },
+    { name: 'weighted approval decision', status: 'completed', conclusion: 'failure', title: '2 blocking change requests.' },
+  ])
+})
+
 it('falls back to Actions workflow runs when a fine-grained PAT cannot read check runs', async () => {
   const gh = vi.spyOn(commands, 'gh')
   gh.mockRejectedValueOnce(new CliError('Resource not accessible by personal access token (403)', 403))

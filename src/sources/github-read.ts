@@ -5,10 +5,12 @@ import { CliError, validItems, type Commands, type Tally } from '../infra/comman
 import { CommentSchema, IssueSchema, isHumanLogin, reviewPlace, type GithubComment } from './github-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
-const CheckSchema = z.looseObject({ id: z.number().optional(), name: z.string(), status: z.string(), conclusion: z.string().nullable() })
+const CheckSchema = z.looseObject({ id: z.number().optional(), name: z.string(), status: z.string(), conclusion: z.string().nullable(),
+  output: z.looseObject({ title: z.string().nullish() }).nullish() })
 const WorkflowRunsPageSchema = z.looseObject({ workflow_runs: z.array(z.unknown()) })
 const StatusSchema = z.looseObject({ context: z.string(), state: z.string() })
-type Check = Pick<z.infer<typeof CheckSchema>, 'name' | 'status' | 'conclusion'>
+/** A check run at the head; `title` is its `output.title`, such as `2 blocking change requests.`, when the run sets one. */
+type Check = Pick<z.infer<typeof CheckSchema>, 'name' | 'status' | 'conclusion'> & { title?: string }
 type Status = Pick<z.infer<typeof StatusSchema>, 'context' | 'state'>
 
 export interface CiSnapshot { head: string; checks: Check[]; statuses: Status[] }
@@ -80,7 +82,8 @@ export async function pullChecks(commands: Commands, head: string, tally?: Tally
     const kept = newest.get(check.name)
     if (!kept || (check.id ?? 0) > (kept.id ?? 0)) newest.set(check.name, check)
   }
-  return { head, checks: [...newest.values()].map(({ name, status, conclusion }) => ({ name, status, conclusion }))
+  return { head, checks: [...newest.values()].map(({ name, status, conclusion, output }): Check =>
+    ({ name, status, conclusion, ...output?.title ? { title: output.title } : {} }))
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
     statuses: [...latest].map(([context, state]) => ({ context, state })).sort((a, b) => a.context.localeCompare(b.context)) }
 }
