@@ -98,7 +98,8 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  *   (`-F body=@file` is read here).
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, gets
  * the marker as its body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
- * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text.
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text. The subcommand is found past the
+ * global `-R`/`--repo`/`--hostname` flags, so `gh -R o/r pr comment` is marked too.
  */
 const markWrites = [
   `mark=${shellQuote(WORKER_MARKER)}`,
@@ -119,8 +120,19 @@ const markWrites = [
   '  value=$(marked "$value") || return 1',
   `  printf '%s=%s' "$name" "$value"`,
   '}',
-  'case "$1 $2" in',
-  "  'pr review'|'pr comment'|'issue comment') mode=$2;;",
+  // The subcommand is the first two non-flag words; `gh` accepts its global flags before and between them, and the
+  // value of `-R`/`--repo`/`--hostname` is skipped so a repo named `pr` cannot pose as the subcommand.
+  'skip=; sub1=; sub2=',
+  'for arg in "$@"; do',
+  '  if [ -n "$skip" ]; then skip=; continue; fi',
+  '  case "$arg" in',
+  '    -R|--repo|--hostname) skip=1;;',
+  '    -*) ;;',
+  '    *) if [ -z "$sub1" ]; then sub1=$arg; else sub2=$arg; break; fi;;',
+  '  esac',
+  'done',
+  'case "$sub1 $sub2" in',
+  "  'pr review'|'pr comment'|'issue comment') mode=$sub2;;",
   "  'pr close'|'pr reopen'|'issue close'|'issue reopen') mode=close;;",
   '  api\\ *) mode=api;;',
   '  *) mode=;;',
