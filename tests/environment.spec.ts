@@ -99,13 +99,25 @@ describe('worker shims', () => {
     }
     for (const [author, committer] of [['agent-bot', 'web-flow'], ['alice', 'Agent-Bot']] as const) {
       await setup(author, committer)
-      for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'], ['pr', 'review', '--repo=o/r', '7', '-a']]) {
+      // `gh` accepts its global flags before the subcommand, so each of these reaches the same review; a guard that read
+      // only the first two arguments would let the `-R`/`--repo` forms through.
+      for (const args of [
+        ['pr', 'review', '7', '--approve'],
+        ['pr', 'review', '-a', '-b', 'Looks good', '7', '--repo', 'o/r'],
+        ['pr', 'review', '--repo=o/r', '7', '-a'],
+        ['-R', 'o/r', 'pr', 'review', '7', '--approve'],
+        ['--repo', 'o/r', 'pr', 'review', '7', '--approve'],
+        ['--repo=o/r', 'pr', 'review', '7', '-a'],
+        ['pr', 'review', '7', '--approve=true'],
+      ]) {
         await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
       }
     }
     expect(readFileSync(log, 'utf8')).toContain('pr view 7 --repo o/r --json url,headRefOid')
     expect(readFileSync(log, 'utf8')).toContain('api repos/o/r/commits/abc123')
     expect(readFileSync(log, 'utf8')).not.toContain('pr review')
+    // A flag value that reads like the subcommand must not move where the subcommand is found.
+    await expect(exec(shim, ['pr', 'review', '7', '--approve', '-b', 'pr review'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
     await setup('alice', 'web-flow')
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
