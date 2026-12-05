@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -1275,6 +1275,25 @@ it('moves a ticket whose workspace went with an old execution root into the curr
   expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
   expect(controller.create).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId, workspaceId: workspace }))
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
+})
+
+it('recreates a re-rooted ticket\'s worker Session from delivery in the moved workspace, preparing it, when the launch is still to come', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
+  // The old root is gone and the worker Session with it; a person's message wakes the worker in the new root before any launch prepares it.
+  const old = ticket.execution!.directory, moved = join(directory, 'moved')
+  rmSync(old, { recursive: true, force: true })
+  mkdirSync(moved)
+  const stored = runtime.store.tickets.get(ticket.id)!
+  runtime.store.tickets.save({ ...stored, execution: { ...stored.execution!, directory: join(moved, worktreeName) }, inputs: [...stored.inputs, { id: 'text-1', kind: 'text', text: '继续', at: new Date().toISOString() }], undelivered: ['text-1'] })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: moved } })
+  agents.delete(sessionId)
+  const workspace = join(moved, worktreeName)
+  await (runtime.executor as unknown as { deliverQueued(ticketId: string): Promise<void> }).deliverQueued(ticket.id)
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
+  expect(controller.create).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId, workspaceId: workspace }))
+  expect(runtime.store.tickets.get(ticket.id)!.delivery).toBeUndefined()
 })
 
 it('fails the launch of a ticket whose worker Session still runs in a workspace that no longer exists', async () => {

@@ -444,8 +444,10 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            const workspace = (await this.rerooted(ticket)).execution?.directory ?? ''
-            if (!await exists(workspace)) throw new Error(`The workspace ${workspace} does not exist; retry the ticket to prepare it`)
+            const stored = await this.rerooted(ticket)
+            const workspace = stored.execution?.directory ?? ''
+            // A workspace that moved with its execution root is prepared here, as a launch prepares it, rather than handed to DSH missing.
+            if (!await exists(workspace)) await this.prepareDirectory(stored)
             await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
           }
           if (input) await this.deliverInput(ticket, assignment, input)
