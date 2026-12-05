@@ -1459,6 +1459,20 @@ describe('github source', () => {
     expect(claimPull(h, 't1', openPull(30))).toBe('Ticket ended because its PR was closed')
     h.store.close()
   })
+  it('lets a review request ticket follow only the PR it reviews, never a PR from its own branch', async () => {
+    const h = host()
+    const source = { ...commentTrigger({ id: 2, body: '', user: { login: 'carol' },
+      html_url: 'https://github.com/acme/widgets/pull/88' }, { number: 88, isPr: true }, 'conversation', 'agent-bot') }
+    h.store.triggers.save({ ...source, meta: { number: 88, isPr: true, prAuthor: 'carol', kind: 'review_request' } })
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('review-88'), origin: { triggerId: source.id, triggerIds: [source.id] } })
+    const own: Pull = { ...openPull(91), user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/review-88', repo: { full_name: 'acme/widgets' } } }
+    expect(claimPull(h, 't1', own)).toContain('its deliverable is the review')
+    expect(await observePull(h, own)).toBe(false)
+    expect(h.store.tickets.get('t1')!.follows ?? []).toEqual([])
+    expect(claimPull(h, 't1', openPull(88))).toBeUndefined()
+    expect(h.store.tickets.get('t1')!.follows).toEqual([{ thread: 'github:88', own: false }])
+    h.store.close()
+  })
 })
 
 describe('source context', () => {
