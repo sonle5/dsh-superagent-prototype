@@ -33,6 +33,12 @@ const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Removes the workspace `$1` and, when it is a linked git worktree, prunes its record from the repository it belongs to. */
 const REMOVE_WORKSPACE = 'common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=; rm -rf -- "$1" && '
   + 'if [ -n "$common" ] && [ -d "$common" ]; then git --git-dir="$common" worktree prune; fi'
+/**
+ * Prints the uncommitted changes and the commits no remote-tracking branch holds in the git work tree `$1`, and nothing for a
+ * directory that is not one; a failing git command fails the script.
+ */
+const UNPUSHED_WORK = 'git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0; '
+  + 'git -C "$1" status --porcelain && git -C "$1" log --format="%h %s" HEAD --not --remotes'
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
 /**
@@ -517,7 +523,9 @@ export class DshExecutor implements Executor {
    * Keeps the workspace of a ticket that resumed meanwhile, and a directory outside the execution root that no longer exists.
    * @throws Error naming the directory and the execution root for an existing directory outside the root, such as one from
    *   before it existed or under a previous root, which stays for a person to remove; it surfaces in the `worker` health entry.
-   * @throws CliError with the command's output when the removal fails.
+   * @throws Error naming the directory and listing its work for a git work tree with uncommitted changes or commits that no
+   *   remote-tracking branch holds; the workspace stays so the work is not lost, and the error surfaces in the `worker` health entry.
+   * @throws CliError with the command's output when the check or the removal fails; the workspace stays when the check fails.
    */
   private async removeWorkspace(ticketId: string): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
@@ -528,6 +536,8 @@ export class DshExecutor implements Executor {
       if (await exists(directory)) throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it is outside the execution root ${root}`)
       return
     }
+    const unpushed = (await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], root, this.host.lifetime)).trim()
+    if (unpushed) throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it holds work no remote branch has:\n${unpushed}`)
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
   }
   /** The current execution root, which `executor.directory` sets. */

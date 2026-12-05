@@ -1248,6 +1248,26 @@ it('removes an ended ticket\'s workspace under the execution root as the worker 
   expect(removals()).toHaveLength(1)
 })
 
+it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushed commits and names it in worker health', async () => {
+  const spawned = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[] }).filter(spec => spec.argv[0] === 'sh')
+  const removals = () => spawned().filter(spec => spec.argv[2]!.includes('rm -rf'))
+  const { ticket } = await acceptedTicket()
+  const workspace = runtime.store.tickets.get(ticket.id)!.execution!.directory
+  const check = (): string => spawned().map(spec => spec.argv[2]!).find(script => script.includes('--not --remotes'))!
+  // The first ended ticket is clean, so its workspace goes after the check ran.
+  runtime.engine.stopTicket(ticket.id)
+  await vi.waitFor(() => expect(removals()).toHaveLength(1))
+  const other = await acceptedTicket(feishu('9', '@bot 修一下标题'))
+  const kept = runtime.store.tickets.get(other.ticket.id)!.execution!.directory
+  expect(kept).not.toBe(workspace)
+  answers[`sh -c ${check()} sh ${kept}`] = ' M src/title.ts\n1a2b3c4 fix the title\n'
+  runtime.engine.stopTicket(other.ticket.id)
+  await runtime.idle()
+  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error', detail: expect.stringContaining(`Kept the workspace ${kept}`) }))
+  expect(runtime.health.worker).toMatchObject({ detail: expect.stringContaining('1a2b3c4 fix the title') })
+  expect(removals()).toHaveLength(1)
+})
+
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })

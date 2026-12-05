@@ -34,6 +34,7 @@ Do not loop forever, bypass safety or permissions, or claim success for an impos
 Report a real blocker internally with evidence, attempted remedies and the specific missing prerequisite.
 A code change without a PR is not ready unless the assignment explicitly requests a different deliverable.
 An incomplete draft is blocked, even if some tests pass; state the draft PR number, concrete blocker and remaining work.
+Push the ticket branch at its first commit, before a PR or passing checks; every report claiming work names the branch and head SHA that `git ls-remote` shows, and a failed push is the failure you report.
 Verify an existing PR's author, head branch and remote before updating it or opening a separate PR.
 Do not delete ticket directories or rewrite unrelated branches.
 Review changes and run relevant checks.
