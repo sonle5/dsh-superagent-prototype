@@ -338,6 +338,31 @@ it('keeps the local fleet available when the controller gateway session is absen
   await expect(fleet.nativeTargets()).resolves.toEqual([expect.objectContaining({ id: 'inference-support-loop' })])
 })
 
+it('fails instead of omitting gateway deployments when a signed-in gateway fleet cannot be read', async () => {
+  const state = workspace()
+  const localState = join(state, 'superagent')
+  const localUrl = await listen('onenexus-team/inference-support-loop')
+  nativeToken(localState)
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1, controlScript: '/usr/bin/true', logDir: join(state, '.artifacts'),
+    deployments: [{ id: 'inference-support-loop', profile: 'superagent-inference-support-loop',
+      repository: 'onenexus-team/inference-support-loop', url: localUrl, stateDir: localState,
+      workspace: '/Users/alice/src/inference-support-loop' }],
+  }))
+  const gateway = createServer((_request, response) => {
+    response.writeHead(503).end(JSON.stringify({ error: 'Gateway is restarting' }))
+  })
+  servers.push(gateway)
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session',
+  }), { mode: 0o600 })
+
+  await expect(new Fleet(state).nativeTargets()).rejects.toMatchObject({
+    status: 502, message: expect.stringMatching(/Gateway fleet is unavailable/),
+  })
+})
+
 it('reads a fleet from a gateway that predates the person readiness flag', async () => {
   const state = workspace()
   const gatewayUrl = await listen('onenexus-team/sglang')
