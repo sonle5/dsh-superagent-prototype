@@ -483,6 +483,23 @@ describe('a worker whose work runs in the background', () => {
   it('frees the slot of a worker that asks a person a question with a progress report', async () => {
     await handsOff({ state: 'progress', summary: 'The server runs.', human_action: 'Does the button look right?' })
   })
+  it('wakes a restarted worker, whose ticket keeps an earlier question, when its background job ends before it reports', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Waiting.', human_action: 'Which color?' })
+    await h.runtime.idle()
+    // The host restarts: a new Assignment gets the recovery note and has not reported, while the question stays open.
+    await new Promise(resolve => setTimeout(resolve, 5))
+    h.runtime.engine.assignmentInterrupted(one.ticket.id, latestAssignment(ticket())!.id); await h.runtime.idle()
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.deliveredAt).toBeDefined())
+    expect(ticket().attention).toBeDefined()
+    const job = h.jobs.run(one.sessionId)
+    idle(one.sessionId); await h.runtime.idle()
+    // The worker's turn waits for its job, whose end wakes it.
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    h.jobs.end(job)
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+  })
   it('marks the ticket steered by a person\'s message typed into its worker\'s Session, and not by its own messages', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!
