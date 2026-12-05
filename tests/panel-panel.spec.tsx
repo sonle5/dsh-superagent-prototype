@@ -69,7 +69,7 @@ it('waits for the Fleet before requesting a deployment-scoped page', async () =>
   await mount()
   expect(text()).toContain(zh.loading)
   expect(document.querySelector('.dt-error')).toBeNull()
-  expect(server.requests).toEqual([{ path: 'fleet', method: 'GET' }])
+  expect(server.requests).toEqual([{ path: 'fleet/deployments', method: 'GET' }])
 
   await act(async () => { loading.resolve() })
   await settle()
@@ -85,7 +85,7 @@ it('shows a neutral state when the Fleet has no deployments', async () => {
   expect(field<HTMLSelectElement>(zh.deploymentContext).selectedOptions[0]?.textContent).toBe(zh.deploymentNone)
   expect(text()).toContain(zh.deploymentNone)
   expect(document.querySelector('.dt-error')).toBeNull()
-  expect(server.requests).toEqual([{ path: 'fleet', method: 'GET' }])
+  expect(server.requests).toEqual([{ path: 'fleet/deployments', method: 'GET' }])
 })
 
 it('says dsh-superagent is not answering when its routes are gone, as while it restarts', async () => {
@@ -93,7 +93,7 @@ it('says dsh-superagent is not answering when its routes are gone, as while it r
   await mount()
   expect(text()).toContain(zh.hostNotRunning)
   expect(text()).not.toContain('404')
-  expect(server.requests).toEqual([{ path: 'fleet', method: 'GET' }])
+  expect(server.requests).toEqual([{ path: 'fleet/deployments', method: 'GET' }])
 })
 
 it('still shows a genuine deployment failure after the Fleet resolves', async () => {

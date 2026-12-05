@@ -36,7 +36,7 @@ function Controls({ deployment, run, busy }: { deployment: Deployment; run: (id:
 }
 
 function CloudGateway({ reload }: { reload: () => Promise<void> }) {
-  const { t, call, notify } = usePanel()
+  const { t, call, notify, reloadDeployments } = usePanel()
   const gateway = usePoll(() => call('GET gateway/status'), [], 15_000)
   const [device, setDevice] = useState<DeviceView>()
   const [address, setAddress] = useState<string>()
@@ -52,8 +52,7 @@ function CloudGateway({ reload }: { reload: () => Promise<void> }) {
     if (current === undefined) return
     await call('POST gateway/session', { body: { device_code: current.device_code } })
     setDevice(undefined)
-    await reload()
-    await gateway.reload()
+    await Promise.all([reload(), reloadDeployments(), gateway.reload()])
   })
   const person = useAction(async () => {
     const result = await call('POST gateway/person')
@@ -66,8 +65,7 @@ function CloudGateway({ reload }: { reload: () => Promise<void> }) {
     notify(t('gatewayDeploymentCreated', { repository: result.deployment.repository }))
     setId('')
     setRepository('')
-    await reload()
-    await gateway.reload()
+    await Promise.all([reload(), reloadDeployments(), gateway.reload()])
   })
   const status = gateway.data
   return <article className="dt-card dt-fleet-card">

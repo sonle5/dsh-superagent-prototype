@@ -1,12 +1,27 @@
 #!/bin/sh
 # Decide whether the recovery unit restarts the deployment; it runs as the unit's ExecCondition.
-# Exit 0 only for the service script's recoverable status code without an intentional stop; systemd
-# then restarts the deployment unit, so the service starts in that unit's cgroup. Exit 1 skips the
-# restart without failing the unit: codes 2 and 3 need a person, and the health unit already records
-# that failure; an intentional stop stays stopped; a status that printed no state (such as another
-# control operation holding the lock) decides nothing.
+# Exit 0 only for the service script's recoverable status code without an intentional stop, or for a
+# deployment waiting for setup (code 3) whose agent GitHub CLI file (`--agent-cli`, placed first) changed
+# after the service last started: a reconnected token rewrites only that file. systemd then restarts the
+# deployment unit, so the service starts in that unit's cgroup. Exit 1 skips the restart without failing
+# the unit: other code 2 and 3 cases need a person, and the health unit already records that failure; an
+# intentional stop stays stopped; a status that printed no state (such as another control operation
+# holding the lock) decides nothing. Remaining arguments go to `dsh-superagent status`.
 set -u
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cli=
+if [ "${1:-}" = --agent-cli ]; then
+  cli=$2
+  shift 2
+fi
+profile=superagent
+previous=
+for argument in "$@"; do
+  [ "$previous" = --profile ] && profile=$argument
+  previous=$argument
+done
+# `dsh-superagent start` rewrites this file each time it starts or adopts the service.
+started="${DSH_SUPERAGENT_ARTIFACTS:-$SCRIPT_DIR/../.artifacts}/control/profiles/$profile/service.pid"
 set +e
 output=$("$SCRIPT_DIR/dsh-superagent" status "$@")
 code=$?
@@ -19,6 +34,13 @@ if [ "$code" -eq 1 ]; then
     *) echo "Automatic recovery skipped: status reported no service state." >&2 ;;
   esac
   exit 1
+fi
+if [ "$code" -eq 3 ] && [ -n "$cli" ] && [ "$cli" -nt "$started" ]; then
+  case "$output" in
+    *'"manually_stopped": false'*)
+      echo "The agent GitHub CLI changed after the service started; restarting to check setup again." >&2
+      exit 0 ;;
+  esac
 fi
 if [ "$code" -eq 2 ] || [ "$code" -eq 3 ]; then
   echo "Automatic recovery skipped: the service needs operator action." >&2

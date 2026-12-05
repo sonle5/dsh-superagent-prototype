@@ -390,6 +390,40 @@ exit "$DSH_RECOVER_STATUS"
   expect(new Set(readFileSync(calls, 'utf8').trim().split('\n')))
     .toEqual(new Set(['status --profile superagent-sglang --url http://127.0.0.1:3083 --state-dir /tmp/superagent-sglang']))
 }, 20_000)
+it('lets the recovery unit restart a deployment waiting for setup once its agent CLI changed after the service started', async () => {
+  const recoverRoot = mkdtempSync(join(tmpdir(), 'dsh recover '))
+  cleanupDirectories.push(recoverRoot)
+  mkdirSync(join(recoverRoot, 'scripts'), { recursive: true })
+  copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-recover'),
+    join(recoverRoot, 'scripts', 'dsh-superagent-recover'))
+  const calls = join(recoverRoot, 'calls')
+  writeFileSync(join(recoverRoot, 'scripts', 'dsh-superagent'), `#!/bin/sh
+printf '%s\\n' "$*" >> '${calls}'
+printf '%s\\n' '{ "manually_stopped": false }'
+exit 3
+`, { mode: 0o755 })
+  const artifacts = join(recoverRoot, 'artifacts')
+  const pid = join(artifacts, 'control', 'profiles', 'superagent-sglang', 'service.pid')
+  mkdirSync(join(pid, '..'), { recursive: true })
+  const cli = join(recoverRoot, 'agent cli')
+  writeFileSync(pid, '1\n'); writeFileSync(cli, '')
+  const at = (path: string, seconds: number) => utimesSync(path, seconds, seconds)
+  const runRecover = (...extra: string[]) =>
+    new Promise<{ code: number; stderr: string }>(resolve => {
+      execFile(join(recoverRoot, 'scripts', 'dsh-superagent-recover'),
+        [...extra, '--profile', 'superagent-sglang', '--url', 'http://127.0.0.1:3083', '--state-dir', '/tmp/superagent-sglang'],
+        { env: { ...process.env, DSH_SUPERAGENT_ARTIFACTS: artifacts } },
+        (error, _stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stderr }))
+    })
+
+  at(pid, 1_000); at(cli, 2_000)
+  expect(await runRecover('--agent-cli', cli)).toMatchObject({ code: 0, stderr: expect.stringContaining('agent GitHub CLI changed') })
+  expect(await runRecover()).toMatchObject({ code: 1, stderr: expect.stringContaining('needs operator action') })
+  at(pid, 3_000)
+  expect(await runRecover('--agent-cli', cli)).toMatchObject({ code: 1, stderr: expect.stringContaining('needs operator action') })
+  expect(new Set(readFileSync(calls, 'utf8').trim().split('\n')))
+    .toEqual(new Set(['status --profile superagent-sglang --url http://127.0.0.1:3083 --state-dir /tmp/superagent-sglang']))
+}, 20_000)
 it('starts the service in a new window of the profile\'s tmux session when the session exists', async () => {
   tmux(0)
   const url = await answering()

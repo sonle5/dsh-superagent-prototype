@@ -133,6 +133,32 @@ it('names deployments that share a repository by their ids', async () => {
     'onenexus-team/sglang · sglang', 'onenexus-team/sglang · sglang-compiler', 'acme/widgets'])
 })
 
+it('lists deployment choices from the registry without requesting each deployment state', async () => {
+  const state = workspace()
+  const requests: string[] = []
+  const listenRecording = async () => {
+    const server = createServer((request, response) => { requests.push(request.url ?? ''); response.writeHead(500).end() })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  }
+  const choices = [['sglang', 'onenexus-team/sglang'], ['sglang-compiler', 'onenexus-team/sglang'], ['widgets', 'acme/widgets']]
+  const deployments = await Promise.all(choices.map(async ([id, repository]) => ({ id, profile: `superagent-${id}`, repository,
+    url: await listenRecording(), stateDir: join(state, id!), workspace: `/srv/${id}` })))
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1, controlScript: '/usr/bin/true', logDir: join(state, '.artifacts'), deployments,
+  }))
+  nativeToken(join(state, 'widgets'))
+  const fleet = new Fleet(state)
+  await fleet.select('widgets')
+  expect(await fleet.deployments()).toEqual({ selected: 'widgets', deployments: [
+    { id: 'sglang', name: 'onenexus-team/sglang · sglang', repository: 'onenexus-team/sglang' },
+    { id: 'sglang-compiler', name: 'onenexus-team/sglang · sglang-compiler', repository: 'onenexus-team/sglang' },
+    { id: 'widgets', name: 'acme/widgets', repository: 'acme/widgets' },
+  ] })
+  expect(requests).toEqual([])
+})
+
 it('reports an invalid registry without inventing a deployment', async () => {
   const state = workspace()
   writeFileSync(join(state, 'fleet.json'), '{"version":1,"deployments":[{"id":"../escape"}]}')
@@ -265,6 +291,10 @@ it('merges gateway deployments with the local fleet and routes native traffic th
     expect.objectContaining({ id: 'sglang', status: 'ready', remote: true, canControl: true,
       log: { path: 'journal:sglang', tail: 'gateway log\nAuthorization: Bearer [redacted]' } }),
   ])
+  await expect(fleet.deployments()).resolves.toEqual({ deployments: [
+    { id: 'inference-support-loop', name: 'onenexus-team/inference-support-loop', repository: 'onenexus-team/inference-support-loop' },
+    { id: 'sglang', name: 'onenexus-team/sglang', repository: 'onenexus-team/sglang' },
+  ] })
   await expect(fleet.control('sglang', 'restart')).resolves.toMatchObject({
     id: 'sglang', action: 'restart', code: 0, output: 'Remote restarted',
   })
