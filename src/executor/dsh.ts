@@ -26,6 +26,8 @@ const now = (): string => new Date().toISOString()
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
 /** Returns the ticket ID for a worker session ID (`worker-<ticketId>`), or undefined for non-worker sessions. */
 export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
+/** Whether `path` exists for the host process. */
+const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false)
 /** Maximum runtime for a workspace prepare command. */
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Removes the workspace `$1` and, when it is a linked git worktree, prunes its record from the repository it belongs to. */
@@ -442,7 +444,11 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            const stored = await this.rerooted(ticket)
+            const workspace = stored.execution?.directory ?? ''
+            // A workspace that moved with its execution root is prepared here, as a launch prepares it, rather than handed to DSH missing.
+            if (!await exists(workspace)) await this.prepareDirectory(stored)
+            await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -508,15 +514,36 @@ export class DshExecutor implements Executor {
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
-   * Keeps a directory outside the execution root, such as one from before it existed, and the workspace of a ticket that resumed meanwhile.
+   * Keeps the workspace of a ticket that resumed meanwhile, and a directory outside the execution root that no longer exists.
+   * @throws Error naming the directory and the execution root for an existing directory outside the root, such as one from
+   *   before it existed or under a previous root, which stays for a person to remove; it surfaces in the `worker` health entry.
    * @throws CliError with the command's output when the removal fails.
    */
   private async removeWorkspace(ticketId: string): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
     const directory = ticket?.execution?.directory
-    const root = executionRoot(this.host.store.settings(), this.host.machine.stateDir)
-    if (!ticket || liveTicket(ticket) || !directory || dirname(directory) !== root) return
+    const root = this.root()
+    if (!ticket || liveTicket(ticket) || !directory) return
+    if (dirname(directory) !== root) {
+      if (await exists(directory)) throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it is outside the execution root ${root}`)
+      return
+    }
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
+  }
+  /** The current execution root, which `executor.directory` sets. */
+  private root(): string { return executionRoot(this.host.store.settings(), this.host.machine.stateDir) }
+  /**
+   * Returns `ticket` with its workspace in the current execution root, stored, when its workspace directory no longer exists
+   * outside that root, such as after `executor.directory` or the state directory moved; otherwise returns `ticket` unchanged,
+   * so an existing directory outside the root, such as one from before the root existed, stays the ticket's workspace.
+   */
+  private async rerooted(ticket: Ticket): Promise<Ticket> {
+    const execution = ticket.execution, root = this.root()
+    if (!execution || dirname(execution.directory) === root || await exists(execution.directory)) return ticket
+    const stored = this.host.store.tickets.get(ticket.id) ?? ticket
+    const moved = { ...stored, execution: { ...execution, directory: join(root, execution.name) } }
+    this.host.store.tickets.save(moved)
+    return { ...ticket, execution: moved.execution }
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
@@ -591,13 +618,14 @@ export class DshExecutor implements Executor {
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
     const source = sourceTrigger(this.host, ticket)
-    const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
     // A removal of the workspace that the ticket's end started finishes before the workspace is checked.
     await this.stopped(ticket.id)
     if (!current()) return
+    ticket = await this.rerooted(ticket)
+    const workspace = ticket.execution?.directory ?? ''
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
+    if (!await exists(workspace)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
@@ -605,6 +633,12 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
     if (!current()) return
+    // A worker Session keeps the directory it was created in; one that no longer exists fails the launch instead of running there.
+    const cwd = agent.session.header.cwd
+    if (cwd && cwd !== workspace && !await exists(cwd)) {
+      throw new Error(`The worker Session ${sessionId} runs in ${cwd}, which no longer exists; the execution root is now `
+        + `${this.root()}. Delete the Session to recreate it in ${workspace}.`)
+    }
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return

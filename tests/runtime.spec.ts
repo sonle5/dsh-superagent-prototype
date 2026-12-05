@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -1238,13 +1238,13 @@ it('removes an ended ticket\'s workspace under the execution root as the worker 
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(() => expect(removals()).toEqual([expect.objectContaining({ argv: expect.arrayContaining([ticket.execution!.directory]), cwd: join(directory, 'work') })]))
   expect(removals()[0]!.argv[2]).toContain('worktree prune')
-  // A workspace outside the execution root, such as one from before it existed, stays.
+  // A workspace outside the execution root, such as one from before it existed, stays, and the worker health entry names it.
   const other = await acceptedTicket(feishu('9', '@bot 修一下标题'))
   const stored = runtime.store.tickets.get(other.ticket.id)!
   runtime.store.tickets.save({ ...stored, execution: { ...stored.execution!, directory } })
   runtime.engine.stopTicket(other.ticket.id)
   await runtime.idle()
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error', detail: expect.stringContaining(`Kept the workspace ${directory}`) }))
   expect(removals()).toHaveLength(1)
 })
 
@@ -1260,6 +1260,52 @@ it('counts a ticket whose directory the host prepared before prepare commands ex
   await runtime.idle()
   expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh')).toBe(false)
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
+})
+
+it('moves a ticket whose workspace went with an old execution root into the current root and launches it there', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
+  const old = ticket.execution!.directory, moved = join(directory, 'moved')
+  rmSync(old, { recursive: true, force: true })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: moved } })
+  agents.delete(sessionId)
+  await runtime.engine.retryTicket(ticket.id)
+  await runtime.idle()
+  const workspace = join(moved, ticket.execution!.name)
+  expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
+  expect(controller.create).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId, workspaceId: workspace }))
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
+})
+
+it('recreates a re-rooted ticket\'s worker Session from delivery in the moved workspace, preparing it, when the launch is still to come', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
+  // The old root is gone and the worker Session with it; a person's message wakes the worker in the new root before any launch prepares it.
+  const old = ticket.execution!.directory, moved = join(directory, 'moved')
+  rmSync(old, { recursive: true, force: true })
+  mkdirSync(moved)
+  const stored = runtime.store.tickets.get(ticket.id)!
+  runtime.store.tickets.save({ ...stored, execution: { ...stored.execution!, directory: join(moved, worktreeName) }, inputs: [...stored.inputs, { id: 'text-1', kind: 'text', text: '继续', at: new Date().toISOString() }], undelivered: ['text-1'] })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: moved } })
+  agents.delete(sessionId)
+  const workspace = join(moved, worktreeName)
+  await (runtime.executor as unknown as { deliverQueued(ticketId: string): Promise<void> }).deliverQueued(ticket.id)
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
+  expect(controller.create).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId, workspaceId: workspace }))
+  expect(runtime.store.tickets.get(ticket.id)!.delivery).toBeUndefined()
+})
+
+it('fails the launch of a ticket whose worker Session still runs in a workspace that no longer exists', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
+  const old = ticket.execution!.directory
+  rmSync(old, { recursive: true, force: true })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: join(directory, 'moved') } })
+  Object.assign((agents.get(sessionId) as unknown as { session: { header: object } }).session.header, { cwd: old })
+  await runtime.engine.retryTicket(ticket.id)
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining(`runs in ${old}, which no longer exists`) }) })
 })
 
 it('runs a GitHub-only deployment: the GitHub part of the Policy decides alone, and the Feishu part has nothing to sync', async () => {

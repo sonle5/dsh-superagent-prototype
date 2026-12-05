@@ -213,7 +213,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
         take(true)
       })
       // DSH's Session carries the context of the Agent it belongs to, through which its events reach the deployment.
-      const session = { id: sessionId, ctx: agentCtx, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = { id: sessionId, ctx: agentCtx, header: {}, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
