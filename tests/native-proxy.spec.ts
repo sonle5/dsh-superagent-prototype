@@ -2031,6 +2031,15 @@ it('reconnects instead of opening aggregate streams without gateway deployments 
 
   socket.send(JSON.stringify({ type: 'open', streamId: 'workspace', endpoint: 'workspace/follow', payload: { args: [] } }))
   expect(await closed).toEqual({ code: 1012, reason: 'Deployment is reconnecting' })
+
+  // HTTP RPCs that aggregate Sessions fail the same way, so the client retries instead of showing a partial list.
+  const response = await fetch(`${controller}/api`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId: 'list', method: 'session/list', payload: { args: [{}] } }),
+  })
+  expect(response.status).toBe(503)
+  expect(await response.text()).toContain('Gateway fleet is unavailable')
 })
 
 it('keeps Desktop Workspace, control, and event streams open when every deployment is offline', async () => {
