@@ -24,6 +24,8 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
 
+An ended Ticket's directory is removed only when neither it nor a git repository nested in it holds uncommitted changes or a commit that no ref of its remotes, as `git ls-remote` lists them, holds. Otherwise, or when that check fails, the directory stays and the main Session receives an `unpushed_work` notice that names it and lists the work.
+
 Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
 
 The main Session uses `dsh-superagent-router`, with the same 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
@@ -211,7 +213,7 @@ GitHub follows the same rule for the deployment's own calls. Every response's ra
 
 A message to people about a failure keeps at most four lines of it: progress lines that commands such as `git checkout` redraw are dropped, and the full text stays in the Ticket's result.
 
-An Assignment whose Executor Session stopped without handing off, with no Report, only `progress` Reports, or no Report since its last delivered Input, no open question for a person, no waiting Input and no wait for a provider cooldown, fails its Ticket `executor.silenceMinutes` after its launch or the last such look (60 by default, 0 to 1440; 0 turns the check off), and its people hear of the failure. The check runs in the service process, so it waits while the service is down; a restart launches the Assignment again and starts the check over.
+An Assignment whose Executor Session stopped without handing off, with no Report, only `progress` Reports, or no Report since its last delivered Input, no open question for a person, no waiting Input and no wait for a provider cooldown, fails its Ticket `executor.silenceMinutes` after its launch or the last such look (60 by default, 0 to 1440; 0 turns the check off), and its people hear of the failure, together with any work in its directory that no remote has. The check runs in the service process, so it waits while the service is down; a restart launches the Assignment again and starts the check over.
 
 A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold.
 

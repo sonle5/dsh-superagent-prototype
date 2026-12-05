@@ -10,7 +10,7 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './helpers/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
-import { mandateInstructions } from '../src/executor/dsh.ts'
+import { mandateInstructions, UNPUSHED_WORK } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -1253,7 +1253,7 @@ it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushe
   const removals = () => spawned().filter(spec => spec.argv[2]!.includes('rm -rf'))
   const { ticket } = await acceptedTicket()
   const workspace = runtime.store.tickets.get(ticket.id)!.execution!.directory
-  const check = (): string => spawned().map(spec => spec.argv[2]!).find(script => script.includes('--not --remotes'))!
+  const check = (): string => spawned().map(spec => spec.argv[2]!).find(script => script.includes('ls-remote'))!
   // The first ended ticket is clean, so its workspace goes after the check ran.
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(() => expect(removals()).toHaveLength(1))
@@ -1266,6 +1266,9 @@ it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushe
   await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error', detail: expect.stringContaining(`Kept the workspace ${kept}`) }))
   expect(runtime.health.worker).toMatchObject({ detail: expect.stringContaining('1a2b3c4 fix the title') })
   expect(removals()).toHaveLength(1)
+  // The main Session hears of the kept workspace even after a later event replaces the worker health entry.
+  await vi.waitFor(() => expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain('unpushed_work'))
+  expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain('1a2b3c4 fix the title')
 })
 
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {
@@ -1902,9 +1905,15 @@ it('fails a running ticket whose worker stopped without a report once executor.s
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'running the tests' })
   agents.delete(sessionId)
   deliveries.mockClear()
+  // Its failure names the work in its workspace that no remote has.
+  const workspace = runtime.store.tickets.get(ticket.id)!.execution!.directory
+  answers[`sh -c ${UNPUSHED_WORK} sh ${workspace}`] = '1a2b3c4 fix the title\n'
   await look()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed',
-    summary: expect.stringContaining('The worker stopped without reporting for 30 minutes') })
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed',
+    summary: expect.stringContaining('The worker stopped without reporting for 30 minutes') }))
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report!.summary)
+    .toContain(`Work in ${workspace} that no remote has:\n1a2b3c4 fix the title`)
+  await runtime.idle()
   expect(relays(runtime.masterId)).toEqual([expect.objectContaining({ kind: 'worker_report', state: 'failed' })])
   expect(runtime.effects.pending('result-fallback')).toBe(true)
   expect(looks).toHaveLength(0)
