@@ -236,6 +236,12 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
 })
 
+it('the README documents every issue-form heading prepare reads', () => {
+  // sonle5/sglang#24 / #507: a required field the README omits leaves the session start failing unexplained.
+  const readme = readFileSync(join(dir, 'README.md'), 'utf8')
+  for (const [, heading] of prepare.matchAll(/c\("([^"]+)";/g)) expect(readme).toMatch(new RegExp(String.raw`^- \`### ${heading}\`( \(optional\))?: `, 'm'))
+})
+
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
   for (const budget of ['_No response_', 'two', '02.5', '0', '0.0', '-1', '1e3']) {
     const run = runPrepare(issue(budget))
