@@ -2007,6 +2007,32 @@ it('reconnects Desktop carriers only when the gateway fleet gains a deployment',
   await vi.waitFor(() => { expect(closed).toEqual({ code: 1012, reason: 'Gateway fleet changed' }) }, { timeout: 5_000 })
 })
 
+it('reconnects instead of opening aggregate streams without gateway deployments when the gateway fleet is unreadable', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-fleet-unreadable-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({ version: 1, deployments: [] }))
+  const gateway = createServer((_request, response) => {
+    response.writeHead(503).end(JSON.stringify({ error: 'Gateway restarting' }))
+  })
+  cleanup.push(() => { gateway.close() })
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session',
+  }))
+  const controller = await controllerHarness(state)
+  const { socket } = await openMux(controller)
+  const closed = new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Controller carrier remained open')), 5_000)
+    socket.once('close', (code, reason) => {
+      clearTimeout(timer)
+      resolve({ code, reason: reason.toString() })
+    })
+  })
+
+  socket.send(JSON.stringify({ type: 'open', streamId: 'workspace', endpoint: 'workspace/follow', payload: { args: [] } }))
+  expect(await closed).toEqual({ code: 1012, reason: 'Deployment is reconnecting' })
+})
+
 it('keeps Desktop Workspace, control, and event streams open when every deployment is offline', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-native-no-streams-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))

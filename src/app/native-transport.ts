@@ -1359,6 +1359,11 @@ function controllerUpgrade(ctx: Context, stateDir: string, server: WebSocketServ
           fallback = localTarget(ctx, stateDir)
           targets = [fallback, ...await fleet.nativeTargets()]
         } catch (error) {
+          // An unreadable gateway fleet is transient; reconnecting avoids opening a stream without its deployments.
+          if (error instanceof FleetControlError && error.status === 502) {
+            client.close(1012, 'Deployment is reconnecting')
+            return
+          }
           sendMuxError(client, message.streamId, {
             code: 'gateway/service-unavailable',
             message: redactSensitive(error instanceof Error ? error.message : String(error)),
