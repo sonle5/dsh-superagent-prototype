@@ -13,6 +13,8 @@ export interface PanelContext {
   deployments: DeploymentChoice[]
   fleetReady: boolean
   fleetError: Error | undefined
+  /** Fetches the deployment list now, as after gateway sign-in or deployment creation. */
+  reloadDeployments: () => Promise<void>
   selectDeployment: (id: string) => void
   navigate: (route: Route, replace?: boolean) => void
   back: () => void
@@ -104,10 +106,9 @@ export function PanelProvider({ t, interval = 5000, navigate = stay, back = stay
   const localCall = useMemo(() => caller(() => messages(copy.current)), [])
   const [deploymentId, setDeploymentId] = useState(rememberedDeployment)
   const call = useMemo(() => caller(() => messages(copy.current), deploymentId), [deploymentId])
-  const { data: fleet, error: fleetError } = usePoll(() => localCall('GET fleet'), [localCall], 30_000)
-  const deployments = useMemo(() => fleet?.deployments.map(({ id, name, repository, agentLogin }) => ({
-    id, name, repository, ...agentLogin === undefined ? {} : { agentLogin },
-  })) ?? [], [fleet])
+  const { data: fleet, error: fleetError, reload: reloadDeployments } =
+    usePoll(() => localCall('GET fleet/deployments'), [localCall], 30_000)
+  const deployments = useMemo(() => fleet?.deployments ?? [], [fleet])
   const deployment = deployments.find(item => item.id === deploymentId)
   const initiallyResolved = useRef(false)
   const [toast, setToast] = useState<{ text: string; id: number }>()
@@ -167,8 +168,8 @@ export function PanelProvider({ t, interval = 5000, navigate = stay, back = stay
     return () => clearTimeout(timer)
   }, [restarting])
   const context = useMemo(() => ({ t, call, deployment, deployments, fleetReady: fleet !== undefined, fleetError,
-    selectDeployment, navigate, back, backLabel, notify, openSession, restart }),
-  [t, call, deployment, deployments, fleet, fleetError, selectDeployment, navigate, back, backLabel, notify, openSession, restart])
+    reloadDeployments, selectDeployment, navigate, back, backLabel, notify, openSession, restart }),
+  [t, call, deployment, deployments, fleet, fleetError, reloadDeployments, selectDeployment, navigate, back, backLabel, notify, openSession, restart])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>

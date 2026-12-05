@@ -176,7 +176,7 @@ type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gate
   | 'GET gateway/deployment/:id/clusters' | 'POST gateway/deployment/:id/clusters'
   | 'GET gateway/deployment/:id/clusters/:name/status' | 'POST gateway/deployment/:id/clusters/:name/renew'
   | 'DELETE gateway/deployment/:id/clusters/:name'
-type FleetRouteKey = 'GET fleet' | 'POST deployments/:id/select' | 'POST fleet/:id/start' | 'POST fleet/:id/stop'
+type FleetRouteKey = 'GET fleet' | 'GET fleet/deployments' | 'POST deployments/:id/select' | 'POST fleet/:id/start' | 'POST fleet/:id/stop'
   | 'POST fleet/:id/restart' | 'POST fleet/:id/model-proxy/providers/:provider'
 type ControllerRouteKey = GatewayRouteKey | FleetRouteKey
 type ProviderRouteKey = 'GET fleet/:id/providers' | 'PUT fleet/:id/providers/:provider'
@@ -228,6 +228,7 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
   }
   return {
     'GET fleet': () => fleet.view(),
+    'GET fleet/deployments': () => fleet.deployments(),
     'POST deployments/:id/select': async ({ params }) => select(params.id),
     'POST fleet/:id/start': ({ params }) => control(params.id, 'start'),
     'POST fleet/:id/stop': ({ params }) => control(params.id, 'stop'),
@@ -326,6 +327,7 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
   }
   return {
     'GET fleet': () => fleet.view(),
+    'GET fleet/deployments': () => fleet.deployments(),
     'GET gateway/status': () => fleet.gatewayStatus(),
     'POST gateway/device': async ({ body }) => gateway(async () => {
       const request = z.object({ url: z.string().min(1) }).parse(await body())

@@ -76,6 +76,27 @@ it('signs in to a gateway address typed into Fleet when none is configured', asy
   expect(all('input').some(input => input.getAttribute('aria-label') === en.gatewayAddress)).toBe(false)
 })
 
+it('fills the deployment selector from the deployment list without requesting deployment snapshots', async () => {
+  await mount()
+  expect([...field<HTMLSelectElement>(zh.deploymentContext).options].map(option => option.value))
+    .toEqual(['inference-support-loop', 'sglang'])
+  expect(server.requests.some(request => request.path === 'fleet' && request.method === 'GET')).toBe(false)
+})
+
+it('adds deployments to the selector as soon as gateway sign-in completes', async () => {
+  const signedIn = server.fleet.deployments
+  server.fleet.deployments = []
+  await mount(en)
+  await click(tab(en['tab.fleet']))
+  expect([...field<HTMLSelectElement>(en.deploymentContext).options].map(option => option.value)).toEqual([''])
+  await type(field<HTMLInputElement>(en.gatewayAddress), 'https://gateway.example')
+  await click(en.gatewaySignIn)
+  server.fleet.deployments = signedIn
+  await click(en.gatewayCompleteSignIn)
+  expect([...field<HTMLSelectElement>(en.deploymentContext).options].map(option => option.value))
+    .toEqual(['inference-support-loop', 'sglang'])
+})
+
 it.each([
   ['saved after a sign-out', true],
   ['configured as the default', false],

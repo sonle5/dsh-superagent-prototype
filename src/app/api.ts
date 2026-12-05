@@ -8,7 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
-import type { ClusterConnectForm, FleetView } from './fleet.ts'
+import type { ClusterConnectForm, FleetDeploymentList, FleetView } from './fleet.ts'
 import type { ProviderControlView } from './providers.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
@@ -58,6 +58,7 @@ export interface ModelProxyView {
 
 export interface Api {
   'GET fleet': { response: FleetView }
+  'GET fleet/deployments': { response: FleetDeploymentList }
   'GET gateway/status': { response: {
     configured: boolean
     url?: string
@@ -193,6 +194,7 @@ export interface Api {
 }
 export const FLEET_ROUTES = [
   'GET fleet',
+  'GET fleet/deployments',
   'GET gateway/status',
   'POST gateway/device',
   'POST gateway/session',
