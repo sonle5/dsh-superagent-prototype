@@ -469,6 +469,9 @@ export class DshExecutor implements Executor {
             // A workspace that moved with its execution root is prepared here, as a launch prepares it, rather than handed to DSH missing.
             if (!await exists(workspace)) await this.prepareDirectory(stored)
             await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+          } else if (ticket.execution && !await exists(ticket.execution.directory)) {
+            // A loaded worker whose workspace is gone between turns gets it prepared again where its Session runs.
+            await this.prepareDirectory(ticket)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {

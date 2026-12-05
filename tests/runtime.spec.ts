@@ -18,7 +18,7 @@ import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
 import { TextCache } from '../src/app/cache.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands, commandError } from '../src/infra/commands.ts'
@@ -1316,6 +1316,21 @@ it('recreates a re-rooted ticket\'s worker Session from delivery in the moved wo
   await runtime.idle()
   expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
   expect(controller.create).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId, workspaceId: workspace }))
+  expect(runtime.store.tickets.get(ticket.id)!.delivery).toBeUndefined()
+})
+
+it('prepares the missing workspace of a loaded worker before delivering to it', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
+  const workspace = ticket.execution!.directory
+  rmSync(workspace, { recursive: true, force: true })
+  const stored = runtime.store.tickets.get(ticket.id)!
+  runtime.store.tickets.save({ ...stored, inputs: [...stored.inputs, { id: 'text-1', kind: 'text', text: '继续', at: new Date().toISOString() }], undelivered: ['text-1'] })
+  expect(agents.get(sessionId)).toBeDefined()
+  await (runtime.executor as unknown as { deliverQueued(ticketId: string): Promise<void> }).deliverQueued(ticket.id)
+  await runtime.idle()
+  expect(existsSync(workspace)).toBe(true)
+  expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([])
   expect(runtime.store.tickets.get(ticket.id)!.delivery).toBeUndefined()
 })
 
