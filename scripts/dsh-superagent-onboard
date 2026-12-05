@@ -514,9 +514,10 @@ ExecStart={checkout}/scripts/dsh-superagent status --profile {profile} --url {ur
 """
 
 
-def recover_unit_content(user, checkout, env_path, profile, url, state_dir, unit_name):
+def recover_unit_content(user, checkout, env_path, profile, url, state_dir, agent_cli, unit_name):
     # The check runs as the person; only the fixed restart runs privileged (`+`), so the service starts in its own
-    # unit's cgroup and the person needs no permission to manage units.
+    # unit's cgroup and the person needs no permission to manage units. `agent_cli` is the token wrapper that
+    # `credentials` rewrites; a deployment waiting for setup restarts once it is newer than the service.
     return f"""[Unit]
 Description=DeepSeek Harness Superagent automatic recovery for {profile}
 
@@ -526,7 +527,7 @@ User={user}
 Group={user}
 EnvironmentFile={env_path}
 WorkingDirectory={checkout}
-ExecCondition={checkout}/scripts/dsh-superagent-recover --profile {profile} --url {url} --state-dir {state_dir}
+ExecCondition={checkout}/scripts/dsh-superagent-recover --agent-cli {agent_cli} --profile {profile} --url {url} --state-dir {state_dir}
 ExecStart=+systemctl restart {unit_name}
 """
 
@@ -546,8 +547,12 @@ WantedBy=timers.target
 """
 
 
+def agent_wrapper_path(person_home, deployment_id):
+    return person_home / "bin" / f"agent-{deployment_id}"
+
+
 def agent_wrapper(person_home, deployment_id, token, gh):
-    path = person_home / "bin" / f"agent-{deployment_id}"
+    path = agent_wrapper_path(person_home, deployment_id)
     return path, f"""#!/bin/sh
 exec env GH_TOKEN={shlex.quote(token)} {shlex.quote(gh)} "$@"
 """
@@ -1924,7 +1929,8 @@ def deployment(request, dry):
           mode=0o644)
     # `unit_name` last and explicit: the recovery unit restarts exactly this unit, so a caller that reorders the
     # arguments would silently point it at a different deployment.
-    write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir, unit_name), mode=0o644)
+    write(recover_unit_path, recover_unit_content(person_user, checkout, env_path, profile, url, state_dir,
+                                              agent_wrapper_path(person_home, deployment_id), unit_name), mode=0o644)
     write(health_timer_path, timer_unit_content(health_unit_name), mode=0o644)
     write(tmpfiles_path, tmpfiles_content(state_dir), mode=0o644)
     run_checked(["systemctl", "daemon-reload"])

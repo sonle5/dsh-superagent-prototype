@@ -521,7 +521,25 @@ async function saveAgentCredentials(
       },
     }),
   }))
-  return { saved: saved.saved, revision: saved.revision, restarting: saved.restarting, agentLogin }
+  return { saved: saved.saved, revision: saved.revision, restarting: saved.restarting || await checkSetup(deployment), agentLogin }
+}
+
+/**
+ * Ask a deployment to check its setup again, which restarts it unless its setup is complete. A reconnected token changes only
+ * the wrapper file behind an unchanged `cli` path, so the Source save alone does not restart a deployment waiting for setup.
+ * @param deployment Deployment to check.
+ * @returns Whether the deployment is restarting.
+ * @throws GatewayError when the deployment fails the request for a reason other than a complete setup.
+ */
+async function checkSetup(deployment: DeploymentConfig): Promise<boolean> {
+  try {
+    await deploymentJson(deployment, 'setup/check', { method: 'POST' })
+    return true
+  } catch (error) {
+    // `POST setup/check` refuses with 400 only when setup is complete.
+    if (error instanceof GatewayError && error.status === 400) return false
+    throw error
+  }
 }
 
 async function deploymentJson(

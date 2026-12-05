@@ -283,6 +283,13 @@ export interface FleetView {
   deployments: FleetDeploymentView[]
 }
 
+/** One deployment selector entry, read from the registry and gateway fleet without contacting the deployment. */
+export type FleetDeploymentChoice = Pick<FleetDeploymentView, 'id' | 'name' | 'repository' | 'agentLogin'>
+export interface FleetDeploymentList {
+  selected?: string
+  deployments: FleetDeploymentChoice[]
+}
+
 /** One authenticated management and native peer available to the controller's native transport. */
 export interface FleetNativeTarget {
   id: string
@@ -328,6 +335,15 @@ export const redactSensitive = (text: string): string => text
   .replace(/(Authorization:\s*Bearer\s+)\S+/gi, '$1[redacted]')
   .replace(/((?:api[_-]?key|token)\s*[:=]\s*)["']?[^"'\s]+/gi, '$1[redacted]')
 const title = (deployment: Pick<DeploymentConfig, 'repository'>, repository = deployment.repository): string => repository || deployment.repository
+
+/** Several deployments on one repository, such as a reviewer and a compiler agent, are told apart by id. */
+function nameSharedRepositories(deployments: { id: string; name: string }[]): void {
+  const shared = new Set(deployments.filter((deployment, index) => deployments
+    .some((other, at) => at !== index && other.name === deployment.name)).map(deployment => deployment.name))
+  for (const deployment of deployments) {
+    if (shared.has(deployment.name)) deployment.name = `${deployment.name} · ${deployment.id}`
+  }
+}
 
 function loadRegistry(path: string): { value?: RegistryConfig; configured: boolean; error?: string } {
   if (!existsSync(path)) return { configured: false }
@@ -617,12 +633,7 @@ export class Fleet {
         item.capabilities.has('logs'),
       ).then(view => item.agentLogin === undefined ? view : { ...view, agentLogin: item.agentLogin })),
     ])
-    // Several deployments on one repository, such as a reviewer and a compiler agent, are told apart by id.
-    const shared = new Set(deployments.filter((deployment, index) => deployments
-      .some((other, at) => at !== index && other.name === deployment.name)).map(deployment => deployment.name))
-    for (const deployment of deployments) {
-      if (shared.has(deployment.name)) deployment.name = `${deployment.name} · ${deployment.id}`
-    }
+    nameSharedRepositories(deployments)
     const selected = this.selectedId()
     const gatewayError = remote.error ?? gatewaySession.error ?? (duplicates.length ? `Remote deployment id already exists locally: ${duplicates.map(item => item.id).join(', ')}` : undefined)
     return {
@@ -640,6 +651,30 @@ export class Fleet {
       updatedAt: new Date().toISOString(),
       deployments,
     }
+  }
+
+  /**
+   * List the deployment choices without requesting any deployment's state, so a selector can render before snapshots.
+   * Names come from the registry and gateway fleet, so they can differ from `view()` when a deployment reports another
+   * repository in its setup.
+   * @returns Local then gateway deployments, and the selection when it names one of them.
+   */
+  async deployments(): Promise<FleetDeploymentList> {
+    const loaded = loadRegistry(this.registryPath)
+    const remote = await this.remoteTargets()
+    const local = (loaded.value?.deployments ?? []).map(deployment => ({ id: deployment.id, name: title(deployment),
+      repository: deployment.repository }))
+    const localIds = new Set(local.map(deployment => deployment.id))
+    const session = loadGatewaySession(this.gatewaySessionPath).value
+    const deployments: FleetDeploymentChoice[] = [...local, ...session?.token !== undefined
+      ? (remote.value?.deployments ?? []).filter(deployment => !localIds.has(deployment.id)).map(deployment => ({
+        id: deployment.id, name: title(deployment), repository: deployment.repository,
+        ...deployment.agentLogin === undefined ? {} : { agentLogin: deployment.agentLogin },
+      }))
+      : []]
+    nameSharedRepositories(deployments)
+    const selected = this.selectedId()
+    return { ...selected !== undefined && deployments.some(deployment => deployment.id === selected) ? { selected } : {}, deployments }
   }
 
   async control(id: string, action: FleetAction): Promise<{ id: string; action: FleetAction; code: number; output: string }> {

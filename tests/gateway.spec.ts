@@ -799,6 +799,48 @@ it('connects an agent account through a repo-scoped device flow, accepting its i
   })
 })
 
+it('restarts a deployment that waits for setup when a reconnected agent token leaves its settings unchanged', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-reconnect-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  let configured = false
+  const checks: string[] = []
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const reply = (status: number, body: object) =>
+        response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+      if (request.method === 'GET' && request.url === '/orchestrator/api/settings') {
+        reply(200, { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }],
+          blocks: { policy: { revision: 1, value: { rules: [], sources: { github: { allowed: [{ id: 'member' }] } } } } } })
+      } else if (request.method === 'PUT' && request.url === '/orchestrator/api/settings/source:github') {
+        reply(200, { saved: true, revision: 1, restarting: false })
+      } else if (request.method === 'POST' && request.url === '/orchestrator/api/setup/check') {
+        checks.push(configured ? 'complete' : 'restart')
+        if (configured) reply(400, { error: 'Setup is complete', code: 'setupComplete' })
+        else reply(200, { restarting: true })
+      } else reply(404, { error: 'not found' })
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch(true, 'member', {
+    'agent-github-token-1234': { login: 'widgets-agent', push: true },
+  }))
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+  const save = () => gateway.call('POST', '/gateway/api/deployment/widgets/credentials', { githubToken: 'agent-github-token-1234' },
+    { cookie })
+
+  // The token file changed but the GitHub Source did not, so only a setup check restarts a deployment waiting for setup.
+  expect(await save()).toMatchObject({ status: 200, body: { saved: true, restarting: true } })
+  // A deployment whose setup is complete keeps running.
+  configured = true
+  expect(await save()).toMatchObject({ status: 200, body: { saved: true, restarting: false } })
+  expect(checks).toEqual(['restart', 'complete'])
+})
+
 it('lets one person run several deployments on a repository, each with its own agent account', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-several-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))

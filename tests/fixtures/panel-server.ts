@@ -401,6 +401,12 @@ const providerControl = (id: string) => {
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET fleet': { answer: async () => { await server.fleetLoading; return server.fleet } },
+  'GET fleet/deployments': { answer: async () => {
+    await server.fleetLoading
+    const { selected, deployments } = server.fleet
+    return { ...selected === undefined ? {} : { selected }, deployments: deployments.map(({ id, name, repository, agentLogin }) => ({
+      id, name, repository, ...agentLogin === undefined ? {} : { agentLogin } })) }
+  } },
   'GET gateway/status': { answer: () => server.gatewayStatus },
   'POST gateway/device': { body: true, answer: ({ body }) => {
     server.gatewaySignIn = body.url
@@ -751,7 +757,7 @@ export function usePanelServer(cleanup: () => void) {
       const deployment = /^deployment\/([^/]+)\//.exec(path)?.[1]
       if (deployment && server.downDeployment === decodeURIComponent(deployment)) return new Response(null, { status: 404 })
       const prefixed = /^deployment\/[a-z0-9][a-z0-9-]*\/(.+)$/.exec(path)?.[1]
-      const local = method === 'GET' && path === 'fleet'
+      const local = method === 'GET' && (path === 'fleet' || path === 'fleet/deployments')
         || method !== 'GET' && (path.startsWith('fleet/') || path.startsWith('deployments/') || path.startsWith('gateway/'))
       if (server.requiresDeploymentPrefix && !local && prefixed === undefined) {
         return new Reply({ error: 'No operation' }, 404)
