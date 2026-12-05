@@ -1,5 +1,4 @@
 set -eu
-# Supercompiler prepare: issue fields, Ticket worktree, turn 0.
 fail() { echo "prepare: $*" >&2; exit 1; }
 G() { git -C "${SC_FORK_CLONE:-$HOME/worktrees/sglang-fork}" "$@"; }
 export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
@@ -18,6 +17,7 @@ c("Hardware";"[a-z0-9._-]+";"a lowercase chip") as $h|c("Cluster";"[a-z0-9._-]*"
 {schema:"nexus-compiler/session-inputs/v1",issue:{repository:$r,number:$n,body_sha256:$s},launch:c("Launch command";".+";"given"),
 traffic:(f("Traffic";2)|join(" ")|capture("^url: (?<url>https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9_.~%+=,/-]*)?) sha256: (?<sha256>[0-9a-f]{64})$")
   //e("\"Traffic\" must be url: https://<plain URL>, sha256: <64 hex>")),hardware:$h,
+gpus:(c("GPUs";"[1-9][0-9]*";"above 0")|tonumber),
 budget_gpu_hours:(c("GPU-hour budget";"([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)";"above 0")|tonumber),
 engine_commit:(c("Engine commit";"([0-9a-f]{40})?";"40 hex")|select(.>"")//null),lock:c("Lock";"[A-Za-z0-9_./-]*";"a plain path"),
 at:($x[0]|map(select(.state=="connected")) as $k|first($k[]|select(any(.chips[];.==$h) and ($l==""or .name==$l)))//e("no connected \"Cluster\"\(" "+$l|rtrimstr(" ")) has the \"Hardware\" \($h); connected: \($k|map("\(.name) (\(.chips|join(" ")))")|join(", "))")|

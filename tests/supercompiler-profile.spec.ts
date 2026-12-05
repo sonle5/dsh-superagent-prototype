@@ -76,7 +76,7 @@ const TRACES = 'https://example.com/agentx/traces.jsonl', TRACES_SHA = 'ab'.repe
 const traffic = `url: ${TRACES}\nsha256: ${TRACES_SHA}`
 /** An issue as the fork's form (sonle5/sglang#21) renders it, with `fields` replacing or adding a heading's value. */
 const issue = (budget: string, fields: Record<string, string> = {}) => Object.entries({ 'Launch command': LAUNCH, Traffic: traffic,
-  Hardware: 'mi355x', Cluster: '_No response_', 'GPU-hour budget': budget, 'Token budget': 'input 40M / output 2M', 'Engine commit': '_No response_', ...fields })
+  Hardware: 'mi355x', Cluster: '_No response_', GPUs: '4', 'GPU-hour budget': budget, 'Token budget': 'input 40M / output 2M', 'Engine commit': '_No response_', ...fields })
   .map(([label, value]) => `### ${label}\n\n${value}\n`).join('\n')
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
@@ -97,7 +97,7 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   expect(run.log).not.toContain('--allocation')
   // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock, token budget or cluster.
   expect(JSON.parse(run.inputs)).toEqual({ schema: 'nexus-compiler/session-inputs/v1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
-    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', budget_gpu_hours: 2.5, engine_commit: null })
+    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5, engine_commit: null })
   expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT,
     cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
@@ -145,6 +145,13 @@ it('prepare refuses Traffic unless it is exactly the url and sha256 lines, and a
     expect(run.log).not.toMatch(/^(git|kubectl) /m)
   }
   expect(runPrepare(issue('2.5', { 'Launch command': '_No response_' })).output).toContain('"Launch command" must be given')
+  // GPUs is the issue's N (sonle5/nexus-compiler#507): turn 0 books exactly that many.
+  for (const bad of ['0', '-4', '4.5', '04', 'four', '_No response_']) {
+    const run = runPrepare(issue('2.5', { GPUs: bad }))
+    expect(run.status).toBe(1)
+    expect(run.output).toContain('"GPUs" must be above 0')
+    expect(run.log).not.toMatch(/^(git|kubectl) /m)
+  }
   // Windows line ends and padding around a value are not lines of their own.
   expect(runPrepare(issue('2.5').replace(/\n/g, '\r\n').replace('mi355x', '  mi355x  ')).status).toBe(0)
 })
@@ -227,6 +234,12 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
+})
+
+it('the README documents every issue-form heading prepare reads', () => {
+  // sonle5/sglang#24 / #507: a required field the README omits leaves the session start failing unexplained.
+  const readme = readFileSync(join(dir, 'README.md'), 'utf8')
+  for (const [, heading] of prepare.matchAll(/c\("([^"]+)";/g)) expect(readme).toMatch(new RegExp(String.raw`^- \`### ${heading}\`( \(optional\))?: `, 'm'))
 })
 
 it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
