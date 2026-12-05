@@ -59,6 +59,7 @@ export async function missingReview(ctx: SourceContext, ticket: Pick<Ticket, 'or
 }
 /**
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, enforcing that one PR binds to at most one open ticket.
+ * A ticket that a review request started binds only the reviewed PR, since its deliverable is the review.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).
  */
 export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): string | undefined {
@@ -66,6 +67,9 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   if (!ticket || !liveTicket(ticket)) return 'Ticket ended because its PR was closed'
   const source = ctx.triggers.get(ticket.origin.triggerId)
   const started = source?.source === SOURCE && source.meta.isPr === true && source.meta.number === pr.number
+  if (!started && source?.source === SOURCE && source.meta.kind === 'review_request') {
+    return `This ticket reviews PR #${String(source.meta.number)}; its deliverable is the review, so it opens no PR of its own: report the review with pr_number omitted`
+  }
   const opened = agentPull(pr, ctx.deployment) && ticketBranch(ticket, pr.head.ref)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
