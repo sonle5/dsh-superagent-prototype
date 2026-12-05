@@ -16,7 +16,7 @@ import { Later, type Effects, type ResultSettlement } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
-import { briefFailure, resultRelay } from '../app/notices.ts'
+import { briefFailure, resultRelay, unpushedWorkNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
@@ -30,9 +30,25 @@ export const ticketOfSession = (sessionId: string): string | undefined => sessio
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false)
 /** Maximum runtime for a workspace prepare command. */
 const PREPARE_TIMEOUT_MS = 10 * 60_000
+/** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
+const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** Removes the workspace `$1` and, when it is a linked git worktree, prunes its record from the repository it belongs to. */
 const REMOVE_WORKSPACE = 'common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=; rm -rf -- "$1" && '
   + 'if [ -n "$common" ] && [ -d "$common" ]; then git --git-dir="$common" worktree prune; fi'
+/**
+ * Prints, for each git repository in the directory `$1` (its own and nested ones, found by their `.git` entry), the repository
+ * path, branch and HEAD, then its uncommitted changes and up to 20 commits of HEAD that no ref of its remotes holds now, as
+ * `git ls-remote` lists them; prints nothing when every repository is clean and pushed, or when there is none. A commit pushed
+ * and then reset away on the remote counts as unpushed. A failing git command, including an unreachable remote, fails the script.
+ */
+export const UNPUSHED_WORK = 'export GIT_TERMINAL_PROMPT=0; '
+  + 'work() { git -C "$1" status --porcelain || return 1; git -C "$1" rev-parse -q --verify HEAD >/dev/null || return 0; heads=; '
+  + 'for remote in $(git -C "$1" remote); do refs=$(git -C "$1" ls-remote "$remote") || return 1; '
+  + 'heads="$heads$(printf "%s\\n" "$refs" | cut -f1)\n"; done; '
+  + '{ echo HEAD; echo --not; printf "%s" "$heads"; } | git -C "$1" log --ignore-missing --stdin --format="%h %s" -n 20; }; '
+  + 'find "$1" -name .git -prune -print | while IFS= read -r git; do repo=${git%/.git}; out=$(work "$repo") || exit 1; '
+  + '[ -z "$out" ] || printf "%s on %s at %s:\\n%s\\n" "$repo" "$(git -C "$repo" symbolic-ref -q --short HEAD || echo "a detached HEAD")" '
+  + '"$(git -C "$repo" rev-parse -q --short --verify HEAD || echo "no commit")" "$out"; done'
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
 /**
@@ -161,7 +177,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'notify' | 'holds'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -207,6 +223,10 @@ const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
 /** Returns `text` up to `limit` characters, or a truncated preview with total character count and the resource path to read the full text. */
 const capped = (text: string, limit: number, read: string) =>
   text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length, read }
+/** Character limit for the unpushed work a notice or failure report lists. */
+const UNPUSHED_CHARS = 2000
+/** Returns `text` up to `UNPUSHED_CHARS` characters, marking a cut. */
+const capText = (text: string): string => text.length <= UNPUSHED_CHARS ? text : `${text.slice(0, UNPUSHED_CHARS)}…`
 /**
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
  * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
@@ -449,6 +469,9 @@ export class DshExecutor implements Executor {
             // A workspace that moved with its execution root is prepared here, as a launch prepares it, rather than handed to DSH missing.
             if (!await exists(workspace)) await this.prepareDirectory(stored)
             await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+          } else if (ticket.execution && !await exists(ticket.execution.directory)) {
+            // A loaded worker whose workspace is gone between turns gets it prepared again where its Session runs.
+            await this.prepareDirectory(ticket)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -517,7 +540,10 @@ export class DshExecutor implements Executor {
    * Keeps the workspace of a ticket that resumed meanwhile, and a directory outside the execution root that no longer exists.
    * @throws Error naming the directory and the execution root for an existing directory outside the root, such as one from
    *   before it existed or under a previous root, which stays for a person to remove; it surfaces in the `worker` health entry.
-   * @throws CliError with the command's output when the removal fails.
+   * @throws Error naming the directory and listing its work for a directory whose git repositories, its own or nested, hold
+   *   uncommitted changes or commits that no ref of their remotes holds; the workspace stays so the work is not lost, the error
+   *   surfaces in the `worker` health entry, and a durable notice per ticket tells the main Session.
+   * @throws CliError with the command's output when the check or the removal fails; the workspace stays when the check fails.
    */
   private async removeWorkspace(ticketId: string): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
@@ -528,7 +554,26 @@ export class DshExecutor implements Executor {
       if (await exists(directory)) throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it is outside the execution root ${root}`)
       return
     }
+    const unpushed = (await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], root,
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]))).trim()
+    if (unpushed) {
+      this.host.store.atomic(() => { this.host.sessions.notify(...unpushedWorkNotice(ticketId, directory, capText(unpushed))) })
+      throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it holds work no remote has:\n${unpushed}`)
+    }
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
+  }
+  /**
+   * The work in a failing ticket's workspace that no remote has, as `UNPUSHED_WORK` prints it with the branch and HEAD of each
+   * repository, for the failure report; undefined when there is none or no workspace, and a sentence naming the error when the
+   * check fails, so the failure is still reported.
+   */
+  private async unpushedWork(ticketId: string): Promise<string | undefined> {
+    const directory = this.host.store.tickets.get(ticketId)?.execution?.directory
+    if (!directory || !await exists(directory)) return undefined
+    const out = await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], dirname(directory),
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]))
+      .catch((error: unknown) => `Could not check ${directory} for work no remote has: ${String(error)}`)
+    return out.trim() ? `Work in ${directory} that no remote has:\n${capText(out.trim())}` : undefined
   }
   /** The current execution root, which `executor.directory` sets. */
   private root(): string { return executionRoot(this.host.store.settings(), this.host.machine.stateDir) }
@@ -590,12 +635,27 @@ export class DshExecutor implements Executor {
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
     this.failed(ticketId, String(error))
   }
-  /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
-  private failed(ticketId: string, summary: string, failure?: AssignmentFailure): void {
+  /**
+   * Records a `failed` report on the ticket and relays the failure to the main Session in one transaction; `work`, the workspace's
+   * unpushed work, follows the summary in both, uncut by `briefFailure`.
+   */
+  private failed(ticketId: string, summary: string, failure?: AssignmentFailure, work?: string): void {
     this.host.store.atomic(() => {
-      const updated = this.host.engine.report(ticketId, { state: 'failed', summary, ...(failure ? { failure } : {}) })
-      this.relay(resultRelay(updated, 'failed', briefFailure(summary)))
+      const full = work ? `${summary}\n\n${work}` : summary
+      const updated = this.host.engine.report(ticketId, { state: 'failed', summary: full, ...(failure ? { failure } : {}) })
+      this.relay(resultRelay(updated, 'failed', work ? `${briefFailure(summary)}\n\n${work}` : briefFailure(summary)))
     })
+  }
+  /**
+   * Fails Assignment `assignmentId` of a ticket whose worker stopped or failed, with the work its workspace holds that no remote
+   * has, so the branch, HEAD and unpushed commits reach the report even when the worker never pushed or reported them; does
+   * nothing when the Assignment stopped running while the workspace was checked.
+   */
+  private async failedWithWork(ticketId: string, assignmentId: string, summary: string, failure?: AssignmentFailure): Promise<void> {
+    const work = await this.unpushedWork(ticketId)
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
+    this.failed(ticketId, summary, failure, work)
   }
   /** Retains the provider route, recovery attempt, and failure stage with a failed report. */
   private failure(agent: Agent, error: unknown, attempt: number, maxAttempts: number, turn?: number, step?: number): AssignmentFailure {
@@ -690,9 +750,8 @@ export class DshExecutor implements Executor {
       if (this.running(ticket) || this.cooling.has(assignmentId) || this.resuming.has(assignmentId) || this.stopping.has(ticketId) || !silent) {
         this.watch(ticketId, assignmentId); return
       }
-      void this.background(Promise.resolve().then(() => {
-        this.failed(ticketId, `The worker stopped without reporting for ${minutes} minutes. Retry the ticket or send it a message to continue.`)
-      }))
+      void this.background(this.failedWithWork(ticketId, assignmentId,
+        `The worker stopped without reporting for ${minutes} minutes. Retry the ticket or send it a message to continue.`))
     })
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
@@ -743,10 +802,8 @@ export class DshExecutor implements Executor {
       if (limited(error) && this.onHold(ticket, assignment, agent, error)) return
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       const passing = transient(error)
-      void this.background(Promise.resolve().then(() => {
-        this.failed(ticket.id, String(error), this.failure(agent, error, passing ? TRANSIENT_TRIES + 1 : 1,
-          passing ? TRANSIENT_TRIES + 1 : 1, turn, step))
-      }))
+      const failure = this.failure(agent, error, passing ? TRANSIENT_TRIES + 1 : 1, passing ? TRANSIENT_TRIES + 1 : 1, turn, step)
+      void this.background(this.failedWithWork(ticket.id, assignment.id, String(error), failure))
     }))
     // Output-token exhaustion closes a turn without `agent/error`. Continue it under the same bounded recovery policy,
     // then make the fourth exhaustion an explicit failed Ticket with diagnostics and the Retry action.

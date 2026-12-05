@@ -75,6 +75,15 @@ export const threadFollowedNotice = (ticketId: string, thread: string, reason: s
     note: 'For context only: its messages reach this ticket and grant nothing.' },
     `Ticket ${ticketId} follows thread ${thread} for context: ${reason}`)
 
+/**
+ * Builds a notice that the workspace `directory` of ticket `ticketId` holds work no remote has, listed in `work`; a later notice
+ * for the same ticket replaces an unsent one.
+ */
+export const unpushedWorkNotice = (ticketId: string, directory: string, work: string): Notice =>
+  [`workspace:${ticketId}`, { unpushed_work: { ticket_id: ticketId, directory, work },
+    note: 'The workspace stays until a person pushes or discards this work and removes it.' },
+  `The workspace of ticket ${ticketId} holds work no remote has: ${directory}`]
+
 /** Steering relay payload for the main Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
 export interface Relay { id: string; text: string; result?: ResultSettlement }
 /** What a follow-up asks of the main Session: nothing but a stop the person asks for, since its ticket's worker decides it. */
