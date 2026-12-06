@@ -364,6 +364,12 @@ function setSession(res: ServerResponse, stateDir: string, login: string, secure
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
+type GatewayRoute = {
+  readonly kind: 'prefix'
+  readonly path: string
+  readonly auth: () => 'anonymous'
+  readonly handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+}
 const ONBOARDING_TIMEOUT_MS = 180_000
 
 async function runOnboarding(
@@ -875,7 +881,9 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()
   const pendingClaude = new Map<string, { login: string; state: string; url: string; expiresAt: number }>()
-  const disposeHttp = ctx.webServer.register({ kind: 'prefix', path: '/gateway', handler: async (req, res) => {
+  // Sign-in and Fleet requests reach the gateway without a DSH session; the handler checks the origin and the registry itself.
+  // DSH hosts that predate route `auth` ignore the field, so the route is typed here.
+  const gatewayRoute: GatewayRoute = { kind: 'prefix', path: '/gateway', auth: () => 'anonymous', handler: async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
     try {
       const registry = loadRegistry(stateDir)
@@ -1298,7 +1306,8 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       const status = error instanceof z.ZodError ? 400 : error instanceof GatewayError ? error.status : 500
       json(res, status, { error: status === 500 ? 'Gateway request failed' : error instanceof Error ? error.message : String(error) })
     }
-  } })
+  } }
+  const disposeHttp = ctx.webServer.register(gatewayRoute)
   let registry: RegistryConfig | undefined
   try { registry = loadRegistry(stateDir) } catch { /* The HTTP route reports the invalid registry. */ }
   for (const deployment of registry === undefined ? [] : allDeployments(registry)) registerNativeRoute(deployment)

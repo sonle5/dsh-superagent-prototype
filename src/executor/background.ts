@@ -13,15 +13,15 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
+/** What the Executor uses of DSH's subagents: joining a worker's subagent tree that works, its descendants, and interrupting one. */
 interface Subagents {
-  waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
-  drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
+  waitForTreeWork(root: Agent): Promise<boolean>
+  listDescendants(rootSessionId: SessionId): Promise<readonly { id: string }[]>
+  interrupt(targetSessionId: SessionId, authority: { kind: 'ancestor'; agent: Agent }): void
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
-/** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
+/** How long a stop of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
 const DRAIN_LIMIT_MS = 10_000
 /** How long one wait that collects a job's end runs; one that ends with the job running is followed by the next. */
 const COLLECT_WAIT_MS = 10 * 60_000
@@ -44,12 +44,12 @@ export function until<T>(work: Promise<T>, signal?: AbortSignal, ms?: number): P
 }
 /** The workers whose turn a stop of their subagents cancelled, whose next idle ends that turn rather than one of their own. */
 export const cancelled = new WeakSet<Agent>()
-/** The pending join of each worker's subagents, which DSH cannot cancel, so a later look joins the same one. */
+/** The pending join of each worker's subagent tree, which DSH cannot cancel, so a later look joins the same one. */
 const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    join = subagents.waitForTreeWork(agent).finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -134,18 +134,23 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 }
 
 /**
- * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
- * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * Interrupt the worker's running subagents at every depth and wait, for a bounded time, until the tree's work ends. An interrupted
+ * subagent's end can wake the worker, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the
+ * stop ends with that turn. The subagents stay resident and the Session still admits subagents: DSH's `drainDescendants`
+ * would refuse new ones until the worker is unloaded, and the worker goes on after a hand-off and in the ticket's next
+ * Assignment.
  */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+  // The catalogs list every subagent the tree had; one that ended has no agent, and an idle one has no work to stop.
+  const live = (await subagents.listDescendants(agent.id)).map(entry => entry.id as SessionId)
+    .filter(id => { const child = ctx.agents.get(id); return child !== undefined && child.status !== 'idle' })
   if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
-  finally {
+  try {
+    for (const id of live) subagents.interrupt(id, { kind: 'ancestor', agent })
+    await until(childrenEnd(subagents, agent), undefined, DRAIN_LIMIT_MS)
+  } finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
     await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS)
