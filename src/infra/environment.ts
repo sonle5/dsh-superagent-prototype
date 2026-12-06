@@ -16,10 +16,31 @@ const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 const SHIM_GUARD = 'DSH_SUPERAGENT_IN_SHIM'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
-/** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
+/** Commands workers need, which `blockedCommands` cannot block: each has its own shim. */
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
+/** Directory of the review tickets' markers: one file per ticket, named by its worktree, holding its directory's physical path. */
+export const reviewTickets = (stateDir: string): string => join(stateDir, 'review-tickets')
+
+/**
+ * Records a review ticket's directory, so the `git` shim refuses `git push` in it and below it.
+ * @param stateDir - The state directory.
+ * @param name - The ticket's worktree name, which names the marker file.
+ * @param directory - The ticket's existing directory, recorded by its physical path.
+ */
+export async function markReview(stateDir: string, name: string, directory: string): Promise<void> {
+  await mkdir(reviewTickets(stateDir), { recursive: true })
+  await writeFile(join(reviewTickets(stateDir), name), realpathSync(directory))
+}
+
+/** Removes a ticket's review marker, if it has one. */
+export async function unmarkReview(stateDir: string, name: string): Promise<void> {
+  await unlink(join(reviewTickets(stateDir), name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+}
+/** What a review ticket's worker is told when its command would push: the review is its only deliverable. */
+export const NO_PUSH = 'This ticket reviews a pull request; its deliverable is the review, so it pushes no commits. '
+  + 'Submit the changes you want with `gh pr review --request-changes` and leave the commits to the author.'
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
@@ -300,7 +321,7 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     `    authors=$(${cli} api "repos/$repopath/commits/$sha" --jq '.author.login, .committer.login') ||`,
     "      refuse 'could not read the author and committer of the head commit, so the approval was not sent.'",
     `    if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
-    `      refuse ${shellQuote(`${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)}`,
+    `      refuse ${shellQuote(`${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead.`)}`,
     '    fi',
     `    runs=$(${cli} api "repos/$repopath/commits/$sha/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
     `    statuses=$(${cli} api "repos/$repopath/commits/$sha/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) ||`,
@@ -320,6 +341,47 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     `        refuse "${github.login} already reviewed commit $sha of this pull request (review $id, $state), so this review was not sent. Edit that review's body with gh api -X PUT repos/$repopath/pulls/$number/reviews/$id -f body=<text>; post a new review of this commit only to change its state, or review again after a push moves the head.";;`,
     '    esac',
     '  fi',
+    'fi',
+  ].join('\n')
+}
+
+/**
+ * Returns the `git` shim's check that refuses `git push` in a review ticket's directory or below it. It reads git's global
+ * options before the subcommand, follows each `-C <path>`, and also checks the paths that `--git-dir` and `--work-tree` name.
+ * A git started by its absolute path, a push from a directory outside the ticket's, and an alias of `push` are not checked.
+ * @param stateDir - The state directory, whose `review-tickets` directory holds one physical directory path per file.
+ * @returns POSIX shell lines that print `NO_PUSH` and exit 1 when the check refuses.
+ */
+function guardPush(stateDir: string): string {
+  return [
+    'here=$(pwd -P); paths=; next=; sub=',
+    'for arg do',
+    '  case $next in',
+    '    C) case $arg in /*) here=$arg;; *) here=$here/$arg;; esac; next=; continue;;',
+    '    path) case $arg in /*) paths="$paths:$arg";; *) paths="$paths:$here/$arg";; esac; next=; continue;;',
+    '    skip) next=; continue;;',
+    '  esac',
+    '  case $arg in',
+    '    -C) next=C;;',
+    '    -c|--config-env|--namespace|--super-prefix) next=skip;;',
+    '    --git-dir|--work-tree) next=path;;',
+    '    --git-dir=*|--work-tree=*) value=${arg#*=}; case $value in /*) paths="$paths:$value";; *) paths="$paths:$here/$value";; esac;;',
+    '    -*) ;;',
+    '    *) sub=$arg; break;;',
+    '  esac',
+    'done',
+    'if [ "$sub" = push ]; then',
+    '  IFS=:; set -f',
+    '  for candidate in $here$paths; do',
+    '    set +f; unset IFS',
+    '    [ -n "$candidate" ] || continue',
+    '    physical=$(cd -P -- "$candidate" 2>/dev/null && pwd -P) || physical=$candidate',
+    `    for marker in ${shellQuote(reviewTickets(stateDir))}/*; do`,
+    '      [ -f "$marker" ] || continue',
+    '      marked=$(cat -- "$marker")',
+    `      case "$physical/" in "$marked"/*) echo ${shellQuote(NO_PUSH)} >&2; exit 1;; esac`,
+    '    done',
+    '  done',
     'fi',
   ].join('\n')
 }
@@ -357,14 +419,16 @@ export async function writeEnvironment(
   // PATH entries are compared by physical path, so `dir/` or a symlink to `dir` is removed too. A program that puts the
   // shim directory back on PATH and runs the command again reaches a shim with SHIM_GUARD set, which fails instead of
   // starting another copy of itself.
-  const withoutShims = [
-    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
-    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`,
+  const strip = [
     `self=${shellQuote(realpathSync(dir))}`, 'rest=', 'IFS=:', 'set -f',
     'for entry in $PATH; do',
     '  [ -d "$entry" ] && [ "$(cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$self" ] || rest="${rest:+$rest:}$entry"',
     'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
+  ].join('\n')
+  const withoutShims = [
+    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
+    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`, strip,
   ].join('\n')
   // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
@@ -373,6 +437,14 @@ export async function writeEnvironment(
   // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
   // The review checks run after the shim directory is stripped, so their lookups reach the agent's CLI without passing through this shim.
   await shim('gh', `${withoutShims}\n${guardReviews(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  // The `git` shim runs the real git by its path with PATH unchanged, so hooks and aliases still reach the other shims.
+  await shim('git', [
+    'saved=$PATH', strip,
+    "real=$(command -v git) || { echo 'git is not installed.' >&2; exit 127; }",
+    'PATH=$saved', 'export PATH',
+    guardPush(stateDir),
+    'exec "$real" "$@"',
+  ].join('\n'))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
