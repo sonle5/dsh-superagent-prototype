@@ -252,6 +252,22 @@ it('sends one stop for a double click on Confirm', async () => {
   expect(server.requests.filter(request => request.path === remote('tickets/t1/stop'))).toHaveLength(1)
 })
 
+it('names a missing workspace on a Ticket and recreates it from there, then reloads the page', async () => {
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, workspace: { directory: '/w/t1', missing: true } }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(document.querySelector('.dt-banner.dt-danger')?.textContent).toContain(zh.workspaceMissing)
+  expect(document.querySelector('.dt-banner.dt-danger .dt-mono')?.textContent).toBe('/w/t1')
+  await click(zh.recreateWorkspace)
+  expect(server.requests.some(request => request.path.endsWith('/workspace'))).toBe(false)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('重建“修复回归”的执行目录')
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === remote('tickets/t1/workspace'))).toMatchObject({ method: 'POST' })
+  // The page reloads the ticket, whose workspace is no longer missing, so the banner and its action go.
+  expect(document.querySelector('.dt-banner.dt-danger')).toBeNull()
+})
+
 it('shows each held model route on Execution with Resume now, and lifts the holds from there', async () => {
   server.holds = [{ kind: 'model', key: 'model:one-nexus:dsv41f', label: 'one-nexus / dsv41f', provider: 'one-nexus',
     model: 'dsv41f', error: '429 model_cooldown: the Claude credential is cooling down', at: '2026-12-02T10:02:00.000Z', probes: 0 }]
