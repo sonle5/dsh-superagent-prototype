@@ -167,7 +167,11 @@ it('starts a profile with private Session and workspace storage', async () => {
   const pid = sleeper()
   writeFileSync(join(root, 'pane'), `${pid}\n`)
   started(service(pid, 'superagent-sglang'))
-  expect(await run('start', '--profile', 'superagent-sglang', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
+  // An interactive SHELL keeps the overlay free of the terminal patch whatever shell the test account has.
+  vi.stubEnv('SHELL', '/bin/bash')
+  try {
+    expect(await run('start', '--profile', 'superagent-sglang', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
+  } finally { vi.unstubAllEnvs() }
 
   const overlay = join(control('superagent-sglang'), 'dsh-home.yml')
   const rootPath = join(root, 'dsh-home', 'profiles', 'superagent-sglang', 'runtime')
