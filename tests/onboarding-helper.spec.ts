@@ -85,6 +85,37 @@ it('plans a person and deployment with derived server paths', async () => {
   expect(JSON.parse(logs.stdout)).toEqual({
     id: 'widgets', state: 'unchanged', unit: 'dsh-superagent-person-alice-widgets.service', tail: '',
   })
+
+  const removed = await run({
+    operation: 'deployment-remove', login: 'alice', id: 'widgets',
+    gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir,
+  })
+  expect(removed).toMatchObject({ code: 0 })
+  const plan = JSON.parse(removed.stdout) as { archive: string; archived: Record<string, string>; deleted: string[] }
+  expect(plan).toMatchObject({
+    id: 'widgets', removed: true,
+    units: [
+      'dsh-superagent-person-alice-widgets-health.timer', 'dsh-superagent-person-alice-widgets-health.service',
+      'dsh-superagent-person-alice-widgets-recover.service', 'dsh-superagent-person-alice-widgets.service',
+    ],
+    archived: {
+      stateDir: `${baseDir}/people/alice/deployments/widgets`,
+      workspace: `${baseDir}/people/alice/worktrees/widgets`,
+      profile: `${baseDir}/people/alice/dsh-home/profiles/superagent-widgets`,
+    },
+  })
+  expect(plan.archive).toMatch(new RegExp(`^${baseDir}/people/alice/deployments/\\.removed/widgets-\\d{8}T\\d{6}Z$`))
+  expect(plan.deleted).toEqual([
+    '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.timer',
+    '/etc/systemd/system/dsh-superagent-person-alice-widgets-health.service',
+    '/etc/systemd/system/dsh-superagent-person-alice-widgets-recover.service',
+    '/etc/systemd/system/dsh-superagent-person-alice-widgets.service',
+    '/etc/tmpfiles.d/dsh-superagent-person-alice-widgets.conf',
+    '/etc/dsh-superagent/deployments/person-alice-widgets.env',
+    `${baseDir}/people/alice/bin/agent-widgets`,
+    `${baseDir}/gateway/tokens/widgets`,
+  ])
+  expect(plan.deleted.some(path => path.includes('/deployments/widgets'))).toBe(false)
 })
 
 it('keeps a deployment\'s temporary files on its state disk and removes them after a day unused', () => {
@@ -254,7 +285,50 @@ it('grants the worker the rewritten agent CLI again when credentials replace it'
   ].join('\n')])
 })
 
+it('archives a removed deployment\'s state and revokes only its proxy keys', () => {
+  execFileSync('python3', ['-c', [
+    'import runpy, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['deployment_remove'].__globals__`,
+    'calls, patched = [], []',
+    "module['subprocess'].run = lambda command, **kwargs: calls.append(command) or types.SimpleNamespace(returncode=0)",
+    "module['run_checked'] = lambda command: calls.append(command)",
+    'def management(state, method, suffix, body=None):',
+    "    if method == 'GET':",
+    "        return ['dsh-widgets-old', 'dsh-widgets-new', 'dsh-widgets2-key', 'dsh-t-ticket-key']",
+    '    patched.append(body)',
+    "module['management_request'] = management",
+    'with tempfile.TemporaryDirectory() as base:',
+    '    root = Path(base)',
+    "    home = root / 'people' / 'alice'",
+    "    for path in [home / 'deployments' / 'widgets' / 'backup-1', home / 'worktrees' / 'widgets',",
+    "                 home / 'dsh-home' / 'profiles' / 'superagent-widgets', root / 'gateway' / 'tokens' / 'widgets',",
+    "                 root / 'model-proxies' / 'alice', home / 'bin']:",
+    '        path.mkdir(parents=True)',
+    "    (home / 'deployments' / 'widgets' / 'backup-1' / 'session.db').write_text('kept')",
+    "    (home / 'bin' / 'agent-widgets').write_text('wrapper')",
+    "    (root / 'model-proxies' / 'alice' / 'management-secret').write_text('secret')",
+    "    result = module['deployment_remove']({'login': 'alice', 'id': 'widgets', 'gatewayUser': 'gateway', 'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': base}, False)",
+    "    archive = Path(result['archive'])",
+    "    assert (archive / 'stateDir' / 'backup-1' / 'session.db').read_text() == 'kept'",
+    "    assert sorted(result['archived']) == ['profile', 'stateDir', 'workspace'], result",
+    "    assert not (home / 'deployments' / 'widgets').exists()",
+    "    assert not (home / 'worktrees' / 'widgets').exists()",
+    "    assert not (home / 'bin' / 'agent-widgets').exists()",
+    "    assert not (root / 'gateway' / 'tokens' / 'widgets').exists()",
+    "    assert patched == [['dsh-widgets2-key', 'dsh-t-ticket-key']], patched",
+    "    assert ['systemctl', 'disable', '--now', 'dsh-superagent-person-alice-widgets.service'] in calls, calls",
+    "    assert calls[-1] == ['systemctl', 'daemon-reload'], calls",
+  ].join('\n')])
+})
+
 it('rejects invalid names instead of deriving unsafe paths', async () => {
+  const invalidRemove = await run({
+    operation: 'deployment-remove', login: 'alice', id: '../widgets',
+    gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+  })
+  expect(invalidRemove).toMatchObject({ code: 1, stderr: expect.stringContaining('invalid deployment id') })
+
   const invalid = await run({
     operation: 'deployment', login: 'alice;rm', id: 'widgets', repository: 'example-org/widgets',
     gatewayUser: 'gateway', gatewayGroup: 'gateway', checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',

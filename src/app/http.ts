@@ -171,7 +171,7 @@ type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gate
   | 'GET gateway/model-proxy' | 'POST gateway/model-proxy/claude/connect' | 'GET gateway/model-proxy/claude/status'
   | 'DELETE gateway/model-proxy/claude/session' | 'DELETE gateway/model-proxy/claude/accounts/:id'
   | 'PUT gateway/model-proxy/provider/:provider'
-  | 'POST gateway/person' | 'POST gateway/deployment' | 'POST gateway/deployment/:id/credentials'
+  | 'POST gateway/person' | 'POST gateway/deployment' | 'DELETE gateway/deployment/:id' | 'POST gateway/deployment/:id/credentials'
   | 'POST gateway/deployment/:id/agent-device' | 'POST gateway/deployment/:id/agent-session'
   | 'GET gateway/deployment/:id/clusters' | 'POST gateway/deployment/:id/clusters'
   | 'GET gateway/deployment/:id/clusters/:name/status' | 'POST gateway/deployment/:id/clusters/:name/renew'
@@ -368,6 +368,7 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
       await sync([created.deployment.id])
       return created
     }),
+    'DELETE gateway/deployment/:id': ({ params }) => gateway(() => fleet.removeGatewayDeployment(params.id)),
     'POST gateway/deployment/:id/credentials': async ({ params, body }) => gateway(async () => {
       const request = z.object({ githubToken: z.string().regex(/^[A-Za-z0-9_-]{20,255}$/, 'GitHub token') })
         .parse(await body())

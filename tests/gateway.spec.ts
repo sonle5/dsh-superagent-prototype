@@ -159,6 +159,9 @@ elif request['operation'] == 'lifecycle':
     }))
 elif request['operation'] == 'status':
     print(json.dumps({'id': request['id'], 'state': 'inactive'}))
+elif request['operation'] == 'deployment-remove':
+    print(json.dumps({'id': request['id'], 'removed': True,
+                      'archive': '/var/lib/dsh-superagent/people/member/deployments/.removed/' + request['id']}))
 elif request['operation'] == 'logs':
     print(json.dumps({
         'id': request['id'], 'state': 'inactive',
@@ -650,6 +653,32 @@ it('onboards a person and deployment without exposing another person’s registr
     { cookie: otherCookie! })).toMatchObject({ status: 404, body: { error: 'Deployment not found: widgets' } })
   expect(await gateway.call('GET', '/gateway/api/deployment/widgets/logs?lines=81', undefined, { cookie: cookie! }))
     .toMatchObject({ status: 400 })
+
+  expect(await otherGateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: otherCookie! }))
+    .toMatchObject({ status: 404, body: { error: 'Deployment not found: widgets' } })
+  expect(await gateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: cookie! })).toMatchObject({
+    status: 200,
+    body: { id: 'widgets', removed: true, archive: '/var/lib/dsh-superagent/people/member/deployments/.removed/widgets' },
+  })
+  expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')).people).toEqual([{ login: 'member', deployments: [] }])
+  expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie: cookie! }))
+    .toMatchObject({ status: 200, body: { login: 'member', person: true, deployments: [] } })
+  expect(await gateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: cookie! }))
+    .toMatchObject({ status: 404 })
+  expect(readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).at(-1))
+    .toMatchObject({ operation: 'deployment-remove', login: 'member', id: 'widgets' })
+  expect(readFileSync(auditPath, 'utf8').trim().split('\n').slice(-2).map(line => JSON.parse(line))).toEqual([
+    expect.objectContaining({ phase: 'attempt', deployment: 'widgets', action: 'remove' }),
+    expect.objectContaining({ phase: 'result', deployment: 'widgets', action: 'remove', outcome: 'succeeded' }),
+  ])
+  const removedSocket = new WebSocket(`${gateway.url.replace('http:', 'ws:')}/gateway/native/widgets/remote.mux`, {
+    headers: { 'x-dsh-superagent-native': gatewayToken },
+  })
+  cleanup.push(() => removedSocket.terminate())
+  await expect(new Promise<void>((resolve, reject) => {
+    removedSocket.once('open', resolve)
+    removedSocket.once('error', reject)
+  })).rejects.toThrow()
 })
 
 it('lets each person deploy on a shared repository with a separate agent account that can push', async () => {
