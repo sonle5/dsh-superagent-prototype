@@ -1238,17 +1238,18 @@ it('removes an ended ticket\'s workspace under the execution root as the worker 
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(() => expect(removals()).toEqual([expect.objectContaining({ argv: expect.arrayContaining([ticket.execution!.directory]), cwd: join(directory, 'work') })]))
   expect(removals()[0]!.argv[2]).toContain('worktree prune')
-  // A workspace outside the execution root, such as one from before it existed, stays, and the worker health entry names it.
+  // A workspace outside the execution root, such as one from before it existed, stays, and a notice names it to the main Session.
   const other = await acceptedTicket(feishu('9', '@bot 修一下标题'))
   const stored = runtime.store.tickets.get(other.ticket.id)!
   runtime.store.tickets.save({ ...stored, execution: { ...stored.execution!, directory } })
   runtime.engine.stopTicket(other.ticket.id)
   await runtime.idle()
-  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error', detail: expect.stringContaining(`Kept the workspace ${directory}`) }))
+  await vi.waitFor(() => expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain(`outside the execution root`))
+  expect(runtime.health.worker?.state).not.toBe('error')
   expect(removals()).toHaveLength(1)
 })
 
-it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushed commits and names it in worker health', async () => {
+it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushed commits and names it in a notice, not worker health', async () => {
   const spawned = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[] }).filter(spec => spec.argv[0] === 'sh')
   const removals = () => spawned().filter(spec => spec.argv[2]!.includes('rm -rf'))
   const { ticket } = await acceptedTicket()
@@ -1263,12 +1264,39 @@ it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushe
   answers[`sh -c ${check()} sh ${kept}`] = ' M src/title.ts\n1a2b3c4 fix the title\n'
   runtime.engine.stopTicket(other.ticket.id)
   await runtime.idle()
-  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error', detail: expect.stringContaining(`Kept the workspace ${kept}`) }))
-  expect(runtime.health.worker).toMatchObject({ detail: expect.stringContaining('1a2b3c4 fix the title') })
+  const injected = () => JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)
+  await vi.waitFor(() => expect(injected()).toContain('unpushed_work'))
+  expect(injected()).toContain('1a2b3c4 fix the title')
+  expect(runtime.health.worker?.state).not.toBe('error')
   expect(removals()).toHaveLength(1)
-  // The main Session hears of the kept workspace even after a later event replaces the worker health entry.
-  await vi.waitFor(() => expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain('unpushed_work'))
-  expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain('1a2b3c4 fix the title')
+})
+
+it('keeps an ended ticket\'s workspace that holds only an untracked file without a worker health error, and a sweep removes it once it is clean', async () => {
+  const spawned = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[] }).filter(spec => spec.argv[0] === 'sh')
+  const removals = () => spawned().filter(spec => spec.argv[2]!.includes('rm -rf'))
+  const injected = () => JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)
+  const { ticket } = await acceptedTicket()
+  const kept = runtime.store.tickets.get(ticket.id)!.execution!.directory
+  const check = `sh -c ${UNPUSHED_WORK} sh ${kept}`
+  answers[check] = '?? .watch_zero.sh\n'
+  runtime.engine.stopTicket(ticket.id)
+  await runtime.idle()
+  await vi.waitFor(() => expect(injected()).toContain('.watch_zero.sh'))
+  expect(runtime.health.worker?.state).not.toBe('error')
+  expect(removals()).toEqual([])
+  // A sweep while the file is still there keeps the workspace and sends no second notice.
+  const sweep = () => (runtime.executor as unknown as { sweep(): void }).sweep()
+  sweep()
+  await vi.waitFor(() => expect(spawned().filter(spec => `sh -c ${spec.argv[2]} sh ${spec.argv[4]}` === check)).toHaveLength(2))
+  await runtime.idle()
+  expect(removals()).toEqual([])
+  expect(injected().split('.watch_zero.sh').length - 1).toBe(1)
+  // Once the file is gone, the next sweep removes the workspace and tells the main Session.
+  answers[check] = ''
+  sweep()
+  await vi.waitFor(() => expect(removals()).toEqual([expect.objectContaining({ argv: expect.arrayContaining([kept]) })]))
+  await vi.waitFor(() => expect(injected()).toContain('workspace_removed'))
+  expect(runtime.health.worker?.state).not.toBe('error')
 })
 
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {

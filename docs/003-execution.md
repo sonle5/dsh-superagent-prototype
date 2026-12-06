@@ -24,7 +24,7 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
 
-An ended Ticket's directory is removed only when neither it nor a git repository nested in it holds uncommitted changes or a commit that no ref of its remotes, as `git ls-remote` lists them, holds. Otherwise, or when that check fails, the directory stays and the main Session receives an `unpushed_work` notice that names it and lists the work.
+An ended Ticket's directory is removed only when neither it nor a git repository nested in it holds uncommitted changes, untracked files or a commit that no ref of its remotes, as `git ls-remote` lists them, holds. Otherwise the directory stays and the main Session receives an `unpushed_work` notice that names it and lists the work; a kept directory is a notice, not a `worker` health error, which only a failing check or removal sets. A sweep at startup and every 10 minutes checks kept directories again, removes those that hold nothing a remote lacks any more, and sends a `workspace_removed` notice.
 
 Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
 
