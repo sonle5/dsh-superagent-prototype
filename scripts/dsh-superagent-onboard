@@ -1566,24 +1566,30 @@ def read_secret(path):
         return ""
 
 
-def mint_agent_token(directory, settings, now):
-    """TokenRequest with the minter token; on success the agent token and its times replace the old ones."""
+def request_agent_token(directory, settings, now):
+    """TokenRequest with the minter token: (token, None) with its times set in settings, or (None, state)."""
     status, data = cluster_call(settings, "POST", token_request_path(settings["namespace"]),
                                 read_secret(directory / "minter-token"), token_request_body())
     body = data if isinstance(data, dict) and status in {200, 201} else {}
     issued = body.get("status") if isinstance(body.get("status"), dict) else {}
     token = issued.get("token")
     if not isinstance(token, str) or not token:
-        return minter_state(status)
+        return None, minter_state(status)
     expires = parse_auth_time(issued.get("expirationTimestamp")) or now + timedelta(seconds=AGENT_TOKEN_SECONDS)
-    write(directory / "agent-token", token)
     settings["issuedAt"] = auth_time_text(now)
     settings["expiresAt"] = auth_time_text(expires)
-    return None
+    return token, None
 
 
-def agent_state(directory, settings):
-    token = read_secret(directory / "agent-token")
+def mint_agent_token(directory, settings, now):
+    """TokenRequest with the minter token; on success the agent token and its times replace the old ones."""
+    token, state = request_agent_token(directory, settings, now)
+    if token:
+        write(directory / "agent-token", token)
+    return state
+
+
+def agent_state(token, settings):
     if not token:
         return "auth-failed"
     status, _data = cluster_call(settings, "GET", "/readyz", token)
@@ -1592,11 +1598,18 @@ def agent_state(directory, settings):
 
 def check_cluster(directory, settings, now):
     """/readyz with the agent token through the tunnel, then a TokenRequest with the minter token. The TokenRequest is
-    a real mint (the token subresource has no dry run), so a passing check also leaves a fresh agent token."""
-    state = agent_state(directory, settings)
+    a real mint (the token subresource has no dry run), so a passing check also yields a fresh agent token. Returns
+    (state, new token or None) and writes nothing, so it runs without the lock."""
+    state = agent_state(read_secret(directory / "agent-token"), settings)
     if state == "tunnel-down":
-        return state
-    return mint_agent_token(directory, settings, now) or agent_state(directory, settings)
+        return state, None
+    token, state = request_agent_token(directory, settings, now)
+    return state or agent_state(token, settings), token
+
+
+def cluster_connection(settings):
+    """What a status probe ran against: every recorded field except the ones status and renew themselves write."""
+    return {key: value for key, value in settings.items() if key not in {"state", "issuedAt", "expiresAt"}}
 
 
 def renew_cluster(directory, force, now):
@@ -1614,7 +1627,7 @@ def renew_cluster(directory, force, now):
             or needs_renewal(issued, expires, now):
         state = mint_agent_token(directory, settings, now)
         renewed = state is None
-    settings["state"] = state or agent_state(directory, settings)
+    settings["state"] = state or agent_state(read_secret(directory / "agent-token"), settings)
     write(directory / "cluster.json", json.dumps(settings))
     return settings, renewed
 
@@ -1800,13 +1813,28 @@ def cluster_status(request, dry):
     require(name, CLUSTER_NAME, "cluster name")
     if dry:
         return {"name": name, "state": "tunnel-down", "expiresAt": None}
+    directory = cluster_root(login, base) / name
     with model_proxy_lock(base):
-        directory = cluster_root(login, base) / name
         settings = read_json_file(directory / "cluster.json")
-        if settings is None:
+    if settings is None:
+        raise OnboardingError("cluster is not connected")
+    # The probe makes up to three calls through the tunnel; holding the lock across them would stall every connect,
+    # renew, and model proxy change behind a slow cluster.
+    probed = dict(settings)
+    state, token = check_cluster(directory, probed, datetime.now(timezone.utc))
+    with model_proxy_lock(base):
+        recorded = read_json_file(directory / "cluster.json")
+        if recorded is None:
             raise OnboardingError("cluster is not connected")
-        settings["state"] = check_cluster(directory, settings, datetime.now(timezone.utc))
-        write(directory / "cluster.json", json.dumps(settings))
+        # A connect or renew may have changed the cluster meanwhile; a probe of the old connection is not recorded.
+        if cluster_connection(recorded) != cluster_connection(settings):
+            return cluster_index_entry(recorded)
+        # A CA found on first contact is kept, as is a renew's token and times unless this probe minted a newer one.
+        recorded.update({"state": state, "caData": recorded.get("caData") or probed.get("caData")})
+        if token:
+            write(directory / "agent-token", token)
+            recorded.update({key: probed[key] for key in ("issuedAt", "expiresAt")})
+        write(directory / "cluster.json", json.dumps(recorded))
         entries = write_cluster_views(login, base)
     return next(item for item in entries if item["name"] == name)
 
