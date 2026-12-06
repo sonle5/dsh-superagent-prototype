@@ -264,6 +264,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
+| `POST tickets/<id>/workspace` | Recreates a live Ticket's workspace under the current execution root after its root or state directory moved: `directory`, where it now is, and `prepared`, whether the directory was prepared again. Moves a loaded worker Session to it through DSH's `workingDirectory` service; refused when the worker runs, when the Ticket has no workspace, or when the deployment has no such service for a Session still recording a directory that no longer exists |
 | `POST limits/resume` | Resume now: lifts every hold on a model route or GitHub token and starts the Tickets that waited, answering `resumed` and the `tickets` started |
 
 Health entries are grouped by responsibility:

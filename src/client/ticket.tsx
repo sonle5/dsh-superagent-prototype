@@ -105,7 +105,7 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
 }
 
 export function TicketPage({ id }: { id: string }) {
-  const { t, call, deployment, openSession } = usePanel()
+  const { t, call, deployment, openSession, notify } = usePanel()
   const { state } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
@@ -126,6 +126,10 @@ export function TicketPage({ id }: { id: string }) {
     return reason ? t('endedAt', { time, outcome, reason }) : t('endedAtShort', { time, outcome })
   })()
   const channel = data.channels[0]
+  const workspace = data.workspace
+  // A ticket whose recorded directory went with a moved execution root: its worker Session cannot read or write there, and DSH
+  // only shows a raw missing-directory error. The page names the directory and offers the one recovery it can do itself.
+  const lostWorkspace = workspace?.missing && !data.ended
   const open = (sessionId: string | undefined) => {
     if (deployment && sessionId) openSession(nativeSessionId(deployment.id, sessionId))
   }
@@ -141,6 +145,12 @@ export function TicketPage({ id }: { id: string }) {
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}
+      {/* The recovery for a workspace the execution root left behind: prepare it where the root is now, and move the loaded Session. */}
+      {lostWorkspace && <ConfirmButton variant="outline" icon="refresh" label={t('recreateWorkspace')}
+        title={t('recreateWorkspaceTitle')} message={t('recreateWorkspaceConfirm', { title: data.title })}
+        onConfirm={() => after(call('POST tickets/:id/workspace', { id }).then(result => {
+          if (result.prepared) notify(t('workspaceRecreated', { directory: result.directory }))
+        }))} />}
     </PageHead>
     {error && <LoadState error={error} loading={false} />}
     <div className="dt-row-meta dt-status-line">
@@ -150,6 +160,10 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
+    {lostWorkspace && <div className="dt-banner dt-danger">
+      <span className="dt-banner-label">{t('workspaceMissing')}</span><span className="dt-mono">{workspace.directory}</span>
+      <div className="dt-banner-actions"><Hint>{t('workspaceMissingHint')}</Hint></div>
+    </div>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">

@@ -1,7 +1,7 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
-import type { PromptsView, StateView, TicketPageView } from './http.ts'
+import type { PromptsView, StateView, TicketPageView, WorkspaceRecoveryView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
 import type { OverviewView } from './views/overview.ts'
 import type { SettingsView } from './views/settings.ts'
@@ -181,6 +181,7 @@ export interface Api {
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
+  'POST tickets/:id/workspace': { response: WorkspaceRecoveryView }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'POST limits/resume': { response: { resumed: number; tickets: string[] } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
@@ -242,6 +243,7 @@ export const DEPLOYMENT_ROUTES = [
   'GET tickets/:id',
   'POST tickets/:id/retry',
   'POST tickets/:id/stop',
+  'POST tickets/:id/workspace',
   'POST executor/pause',
   'POST limits/resume',
   'PUT settings/:block',

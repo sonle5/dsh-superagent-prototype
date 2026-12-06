@@ -22,7 +22,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands, commandError } from '../src/infra/commands.ts'
-import { UserError, key, latestAssignment, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, latestAssignment, runningAssignment, said, threadKey, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -1376,6 +1376,62 @@ it('fails the launch of a ticket whose worker Session still runs in a workspace 
   await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining(`runs in ${old}, which no longer exists`) }) })
+})
+
+it('reports a ticket workspace that went missing, and recreates it under the current root', async () => {
+  const { ticket } = await acceptedTicket()
+  const executor = runtime.executor as unknown as {
+    workspaceState(ticket: Ticket): { directory: string; missing: boolean } | undefined
+    recoverWorkspace(ticketId: string): Promise<{ directory: string; prepared: boolean }>
+  }
+  const workspace = ticket.execution!.directory
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false })
+  rmSync(workspace, { recursive: true, force: true })
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: true })
+  agents.get(`worker-${ticket.id}`)!.status = 'idle'
+  expect(await executor.recoverWorkspace(ticket.id)).toEqual({ directory: workspace, prepared: true })
+  expect(existsSync(workspace)).toBe(true)
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false })
+})
+
+it('reports a workspace left outside the current root as present, since its worker still works in it', async () => {
+  const { ticket } = await acceptedTicket()
+  const workspace = ticket.execution!.directory, moved = join(directory, 'moved')
+  mkdirSync(moved, { recursive: true })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: moved } })
+  const state = (runtime.executor as unknown as { workspaceState(ticket: Ticket): { missing: boolean } | undefined })
+    .workspaceState(runtime.store.tickets.get(ticket.id)!)
+  expect(state).toEqual({ directory: workspace, missing: false })
+  expect(existsSync(workspace)).toBe(true)
+})
+
+it('moves a loaded worker Session to its recreated workspace through DSH\'s workingDirectory service', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const context = (runtime.executor as unknown as { host: { context: Context } }).host.context
+  const set = vi.fn(async (agent: { session: { header: { cwd?: string } } }, path: string) => { agent.session.header.cwd = path; return path })
+  context.reflect.provide('workingDirectory', { set })
+  const workspace = ticket.execution!.directory, gone = join(directory, 'gone')
+  rmSync(workspace, { recursive: true, force: true })
+  const agent = agents.get(sessionId)!
+  Object.assign((agent as unknown as { session: { header: object } }).session.header, { cwd: gone })
+  agent.status = 'idle'
+  const executor = runtime.executor as unknown as { recoverWorkspace(ticketId: string): Promise<{ directory: string; prepared: boolean }> }
+  expect(await executor.recoverWorkspace(ticket.id)).toEqual({ directory: workspace, prepared: true })
+  expect(set).toHaveBeenCalledWith(expect.objectContaining({ id: sessionId }), workspace, expect.anything())
+  expect((agent as unknown as { session: { header: { cwd?: string } } }).session.header.cwd).toBe(workspace)
+})
+
+it('refuses to recreate the workspace of a worker Session it cannot move, and while the worker runs', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const executor = runtime.executor as unknown as { recoverWorkspace(ticketId: string): Promise<unknown> }
+  await expect(executor.recoverWorkspace(ticket.id)).rejects.toMatchObject({ code: 'workspaceBusy' })
+  const workspace = ticket.execution!.directory, gone = join(directory, 'gone')
+  rmSync(workspace, { recursive: true, force: true })
+  agents.get(sessionId)!.status = 'idle'
+  Object.assign((agents.get(sessionId) as unknown as { session: { header: object } }).session.header, { cwd: gone })
+  await expect(executor.recoverWorkspace(ticket.id)).rejects.toMatchObject({ code: 'workspaceSessionStale',
+    values: { cwd: gone, workspace, error: 'this deployment has no workingDirectory service' } })
+  await expect(executor.recoverWorkspace('missing')).rejects.toMatchObject({ code: 'workspaceAbsent' })
 })
 
 it('runs a GitHub-only deployment: the GitHub part of the Policy decides alone, and the Feishu part has nothing to sync', async () => {

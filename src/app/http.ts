@@ -44,7 +44,7 @@ export interface HttpHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
-  readonly executor: Pick<DshExecutor, 'activeCount'>
+  readonly executor: Pick<DshExecutor, 'activeCount' | 'recoverWorkspace' | 'workspaceState'>
   /** The model routes and GitHub tokens whose latest call failed a shared limit. */
   readonly limits: Pick<LimitHolds, 'list' | 'resumeAll' | 'githubWaiting' | 'budget'>
   readonly health: Record<string, Health>
@@ -149,9 +149,12 @@ export type StateView = ReturnType<typeof stateView>
 function ticketPage(runtime: HttpHost, id: string) {
   const detail = ticketDetail(views(runtime), id), ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
-  return { ...detail, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
+  return { ...detail, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [],
+    workspace: runtime.executor.workspaceState(ticket) }
 }
 export type TicketPageView = ReturnType<typeof ticketPage>
+/** What `POST tickets/:id/workspace` answered: where the workspace is now, and whether this call prepared it. */
+export type WorkspaceRecoveryView = Awaited<ReturnType<DshExecutor['recoverWorkspace']>>
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
   const current = runtime.prompts.current()
   const shown = revision === undefined || revision === current.revision ? current : runtime.prompts.version(revision)
@@ -273,6 +276,7 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
+    'POST tickets/:id/workspace': ({ params }) => runtime.executor.recoverWorkspace(ticket(params.id)),
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     // Resume now: lifts every hold, and starts the tickets that waited on one on the route the settings name now.
     'POST limits/resume': () => runtime.limits.resumeAll(),
