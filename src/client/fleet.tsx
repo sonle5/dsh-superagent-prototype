@@ -139,7 +139,7 @@ function DeploymentCard({ deployment, run, busy }: { deployment: Deployment; run
       </div>
       <Tag tone={tone(deployment.status)}>{t(`fleetStatus.${deployment.status}`)}</Tag>
     </div>
-    <p className="dt-fleet-detail">{deployment.detail}</p>
+    {deployment.detail && <p className="dt-fleet-detail">{deployment.detail}</p>}
     <div className="dt-stats">
       <span className="dt-stat"><span className="dt-stat-label">{t('executingLabel')}</span><span className="dt-stat-value">
         {deployment.load.running} / {deployment.load.maxWorkers}</span></span>

@@ -313,7 +313,7 @@ function initial(): PanelServer {
         repository: 'onenexus-team/inference-support-loop', profile: 'superagent-inference-support-loop',
         url: 'http://127.0.0.1:3082', stateDir: '/Users/alice/.dsh/state/superagent',
         workspace: '/Users/alice/src/inference-support-loop',
-        status: 'ready', detail: 'Ready', health: [{ name: 'runtime', state: 'ready', detail: 'Orchestrator is ready' }],
+        status: 'ready', detail: '', health: [{ name: 'runtime', state: 'ready', detail: 'Orchestrator is ready' }],
         load: { running: 2, queued: 0, maxWorkers: 3 },
         tickets: { open: 1, pending: 0, working: 1, idle: 0, recent: [{ id: 't1', title: '修复回归', stage: 'working',
           updatedAt: '2026-09-23T00:00:00Z' }] },
@@ -495,7 +495,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST fleet/:id/start': { answer: ({ params }) => {
     const item = server.fleet.deployments.find(deployment => deployment.id === params.id)
     if (!item) return refuse(404, `Deployment not found: ${params.id}`)
-    item.status = 'starting'; item.detail = 'Starting'
+    item.status = 'starting'; item.detail = ''
     return { id: params.id, action: 'start', code: 0, output: 'Started' }
   } },
   'POST fleet/:id/stop': { answer: ({ params }) => {
@@ -507,7 +507,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST fleet/:id/restart': { answer: ({ params }) => {
     const item = server.fleet.deployments.find(deployment => deployment.id === params.id)
     if (!item) return refuse(404, `Deployment not found: ${params.id}`)
-    item.status = 'starting'; item.detail = 'Starting'
+    item.status = 'starting'; item.detail = ''
     return { id: params.id, action: 'restart', code: 0, output: 'Restarted' }
   } },
   'POST fleet/:id/model-proxy/providers/:provider': { answer: ({ params }) => {
