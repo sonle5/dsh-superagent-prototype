@@ -174,26 +174,37 @@ const markWrites = [
 ].join('\n')
 
 /**
- * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
- * request's head commit, or when a head-commit check run or commit status other than a review gate failed or still runs,
- * read with the agent's CLI, so a reviewer cannot approve its own commit or a head whose checks are not green.
- * Review gates are exempt because they wait for this approval. The command also stops when the head commit or its checks
- * cannot be read. A login GitHub could not link to the commit reads as `null` and matches no account, so such a head is not refused.
+ * Shell lines that guard each pull request review a worker submits, whether through `gh pr review` with `--approve`,
+ * `--request-changes` or `--comment` (or `-a`, `-r`, `-c`), or by posting to `repos/<owner>/<repo>/pulls/<number>/reviews`
+ * through `gh api` with an `event` field or an `--input` file whose `event` is set. They read with the agent's CLI and refuse:
+ * - an approval when the agent account authored or committed the reviewed commit, or when a check run or commit status on
+ *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval. A login
+ *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
+ * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
+ *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
+ *   state, such as requesting changes after a check failed on an approved commit, is let through, since GitHub cannot change
+ *   the state of a submitted review. Dismissed and pending reviews do not count.
+ * The reviewed commit is the API request's `commit_id`, or the pull request's head. The command stops when the pull request,
+ * the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
+ * `commit_id` is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
+ * for an `--input` file.
  *
  * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
- * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let an
- * approval written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or
- * body that happens to read `pr` or `review` cannot pose as the subcommand.
+ * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let a review
+ * written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or body that
+ * happens to read `pr` or `review` cannot pose as the subcommand.
  * @param github - The agent's CLI and login.
  * @param gates - Names of the check runs and commit statuses that wait for review approval.
  * @returns The shell lines.
  */
-function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
+function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
+  const cli = shellQuote(github.cli)
+  const reviewsOf = `.[] | select((.user.login | ascii_downcase) == ${JSON.stringify(github.login.toLowerCase())}) | .commit_id + " " + .state + " " + (.id | tostring)`
   return [
     // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
     // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
     // space cannot shift the positions.
-    'approving=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
+    'event=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
     'for arg in "$@"; do',
     '  if [ -n "$take" ]; then',
     '    take=',
@@ -201,8 +212,9 @@ function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, 
     '    continue',
     '  fi',
     '  case "$arg" in',
-    '    -a|--approve) approving=1;;',
-    '    --approve=*) approving=1;;',
+    '    -a|--approve|--approve=*) event=APPROVE;;',
+    '    -r|--request-changes|--request-changes=*) event=REQUEST_CHANGES;;',
+    '    -c|--comment|--comment=*) event=COMMENT;;',
     '    -R|--repo) take=1; takerepo=1;;',
     '    --repo=*) repo=${arg#--repo=};;',
     '    -R?*) repo=${arg#-R};;',
@@ -211,21 +223,78 @@ function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, 
     '    *) n=$((n + 1)); case $n in 1) word1=$arg;; 2) word2=$arg;; 3) word3=$arg;; esac;;',
     '  esac',
     'done',
-    'if [ "$word1 $word2" = "pr review" ] && [ -n "$approving" ]; then',
+    'refuse() { printf \'gh: %s\\n\' "$1" >&2; exit 1; }',
+    'target=',
+    'if [ "$word1 $word2" = "pr review" ] && [ -n "$event" ]; then',
     '  pr=$word3',
-    `  head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
-    `  url=\${head% *} && path=\${url#https://*/} &&`,
-    `  authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
-    `    echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
-    `  if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
-    `    echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
+    `  head=$(${cli} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') ||`,
+    "    refuse 'could not read the pull request, so the review was not sent.'",
+    '  url=${head% *}; path=${url#https://*/}; repopath=${path%/pull/*}; number=${path##*/pull/}; sha=${head##* }; target=1',
+    'elif [ "$word1" = api ]; then',
+    // `gh api` takes the endpoint as its first non-flag word and posts when it has fields or an input, unless a method is named.
+    '  event=; commit=; method=; sends=; input=; endpoint=; pending=; seen=',
+    '  field() { case "${1%%=*}" in event) event=$(printf \'%s\' "${1#*=}" | tr \'[:lower:]\' \'[:upper:]\');; commit_id) commit=${1#*=};; esac; }',
+    '  for arg in "$@"; do',
+    '    if [ -n "$pending" ]; then',
+    '      case $pending in field) field "$arg";; method) method=$arg;; input) input=$arg;; esac',
+    '      pending=; continue',
+    '    fi',
+    '    case "$arg" in',
+    '      -f|-F|--field|--raw-field) pending=field; sends=1;;',
+    '      --field=*|--raw-field=*) field "${arg#*=}"; sends=1;;',
+    '      -f?*|-F?*) field "${arg#-?}"; sends=1;;',
+    '      -X|--method) pending=method;;',
+    '      --method=*) method=${arg#--method=};;',
+    '      -X?*) method=${arg#-X};;',
+    '      --input) pending=input; sends=1;;',
+    '      --input=*) input=${arg#--input=}; sends=1;;',
+    '      -H|--header|-q|--jq|-t|--template|-p|--preview|--cache|--hostname|-R|--repo) pending=skip;;',
+    '      -*) ;;',
+    '      *) if [ -z "$seen" ]; then seen=1; elif [ -z "$endpoint" ]; then endpoint=$arg; fi;;',
+    '    esac',
+    '  done',
+    '  method=$(printf \'%s\' "${method:-${sends:+POST}}" | tr \'[:lower:]\' \'[:upper:]\')',
+    `  found=$(printf '%s' "\${endpoint%%\\?*}" | sed -n 's#^/\\{0,1\\}repos/\\([^/][^/]*/[^/][^/]*\\)/pulls/\\([0-9][0-9]*\\)/reviews/\\{0,1\\}$#\\1 \\2#p')`,
+    '  if [ "$method" = POST ] && [ -n "$found" ]; then',
+    '    repopath=${found% *}; number=${found##* }',
+    '    if [ -n "$input" ]; then',
+    "      [ \"$input\" = - ] && refuse 'a review posted from standard input is not checked, so it was not sent; pass the JSON with --input <file>.'",
+    `      read=$(jq -r '[(.event // "" | ascii_upcase), (.commit_id // "")] | join(" ")' < "$input") ||`,
+    "        refuse 'could not read the event and commit_id of the --input file, so the review was not sent.'",
+    '      event=${read% *}; commit=${read#* }',
+    '    fi',
+    '    if [ -n "$event" ]; then',
+    `      sha=\${commit:-$(${cli} api "repos/$repopath/pulls/$number" --jq .head.sha)} ||`,
+    "        refuse 'could not read the pull request, so the review was not sent.'",
+    "      case $sha in ''|*[!0-9a-fA-F]*) refuse \"commit_id $sha is not a commit SHA, so the review was not sent.\";; esac",
+    '      target=1',
+    '    fi',
     '  fi',
-    `  runs=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
-    `  statuses=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) || {`,
-    `    echo 'gh: could not read the checks of the head commit, so the approval was not sent.' >&2; exit 1; }`,
-    `  open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
-    '  if [ -n "$open" ]; then',
-    `    echo "gh: the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish." >&2; exit 1`,
+    'fi',
+    'if [ -n "$target" ]; then',
+    '  if [ "$event" = APPROVE ]; then',
+    `    authors=$(${cli} api "repos/$repopath/commits/$sha" --jq '.author.login, .committer.login') ||`,
+    "      refuse 'could not read the author and committer of the head commit, so the approval was not sent.'",
+    `    if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
+    `      refuse ${shellQuote(`${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)}`,
+    '    fi',
+    `    runs=$(${cli} api "repos/$repopath/commits/$sha/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
+    `    statuses=$(${cli} api "repos/$repopath/commits/$sha/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) ||`,
+    "      refuse 'could not read the checks of the head commit, so the approval was not sent.'",
+    `    open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
+    '    if [ -n "$open" ]; then',
+    '      refuse "the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish."',
+    '    fi',
+    '  fi',
+    `  reviews=$(${cli} api "repos/$repopath/pulls/$number/reviews" --paginate --jq ${shellQuote(reviewsOf)}) ||`,
+    "    refuse 'could not read the reviews of the pull request, so the review was not sent.'",
+    `  last=$(printf '%s\\n' "$reviews" | awk -v sha="$sha" '$1 == sha && $2 != "DISMISSED" && $2 != "PENDING"' | tail -n 1)`,
+    '  if [ -n "$last" ]; then',
+    '    state=${last#* }; id=${state#* }; state=${state% *}',
+    '    case "$event:$state" in',
+    '      APPROVE:APPROVED|REQUEST_CHANGES:CHANGES_REQUESTED|COMMENT:*)',
+    `        refuse "${github.login} already reviewed commit $sha of this pull request (review $id, $state), so this review was not sent. Edit that review's body with gh api -X PUT repos/$repopath/pulls/$number/reviews/$id -f body=<text>; post a new review of this commit only to change its state, or review again after a push moves the head.";;`,
+    '    esac',
     '  fi',
     'fi',
   ].join('\n')
@@ -278,8 +347,8 @@ export async function writeEnvironment(
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
   // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
   // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
-  // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
-  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  // The review checks run after the shim directory is stripped, so their lookups reach the agent's CLI without passing through this shim.
+  await shim('gh', `${withoutShims}\n${guardReviews(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
