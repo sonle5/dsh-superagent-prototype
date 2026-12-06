@@ -901,13 +901,10 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const nativeRoutes: NativeRoute[] = []
   const registerNativeRoute = (deployment: DeploymentConfig): void => {
     const route = proxyNativeMux(ctx, stateDir, deployment)
-    // DSH upgrade routes require DSH authentication by default; the handler authenticates the gateway session itself.
-    const upgrade: Omit<GatewayRoute, 'kind' | 'handler'> & { readonly handler: typeof route.handler } = {
-      path: `/gateway/native/${deployment.id}/remote.mux`,
-      auth: () => 'anonymous',
-      handler: route.handler,
-    }
-    nativeRoutes.push({ dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
+    nativeRoutes.push({
+      dispose: ctx.webServer.registerUpgrade({ path: `/gateway/native/${deployment.id}/remote.mux`, handler: route.handler }),
+      close: route.close,
+    })
   }
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()

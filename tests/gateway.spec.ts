@@ -73,12 +73,8 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
     webServer: {
       protocol: 'http:' as const,
       register: (route: { handler: typeof handler }) => { handler = route.handler; return () => { handler = undefined } },
-      registerUpgrade: (route: { path: string; auth?: () => string; handler: UpgradeHandler }) => {
-        // DSH answers 401 before the handler unless the route declares anonymous access.
-        const anonymous = route.auth?.() === 'anonymous'
-        upgrades.set(route.path, anonymous ? route.handler : async (_request, socket) => {
-          socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
-        })
+      registerUpgrade: (route: { path: string; handler: UpgradeHandler }) => {
+        upgrades.set(route.path, route.handler)
         return () => upgrades.delete(route.path)
       },
     },
