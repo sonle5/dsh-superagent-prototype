@@ -443,13 +443,25 @@ async function verifyAgentAccount(
     throw new GatewayError(400, `${agent} is already the agent of deployment ${shared.id} on ${deployment.repository}; use a separate agent GitHub account`)
   }
   if (acceptInvitation) await acceptRepositoryInvitation(fetcher, deployment.repository, token)
-  const repository = await fetcher(`https://api.github.com/repos/${deployment.repository}`, { headers })
-  const access = repository.ok ? RepositoryPermissions.safeParse(await repository.json().catch(() => undefined)) : undefined
-  if (access?.success !== true || access.data.permissions?.push !== true) {
-    if (!repository.ok) await repository.body?.cancel()
+  if (!await canPush(fetcher, deployment.repository, token)) {
     throw new GatewayError(400, `${agent} cannot push to ${deployment.repository}; invite ${agent} as a collaborator with write access and accept the invitation as ${agent}`)
   }
   return agent
+}
+
+/**
+ * Report whether a GitHub token can push to a repository.
+ * @param fetcher GitHub HTTP client.
+ * @param repository `owner/name` of the repository.
+ * @param token GitHub token; it is sent only to GitHub.
+ * @returns Whether GitHub reports push permission for the token on `repository`.
+ */
+async function canPush(fetcher: FetchLike, repository: string, token: string): Promise<boolean> {
+  const headers = { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` }
+  const response = await fetcher(`https://api.github.com/repos/${repository}`, { headers })
+  const access = response.ok ? RepositoryPermissions.safeParse(await response.json().catch(() => undefined)) : undefined
+  if (!response.ok) await response.body?.cancel()
+  return access?.success === true && access.data.permissions?.push === true
 }
 
 /**
@@ -470,6 +482,8 @@ async function acceptRepositoryInvitation(fetcher: FetchLike, repository: string
 
 /**
  * Verify an agent GitHub token, write it into the deployment's gh wrapper, and point the deployment's GitHub Source at it.
+ * The token also replaces the wrapper token of the person's other deployments of the same agent account whose repository it
+ * can push to, so each agent account keeps one token.
  * @param fetcher GitHub HTTP client.
  * @param registry Gateway registry; `deployment.agentLogin` is saved into it.
  * @param stateDir Gateway state directory that holds the registry.
@@ -491,6 +505,20 @@ async function saveAgentCredentials(
   }))
   if (created.id !== deployment.id) {
     throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+  }
+  // GitHub revokes the oldest OAuth tokens of an account past its per-app limit, so each agent account keeps one token.
+  // The person's other deployments of this agent read the rewritten wrapper on their next gh call, and one waiting for setup
+  // restarts through its setup check; a deployment whose repository the token cannot push to, such as one outside a
+  // fine-grained PAT's repositories, keeps its own token.
+  for (const sibling of personDeployments(registry, login)) {
+    if (sibling.id === deployment.id || sibling.agentLogin?.toLowerCase() !== agentLogin.toLowerCase()) continue
+    if (!await canPush(fetcher, sibling.repository, token)) continue
+    const shared = OnboardingCredentials.parse(await runOnboarding(registry.onboarding, {
+      operation: 'credentials', login, id: sibling.id, githubToken: token,
+      ...registry.onboarding,
+    }))
+    if (shared.id !== sibling.id) throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+    await checkSetup(sibling)
   }
   deployment.agentLogin = agentLogin
   saveRegistry(stateDir, registry)
