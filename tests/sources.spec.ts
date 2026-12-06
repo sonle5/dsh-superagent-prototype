@@ -13,7 +13,7 @@ import { pollThreads as pollGithubThreads } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { cursorAt, POLL_HORIZON_MS } from '../src/sources/poll.ts'
 import { Store } from '../src/app/store.ts'
-import { Commands, commandError } from '../src/infra/commands.ts'
+import { CliError, Commands, commandError } from '../src/infra/commands.ts'
 import { WORKER_MARKER } from '../src/infra/environment.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -1530,6 +1530,9 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
   expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, idlePollSeconds: 600, failuresBeforeError: 3, notifications: true, reviewRequests: false, assignments: false, observeIssues: false,
     observePulls: false, observeComments: false, observeCi: false, sweepSeconds: 3600, staleDraftSeconds: 3600, approvedSeconds: 3600, reviewGates: [] })
+})
+it('reports a rejected GitHub token on the first HTTP 401 so the agent account can be reconnected', () => {
+  expect(pollFailure(1, 3, new CliError('Bad credentials (401)', 401))).toMatchObject({ state: 'error', code: 'githubUnauthorized' })
 })
 describe('feishu event consumer', () => {
   let dir: string

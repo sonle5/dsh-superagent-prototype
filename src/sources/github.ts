@@ -155,8 +155,9 @@ export function apply(ctx: Context): void {
     return async () => { controller.abort(); await running }
   })
 }
-/** Returns an error health once `failures` consecutive polls fail, or undefined so a single network interruption stays quiet. */
+/** Returns an error health at once for an HTTP 401, which needs the agent account reconnected, or once `failures` consecutive polls fail; otherwise undefined so a single network interruption stays quiet. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
+  if (error instanceof CliError && error.code === 401) return health('error', 'githubUnauthorized')
   return failures >= threshold ? health('error', 'pollFailures', { count: String(failures), error: String(error) }) : undefined
 }
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {

@@ -11,4 +11,5 @@ export const LIMITS = {
   admissionContextMaxPages: { min: 1, max: 100 },
   admissionContextTimeoutMs: { min: 1, max: 90_000 },
   modelProxySyncMinutes: { min: 0, max: 1440 },
+  agentTokenRefreshMinutes: { min: 0, max: 120 },
 } as const

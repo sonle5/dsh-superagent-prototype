@@ -33,9 +33,12 @@ Promise<{ server: Server; url: string }> {
 /** `repositories`, when set, limits push access to those `owner/name` repositories, as a fine-grained PAT does. */
 type AgentAccount = { login: string; push: boolean; invitation?: string; repositories?: string[] }
 
-/** Fake GitHub; `deviceTokens` maps a device code to its token response, and accepting an invitation grants push. */
+/**
+ * Fake GitHub; `deviceTokens` maps a device code to its token response, `refreshTokens` maps a refresh token to its token
+ * response, and accepting an invitation grants push.
+ */
 function gatewayFetch(member = true, login = 'member', agents: Record<string, AgentAccount> = {},
-  pushable: string[] = [], deviceTokens: Record<string, object> = {}) {
+  pushable: string[] = [], deviceTokens: Record<string, object> = {}, refreshTokens: Record<string, object> = {}) {
   const orgUrl = `https://api.github.com/orgs/example-org/members/${login}`
   return vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const agent = agents[String((init?.headers as Record<string, string> | undefined)?.authorization).replace(/^Bearer /, '')]
@@ -57,8 +60,9 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
     }
     if (url === DEVICE_URL) return Response.json({ device_code: 'device-code', user_code: 'USER-1', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 5 })
     if (url === TOKEN_URL) {
-      const deviceCode = (JSON.parse(String(init?.body)) as { device_code: string }).device_code
-      return Response.json(deviceTokens[deviceCode] ?? { access_token: 'github-token' })
+      const body = JSON.parse(String(init?.body)) as { device_code?: string; grant_type: string; refresh_token?: string }
+      if (body.grant_type === 'refresh_token') return Response.json(refreshTokens[body.refresh_token!] ?? { error: 'bad_refresh_token' })
+      return Response.json(deviceTokens[body.device_code!] ?? { access_token: 'github-token' })
     }
     if (url === USER_URL) return Response.json({ login })
     if (url === orgUrl) return new Response(null, { status: member ? 204 : 404 })
@@ -66,7 +70,7 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
   })
 }
 
-async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0) {
+async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0, tokenRefreshMs = 0) {
   let handler: ((request: IncomingMessage, response: ServerResponse) => Promise<void>) | undefined
   const upgrades = new Map<string, UpgradeHandler>()
   registerGateway({
@@ -83,7 +87,7 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
       },
     },
     logger: { info: () => undefined, warn: () => undefined },
-  } as never, stateDir, fetcher as never, proxySyncMs)
+  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs)
   const { server, url } = await listen((request, response) => {
     if (handler === undefined) throw new Error('Gateway route is not installed')
     void handler(request, response)
@@ -804,6 +808,80 @@ it('connects an agent account through a repo-scoped device flow, accepting its i
   expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie })).toMatchObject({
     status: 200, body: { deployments: [{ id: 'widgets', agentLogin: 'widgets-agent' }] },
   })
+})
+
+it('renews an expiring agent token with its stored refresh token and forgets refresh state a PAT or GitHub replaces', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-agent-refresh-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const body = request.method === 'GET' && request.url === '/orchestrator/api/settings'
+        ? { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] }
+        : { saved: true, revision: 2, restarting: true }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20), people: [],
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent' },
+  }))
+  const agents: Record<string, AgentAccount> = {
+    'first-agent-token-00000000': { login: 'widgets-agent', push: true },
+    'renewed-agent-token-000000': { login: 'widgets-agent', push: true },
+    'pasted-agent-token-0000000': { login: 'widgets-agent', push: true },
+  }
+  const fetcher = gatewayFetch(true, 'member', agents, [], {
+    first: { access_token: 'first-agent-token-00000000', expires_in: 28800, refresh_token: 'ghr_first-refresh', refresh_token_expires_in: 15811200 },
+  }, {
+    'ghr_first-refresh': { access_token: 'renewed-agent-token-000000', expires_in: 28800, refresh_token: 'ghr_second-refresh', refresh_token_expires_in: 15811200 },
+  })
+  const minute = 60_000
+  const gateway = await serveGateway(state, fetcher, 0, 10 * minute)
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+  const poll = (deviceCode: string) => gateway.call('POST', '/gateway/api/deployment/widgets/agent-session', { device_code: deviceCode }, { cookie })
+  const linked = await poll('first')
+  expect(linked).toMatchObject({ status: 200, body: { agentLogin: 'widgets-agent' } })
+  expect(JSON.stringify(linked.body)).not.toContain('ghr_first-refresh')
+  expect(JSON.stringify(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')))).not.toContain('ghr_first-refresh')
+  const tokensPath = join(state, 'agent-tokens.json')
+  expect(statSync(tokensPath).mode & 0o777).toBe(0o600)
+  const stored = () => JSON.parse(readFileSync(tokensPath, 'utf8')) as { refreshToken: string; expiresAt: number }[]
+  expect(stored()).toEqual([{ login: 'member', deploymentId: 'widgets', agentLogin: 'widgets-agent',
+    refreshToken: 'ghr_first-refresh', expiresAt: Date.now() + 28800 * 1000, refreshExpiresAt: Date.now() + 15811200 * 1000 }])
+  const credentialTokens = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials').map(request => request.githubToken)
+  const refreshRequests = () => fetcher.mock.calls.filter(([url, init]) => url === TOKEN_URL && String(init?.body).includes('refresh_token'))
+
+  // A token that expires later than three check intervals from now stays.
+  await vi.advanceTimersByTimeAsync(10 * minute)
+  expect(refreshRequests()).toHaveLength(0)
+  await vi.advanceTimersByTimeAsync(28800 * 1000 - 40 * minute)
+  await vi.waitFor(() => { expect(credentialTokens().at(-1)).toBe('renewed-agent-token-000000') })
+  expect(JSON.parse(String(refreshRequests()[0]![1]?.body))).toEqual({
+    client_id: 'a'.repeat(20), grant_type: 'refresh_token', refresh_token: 'ghr_first-refresh',
+  })
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_second-refresh' }])
+  expect(stored()[0]!.expiresAt).toBeGreaterThan(Date.now() + 28000 * 1000)
+
+  // GitHub refuses the rotated refresh token here, so only a reconnect can replace it.
+  await vi.advanceTimersByTimeAsync(28800 * 1000)
+  await vi.waitFor(() => { expect(stored()).toEqual([]) })
+  expect(refreshRequests()).toHaveLength(2)
+
+  expect(await poll('first')).toMatchObject({ status: 200 })
+  expect(stored()).toHaveLength(1)
+  expect(await gateway.call('POST', '/gateway/api/deployment/widgets/credentials', { githubToken: 'pasted-agent-token-0000000' }, { cookie }))
+    .toMatchObject({ status: 200, body: { agentLogin: 'widgets-agent' } })
+  expect(stored()).toEqual([])
 })
 
 it('restarts a deployment that waits for setup when a reconnected agent token leaves its settings unchanged', async () => {
