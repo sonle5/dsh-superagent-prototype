@@ -355,11 +355,10 @@ describe('agent git configuration', () => {
     // A stalled transfer ends on its own: one remote cannot use up the whole deadline of a check over every remote.
     expect(await git('config', 'http.https://github.com/.lowSpeedLimit')).toBe('1')
     expect(await git('config', 'http.https://github.com/.lowSpeedTime')).toBe('60')
-    // The bound is scoped to GitHub's address, so no repository's own `[http]` section repeats a key of it: git stops reading
-    // a configuration file at the key whose section repeats a key an earlier file set. A repository that sets the same bound
-    // applies it to its own address too, and one that sets it for GitHub only narrows it, as the operator's global file may.
-    writeFileSync(join(dir, 'repo', '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n[http]\n\tlowSpeedTime = 120\n')
-    expect(await git('-C', 'repo', 'config', 'http.https://github.com/.lowSpeedLimit')).toBe('1')
+    // A repository's own plain `[http]` section does not replace the bound for GitHub remotes.
+    writeFileSync(join(dir, 'repo', '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n[http]\n\tlowSpeedLimit = 0\n\tlowSpeedTime = 5\n')
+    expect(await git('-C', 'repo', 'config', '--get-urlmatch', 'http.lowSpeedLimit', 'https://github.com/acme/widgets.git')).toBe('1')
+    expect(await git('-C', 'repo', 'config', '--get-urlmatch', 'http.lowSpeedTime', 'https://github.com/acme/widgets.git')).toBe('60')
     await expect(git('config', 'commit.gpgsign')).rejects.toThrow()
     await expect(git('config', 'core.abbrev')).rejects.toThrow()
     await git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'as the agent')

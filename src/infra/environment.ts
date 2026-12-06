@@ -461,8 +461,8 @@ export async function writeEnvironment(
     '[url "https://github.com/"]', '\tinsteadOf = git@github.com:', '\tinsteadOf = ssh://git@github.com/',
     // Bound each stalled transfer: git aborts one that moves under 1 byte/s for 60 s, so a remote that goes silent fails its
     // own `ls-remote` in about a minute instead of consuming the whole deadline its caller set (the unpushed-work check
-    // allows two minutes for all of a workspace's repositories together). It is scoped to GitHub's address, so no
-    // repository's own `[http]` section repeats a key this file set: git would stop reading this file at that repetition.
+    // allows two minutes for all of a workspace's repositories together). It is scoped to GitHub's address because git
+    // prefers a URL-scoped key to a plain `[http]` one, so a repository's own `[http]` section cannot replace it.
     '[http "https://github.com/"]', '\tlowSpeedLimit = 1', '\tlowSpeedTime = 60',
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
