@@ -7,7 +7,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 let root: string
 let server: Server | undefined
@@ -186,6 +186,26 @@ it('starts a profile with private Session and workspace storage', async () => {
   const launchedOverlay = join(realpathSync(root), '.artifacts', 'control', 'profiles', 'superagent-sglang', 'dsh-home.yml')
   expect(tmux[tmux.indexOf('/bin/sh') + 2]).toContain(`--patch '${launchedOverlay}'`)
   expect(tmux[tmux.indexOf('/bin/sh') + 2]).toMatch(/^umask 022; exec /)
+}, 20_000)
+it('gives terminals bash when the service account shell refuses logins', async () => {
+  const url = await answering()
+  const pid = sleeper()
+  writeFileSync(join(root, 'pane'), `${pid}\n`)
+  started(service(pid, 'superagent-sglang'))
+  vi.stubEnv('SHELL', '/usr/sbin/nologin')
+  try {
+    expect(await run('start', '--profile', 'superagent-sglang', '--url', url, '--timeout', '10')).toMatchObject({ code: 0 })
+  } finally { vi.unstubAllEnvs() }
+
+  expect(readFileSync(join(control('superagent-sglang'), 'dsh-home.yml'), 'utf8')).toContain([
+    '- id: terminal-controller',
+    '  config:',
+    '    shell:',
+    '      path: "/bin/bash"',
+    '      name: bash',
+    '      args: ["-i"]',
+    '',
+  ].join('\n'))
 }, 20_000)
 
 it('authenticates health checks with the deployment native capability', async () => {
