@@ -563,6 +563,9 @@ export class DshExecutor implements Executor {
     const unpushed = (await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], root,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]))).trim()
     if (unpushed) return keep(unpushed)
+    // Callers chain this on the ticket's `stopping` entry, which a launch waits for, so checks and removals of one ticket run
+    // one at a time and no worker of it runs meanwhile; a ticket that resumed during the check keeps its workspace.
+    if (liveTicket(this.host.store.tickets.get(ticketId) ?? ticket)) return
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
     if (!notify) this.host.store.atomic(() => { this.host.sessions.notify(...workspaceRemovedNotice(ticketId, directory)) })
   }
