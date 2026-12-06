@@ -1955,6 +1955,61 @@ def deployment(request, dry):
     }
 
 
+def deployment_remove(request, dry):
+    """Stop and unregister one deployment; its state, workspace, and profile move to an archive, never deleted."""
+    login = require(request.get("login"), LOGIN, "login")
+    deployment_id = require(request.get("id"), ID, "deployment id")
+    _gateway_user, _gateway_group, _checkout, base = config(request)
+    _person_user, person_home, _person_result = person_plan(login, base)
+    prefix = f"dsh-superagent-person-{login}-{deployment_id}"
+    units = [f"{prefix}-health.timer", f"{prefix}-health.service", f"{prefix}-recover.service", f"{prefix}.service"]
+    archive = person_home / "deployments" / ".removed" / f"{deployment_id}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    moved = {
+        "stateDir": person_home / "deployments" / deployment_id,
+        "workspace": person_home / "worktrees" / deployment_id,
+        "profile": person_home / "dsh-home" / "profiles" / f"superagent-{deployment_id}",
+    }
+    deleted = [
+        *[Path("/etc/systemd/system") / unit for unit in units],
+        Path("/etc/tmpfiles.d") / f"{prefix}.conf",
+        Path("/etc/dsh-superagent/deployments") / f"person-{login}-{deployment_id}.env",
+        agent_wrapper_path(person_home, deployment_id),
+    ]
+    token_dir = base / "gateway" / "tokens" / deployment_id
+    if dry:
+        return {"id": deployment_id, "removed": True, "archive": str(archive), "units": units,
+                "deleted": [str(path) for path in [*deleted, token_dir]],
+                "archived": {name: str(path) for name, path in moved.items()}}
+    _proxy_user, proxy_state, _legacy, _plan = model_proxy_plan(login, base)
+    with model_proxy_lock(base):
+        # Revoke first: an unreachable proxy stops the removal before the deployment changes.
+        if (proxy_state / "management-secret").exists():
+            keys = management_request(proxy_state, "GET", "/config/access/api-keys")
+            if not isinstance(keys, list) or any(not isinstance(item, str) for item in keys):
+                raise OnboardingError("model proxy returned an invalid client-key list")
+            key_prefix = f"dsh-{deployment_id}-"
+            if any(item.startswith(key_prefix) for item in keys):
+                management_request(proxy_state, "PATCH", "/config/access/api-keys",
+                                   [item for item in keys if not item.startswith(key_prefix)])
+        for unit in units:
+            subprocess.run(["systemctl", "disable", "--now", unit], check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        for path in deleted:
+            path.unlink(missing_ok=True)
+        run_checked(["systemctl", "daemon-reload"])
+        if token_dir.exists():
+            shutil.rmtree(token_dir)
+        archive.mkdir(parents=True, exist_ok=True)
+        os.chmod(archive, 0o700)
+        archived = {}
+        for name, path in moved.items():
+            if path.exists():
+                shutil.move(str(path), str(archive / name))
+                archived[name] = str(archive / name)
+    return {"id": deployment_id, "removed": True, "archive": str(archive), "units": units,
+            "deleted": [str(path) for path in [*deleted, token_dir]], "archived": archived}
+
+
 def worker(request, dry):
     login = require(request.get("login"), LOGIN, "login")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -2037,6 +2092,8 @@ def main():
             result = person(request, args.dry_run)
         elif operation == "deployment":
             result = deployment(request, args.dry_run)
+        elif operation == "deployment-remove":
+            result = deployment_remove(request, args.dry_run)
         elif operation == "credentials":
             result = credentials(request, args.dry_run)
         elif operation == "worker":

@@ -181,6 +181,11 @@ const DeploymentStatus = z.object({
   id: z.string().min(1),
   state: z.string().min(1),
 })
+const RemoveResult = z.object({
+  id: z.string().min(1),
+  removed: z.literal(true),
+  archive: z.string().min(1),
+})
 const DeploymentLogs = z.object({
   id: z.string().min(1),
   state: z.string().min(1),
@@ -897,8 +902,9 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const clustersPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters$/
   const clusterPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters\/([a-z0-9-]{1,32})(?:\/(status|renew))?$/
   const nativePath = /^\/gateway\/native\/([a-z0-9][a-z0-9-]*)\/api(?:\/.*)?$/
+  const removePath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)$/
   type NativeRoute = { dispose: () => void; close: () => void }
-  const nativeRoutes: NativeRoute[] = []
+  const nativeRoutes = new Map<string, NativeRoute>()
   const registerNativeRoute = (deployment: DeploymentConfig): void => {
     const route = proxyNativeMux(ctx, stateDir, deployment)
     // DSH upgrade routes require DSH authentication by default; the handler authenticates the gateway session itself.
@@ -907,7 +913,13 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       auth: () => 'anonymous',
       handler: route.handler,
     }
-    nativeRoutes.push({ dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
+    nativeRoutes.set(deployment.id, { dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
+  }
+  const disposeNativeRoute = (id: string): void => {
+    const route = nativeRoutes.get(id)
+    nativeRoutes.delete(id)
+    route?.dispose()
+    route?.close()
   }
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()
@@ -1165,6 +1177,48 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
         } finally { onboardingBusy = false }
         return
       }
+      const remove = removePath.exec(url.pathname)
+      if (remove && req.method === 'DELETE') {
+        const target = findDeployment(registry, login, remove[1]!)
+        if (!target) throw new GatewayError(404, `Deployment not found: ${remove[1]}`)
+        const person = registry.people.find(item => item.login === login)
+        if (!generatedDeployment(registry, target) || person === undefined || !person.deployments.includes(target)) {
+          throw new GatewayError(501, `Removal is not configured for ${target.id}`)
+        }
+        if (onboardingBusy) throw new GatewayError(409, 'Another onboarding operation is already running')
+        if (lifecycleBusy.has(target.id)) {
+          throw new GatewayError(409, `Another lifecycle action is already running for ${target.id}`)
+        }
+        onboardingBusy = true
+        lifecycleBusy.add(target.id)
+        try {
+          auditLifecycle(stateDir, { phase: 'attempt', login, deployment: target.id, action: 'remove' })
+          let result: z.infer<typeof RemoveResult>
+          try {
+            result = RemoveResult.parse(await runOnboarding(registry.onboarding, {
+              operation: 'deployment-remove', login, id: target.id, ...registry.onboarding,
+            }, LIFECYCLE_HELPER_TIMEOUT_MS))
+            if (result.id !== target.id) throw new GatewayError(502, 'Removal helper returned a different deployment')
+          } catch (error) {
+            auditLifecycle(stateDir, {
+              phase: 'result', login, deployment: target.id, action: 'remove', outcome: 'failed',
+              error: redactSensitive(error instanceof Error ? error.message : String(error)),
+            })
+            throw error
+          }
+          person.deployments = person.deployments.filter(deployment => deployment.id !== target.id)
+          saveRegistry(stateDir, registry)
+          disposeNativeRoute(target.id)
+          auditLifecycle(stateDir, {
+            phase: 'result', login, deployment: target.id, action: 'remove', outcome: 'succeeded', archive: result.archive,
+          })
+          json(res, 200, { id: target.id, removed: true, archive: result.archive })
+        } finally {
+          lifecycleBusy.delete(target.id)
+          onboardingBusy = false
+        }
+        return
+      }
       const lifecycle = lifecyclePath.exec(url.pathname)
       if (lifecycle && req.method === 'POST') {
         const target = findDeployment(registry, login, lifecycle[1]!)
@@ -1367,10 +1421,7 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   return () => {
     clearInterval(syncTimer)
     pendingClaude.clear()
-    for (const route of nativeRoutes.reverse()) {
-      route.dispose()
-      route.close()
-    }
+    for (const id of [...nativeRoutes.keys()].reverse()) disposeNativeRoute(id)
     disposeHttp()
   }
 }
