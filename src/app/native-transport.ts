@@ -1355,9 +1355,17 @@ function controllerUpgrade(ctx: Context, stateDir: string, server: WebSocketServ
 
         let targets: FleetNativeTarget[]
         let fallback: FleetNativeTarget
+        const aggregate = message.endpoint === 'workspace/follow' || message.endpoint === 'session/control'
+          || message.endpoint === '$events'
         try {
           fallback = localTarget(ctx, stateDir)
-          targets = [fallback, ...await fleet.nativeTargets()]
+          try {
+            targets = [fallback, ...await fleet.nativeTargets()]
+          } catch (error) {
+            // A scoped stream resolves its own deployment below, where only a gateway deployment needs the gateway.
+            if (aggregate || !(error instanceof FleetControlError && error.status === 502)) throw error
+            targets = [fallback, ...fleet.localNativeTargets()]
+          }
         } catch (error) {
           // An unreadable gateway fleet is transient; reconnecting avoids opening a stream without its deployments.
           if (error instanceof FleetControlError && error.status === 502) {
@@ -1689,6 +1697,12 @@ function repositoryHttp(
   }
 }
 
+/** Answer 503 with the redacted reason the deployment list or local peer could not be resolved. */
+function unavailable(response: ServerResponse, error: unknown): void {
+  response.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
+  response.end(redactSensitive(error instanceof Error ? error.message : String(error)))
+}
+
 function controlHttp(ctx: Context, stateDir: string, state: NativeControllerState, localNonce: string) {
   const fleet = new Fleet(stateDir)
   return async (request: IncomingMessage, response: ServerResponse, next: () => Promise<void>): Promise<void> => {
@@ -1699,16 +1713,6 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
     // The Desktop's own peer route reaches this profile's API; only this process knows the marker.
     if (request.headers[LOCAL_HEADER] === localNonce) {
       await next()
-      return
-    }
-    let targets: FleetNativeTarget[]
-    let fallback: FleetNativeTarget
-    try {
-      fallback = localTarget(ctx, stateDir)
-      targets = [fallback, ...await fleet.nativeTargets()]
-    } catch (error) {
-      response.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
-      response.end(redactSensitive(error instanceof Error ? error.message : String(error)))
       return
     }
     const source = new URL(request.url ?? '/', 'http://dsh.internal')
@@ -1735,6 +1739,13 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
       decoded = undefined
     }
     const envelope = clientEnvelope(decoded)
+    let fallback: FleetNativeTarget
+    try {
+      fallback = localTarget(ctx, stateDir)
+    } catch (error) {
+      unavailable(response, error)
+      return
+    }
     if (envelope === undefined) {
       const proxied = new URL(`/orchestrator/native${source.pathname}`, fallback.url)
       proxied.search = source.search
@@ -1749,6 +1760,25 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
       return
     }
 
+    // Only Session listing and search aggregate every deployment; other RPCs need the gateway only for its deployments.
+    let targets: FleetNativeTarget[]
+    try {
+      targets = [fallback, ...await fleet.nativeTargets()]
+    } catch (error) {
+      const listing = envelope.method === 'session/list' || envelope.method === 'session/search'
+      if (listing || !(error instanceof FleetControlError && error.status === 502)) {
+        unavailable(response, error)
+        return
+      }
+      try {
+        targets = [fallback, ...fleet.localNativeTargets()]
+        requestOwner(envelope.payload, targets, fallback)
+      } catch {
+        // The request names a gateway deployment (or fleet.json is invalid); report the gateway failure, not a bad id.
+        unavailable(response, error)
+        return
+      }
+    }
     const abort = abortOnDisconnect(response)
     try {
       const result = await aggregateRpc(targets, source.pathname, envelope, fallback, state, abort.signal)

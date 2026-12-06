@@ -1225,6 +1225,17 @@ export class Fleet {
   }
 
   /**
+   * Resolve only the `fleet.json` deployments, without reading the gateway fleet.
+   * @returns Local deployment peers.
+   * @throws FleetControlError with status 400 when `fleet.json` is invalid.
+   */
+  localNativeTargets(): FleetNativeTarget[] {
+    const loaded = loadRegistry(this.registryPath)
+    if (loaded.error) throw new FleetControlError(400, loaded.error)
+    return (loaded.value?.deployments ?? []).map(deployment => this.localManagementTarget(deployment))
+  }
+
+  /**
    * Resolve every validated deployment as an independently authenticated native peer.
    * Without a usable gateway sign-in only `fleet.json` deployments are returned.
    * @returns Local and gateway deployment peers.
@@ -1232,9 +1243,7 @@ export class Fleet {
    * deployments.
    */
   async nativeTargets(): Promise<FleetNativeTarget[]> {
-    const loaded = loadRegistry(this.registryPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    const local = (loaded.value?.deployments ?? []).map(deployment => this.localManagementTarget(deployment))
+    const local = this.localNativeTargets()
     const remote = await this.remoteTargets()
     const localIds = new Set(local.map(target => target.id))
     const session = loadGatewaySession(this.gatewaySessionPath)

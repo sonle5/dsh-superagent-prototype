@@ -2042,6 +2042,52 @@ it('reconnects instead of opening aggregate streams without gateway deployments 
   expect(await response.text()).toContain('Gateway fleet is unavailable')
 })
 
+it('keeps the Desktop profile API and its own Sessions working while the gateway fleet is unreadable', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-fleet-local-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({ version: 1, deployments: [] }))
+  const gateway = createServer((_request, response) => {
+    response.writeHead(503).end(JSON.stringify({ error: 'Gateway restarting' }))
+  })
+  cleanup.push(() => { gateway.close() })
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session',
+  }))
+  const seen: string[] = []
+  const controller = await controllerHarness(state, {
+    onHttp: envelope => {
+      seen.push(envelope.method)
+      return { ok: true, value: { local: true } }
+    },
+    onStream: (request, send, end) => {
+      seen.push(request.endpoint)
+      send({ history: 'local' })
+      end()
+    },
+  })
+
+  // Settings, files, and attachments are not RPC envelopes and reach the Desktop profile directly.
+  const settings = await fetch(`${controller}/api/settings`, { headers: { cookie: 'dsh-auth-test=local' } })
+  expect(settings.status).toBe(200)
+
+  // A Session RPC that names no deployment belongs to the Desktop profile.
+  expect(await nativeCall(controller, 'session/get', { args: [{ sessionId: 'local-session' }] })).toMatchObject({
+    type: 'server-response', result: { ok: true, value: { local: true } },
+  })
+
+  // A scoped stream for a Desktop profile Session opens instead of cycling the carrier.
+  const { socket, next } = await openMux(controller)
+  socket.send(JSON.stringify({
+    type: 'open',
+    streamId: 'history',
+    endpoint: 'session/follow',
+    payload: { args: [{ address: { kind: 'session', sessionId: 'local-session' }, assistantStream: true }] },
+  }))
+  expect(await next()).toMatchObject({ type: 'item', streamId: 'history', value: { history: 'local' } })
+  expect(seen.filter(Boolean)).toEqual(['session/get', 'session/follow'])
+})
+
 it('keeps Desktop Workspace, control, and event streams open when every deployment is offline', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-native-no-streams-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))
