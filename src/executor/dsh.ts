@@ -396,12 +396,14 @@ export class DshExecutor implements Executor {
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal,
+      { env, label: `the prepare command for ${directory}`, timeoutMs: PREPARE_TIMEOUT_MS })
       .catch(async (error: unknown) => {
         // Remove what a failed prepare command left so a later launch does not treat it as already prepared.
         const root = executionRoot(this.host.store.settings(), this.host.machine.stateDir)
         if (dirname(directory) === root) {
-          await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
+          await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime,
+            { label: `the removal of ${directory}` })
             .catch(() => { /* A failed removal leaves the directory, which `cleared` reports. */ })
         } else await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which `cleared` reports. */ })
         const cleared = !await stat(directory).then(() => true, () => false)
@@ -562,12 +564,14 @@ export class DshExecutor implements Executor {
       return
     }
     const unpushed = (await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], root,
-      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]))).trim()
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]),
+      { label: `the check of ${directory} for work no remote has`, timeoutMs: UNPUSHED_TIMEOUT_MS })).trim()
     if (unpushed) return keep(unpushed)
     // Callers chain this on the ticket's `stopping` entry, which a launch waits for, so checks and removals of one ticket run
     // one at a time and no worker of it runs meanwhile; a ticket that resumed during the check keeps its workspace.
     if (liveTicket(this.host.store.tickets.get(ticketId) ?? ticket)) return
-    await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
+    await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime,
+      { label: `the removal of ${directory}` })
     await unmarkReview(this.host.machine.stateDir, execution.name)
     if (!notify) this.host.store.atomic(() => { this.host.sessions.notify(...workspaceRemovedNotice(ticketId, directory)) })
   }
@@ -594,7 +598,8 @@ export class DshExecutor implements Executor {
     const directory = this.host.store.tickets.get(ticketId)?.execution?.directory
     if (!directory || !await exists(directory)) return undefined
     const out = await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], dirname(directory),
-      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]))
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]),
+      { label: `the check of ${directory} for work no remote has`, timeoutMs: UNPUSHED_TIMEOUT_MS })
       .catch((error: unknown) => `Could not check ${directory} for work no remote has: ${String(error)}`)
     return out.trim() ? `Work in ${directory} that no remote has:\n${capText(out.trim())}` : undefined
   }

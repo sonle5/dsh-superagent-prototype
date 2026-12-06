@@ -12,7 +12,8 @@ const TIMEOUT_MS = 90_000
  * Source channels and pollers inspect its code to distinguish deleted conversations from retryable failures.
  */
 export class CliError extends Error {
-  constructor(message: string, readonly code?: number, readonly exitCode?: number) { super(message) }
+  /** `signal` is the terminating signal when the process did not exit by itself, so a caller can tell a kill from an exit. */
+  constructor(message: string, readonly code?: number, readonly exitCode?: number, readonly signal?: NodeJS.Signals) { super(message) }
 }
 /** Extracts a sanitized error from a failed subprocess without echoing argv, which may contain message text. */
 export function commandError(error: unknown, program = 'command'): Error {

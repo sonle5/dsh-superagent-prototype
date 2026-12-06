@@ -468,6 +468,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/gh-permission-claim.spec.ts` | The Delivery requirements' second opinion on a failed `gh pr create`, replayed with a `gh` that fails as on deepseek-harness#223 and still opens the PR |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
+| `tests/unpushed-work.spec.ts` | The unpushed-work check on real repositories: a clean tree, a nested repository, uncommitted changes, a commit no remote holds, and a pushed commit the remote moved away from |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux`, `dsh` and management API processes |
 | `tests/control.spec.ts` | The control-only plugin entry and its independent controller state |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
