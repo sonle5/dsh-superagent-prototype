@@ -45,7 +45,8 @@ type RegisteredTool = { name: string; output: { render: (args: unknown, result: 
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
 let sections: Map<string, Section>
-type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
+type Guard = (execution: { name: string; arguments: unknown }) => string | undefined
+const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
@@ -773,7 +774,7 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: offline' })
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
   // A person may continue a failed worker in its Session; only an ended Ticket locks its tools.
-  expect(guards.get(`worker-${ticket.id}`)!()).toBeUndefined()
+  expect(guards.get(`worker-${ticket.id}`)!(bash('git status'))).toBeUndefined()
   const retried = await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(false)
@@ -1783,7 +1784,6 @@ it('fails a ticket at once on a worker error that is not passing, and relays it'
 })
 
 it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
-  const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
   const main = guards.get(runtime.masterId)!
   for (const command of ['sleep 60; echo done', 'cd x && sleep 5', 'gh pr checks 7 || sleep 30', 'echo a\nsleep 90', 'while true; do sleep 30; done',
     '(sleep 5)', '/bin/sleep 240', 'while sleep 30; do gh pr checks 7; done', 'if sleep 5; then gh pr view 7; fi', '{ sleep 60; }', '! sleep 5',
@@ -1846,11 +1846,24 @@ it('reads the main Session\'s preset from a registry with or without presetForSe
   expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
 })
 
+it('refuses git push in a review ticket\'s worker and leaves other tickets\' workers free to push', async () => {
+  const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
+  const { sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  const review = guards.get(sessionId)!
+  for (const command of ['git push origin HEAD:feature/x', 'cd repo && git -C ../x push', 'git -c push.default=current push', '/usr/bin/git push -f']) {
+    expect(review(bash(command))).toMatch(/^This ticket reviews a pull request/)
+    expect(review({ name: 'pwsh', arguments: { command } })).toMatch(/^This ticket reviews a pull request/)
+  }
+  for (const command of ['git status', 'git log --grep push', 'gh pr review 64 --request-changes -b "push the fix"', 'echo git-push']) expect(review(bash(command))).toBeUndefined()
+  const other = await acceptedTicket(feishu('2', '@bot 修另一个回归'))
+  expect(guards.get(other.sessionId)!(bash('git push origin HEAD'))).toBeUndefined()
+})
+
 it('refuses an ended ticket\'s worker its tools, and restricts the main Session to the tools it may use', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!()).toBeUndefined()
+  expect(guards.get(sessionId)!(bash('git status'))).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get(sessionId)!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
   expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
@@ -2067,9 +2080,9 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
   expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  expect(guards.get('child-1')!()).toBeUndefined()
+  expect(guards.get('child-1')!(bash('git status'))).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('child-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
   // Another Session's subagent is left as it is.
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
   const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
@@ -2090,7 +2103,7 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   }
   expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('grandchild-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {
