@@ -884,6 +884,69 @@ it('renews an expiring agent token with its stored refresh token and forgets ref
   expect(stored()).toEqual([])
 })
 
+it('keeps the grant of a reconnect that lands while a renewal is waiting for GitHub', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-agent-refresh-race-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const body = request.method === 'GET' && request.url === '/orchestrator/api/settings'
+        ? { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] }
+        : { saved: true, revision: 2, restarting: true }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20), people: [],
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent' },
+  }))
+  const agent = { login: 'widgets-agent', push: true }
+  const grant = (name: string) => ({ access_token: `${name}-agent-token-000000000`, expires_in: 600, refresh_token: `ghr_${name}-refresh` })
+  const github = gatewayFetch(true, 'member', {
+    'first-agent-token-000000000': agent, 'second-agent-token-000000000': agent,
+    'third-agent-token-000000000': agent, 'rotated-agent-token-000000000': agent,
+  }, [], { first: grant('first'), second: grant('second'), third: grant('third') }, { 'ghr_second-refresh': grant('rotated') })
+  // Each refresh exchange waits until the test releases it, as a slow GitHub answer would.
+  const pending: (() => void)[] = []
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === TOKEN_URL && String(init?.body).includes('refresh_token')) await new Promise<void>(release => { pending.push(release) })
+    return github(url, init)
+  })
+  const minute = 60_000
+  const gateway = await serveGateway(state, fetcher, 0, 10 * minute)
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+  const poll = (deviceCode: string) => gateway.call('POST', '/gateway/api/deployment/widgets/agent-session', { device_code: deviceCode }, { cookie })
+  const stored = () => JSON.parse(readFileSync(join(state, 'agent-tokens.json'), 'utf8')) as { refreshToken: string }[]
+  const credentialTokens = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials').map(request => request.githubToken)
+  const race = async (reconnect: string) => {
+    await vi.advanceTimersByTimeAsync(10 * minute)
+    await vi.waitFor(() => { expect(pending).toHaveLength(1) })
+    expect(await poll(reconnect)).toMatchObject({ status: 200 })
+    pending.shift()!()
+    await vi.waitFor(() => { expect(github.mock.calls.filter(([url]) => url === TOKEN_URL)).toHaveLength(reconnect === 'second' ? 3 : 5) })
+    await vi.advanceTimersByTimeAsync(0)
+  }
+
+  expect(await poll('first')).toMatchObject({ status: 200 })
+  // GitHub refuses the refresh token the renewal read, after a reconnect stored a new one.
+  await race('second')
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_second-refresh' }])
+  expect(credentialTokens().at(-1)).toBe('second-agent-token-000000000')
+  // GitHub renews the token the renewal read, after a reconnect stored a new one.
+  await race('third')
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_third-refresh' }])
+  expect(credentialTokens().at(-1)).toBe('third-agent-token-000000000')
+})
+
 it('restarts a deployment that waits for setup when a reconnected agent token leaves its settings unchanged', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-reconnect-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))

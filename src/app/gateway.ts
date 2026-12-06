@@ -324,21 +324,29 @@ function saveAgentTokens(stateDir: string, entries: AgentTokenEntry[]): void {
  * @param deploymentId Deployment the grant was saved into.
  * @param agentLogin Agent account the grant signs in to.
  * @param grant Token response from GitHub, or `undefined` for a token without refresh state.
+ * @param supersedes Refresh token the caller read before contacting GitHub. When given, the store changes only while the saved
+ * entry still holds that refresh token, so a renewal that finishes after a reconnect leaves the reconnect's grant in place.
+ * @returns `false` when `supersedes` no longer matches the saved entry and nothing was changed; otherwise `true`.
  */
 function storeAgentToken(
   stateDir: string, login: string, deploymentId: string, agentLogin: string, grant: z.infer<typeof DeviceTokenGrant> | undefined,
-): void {
+  supersedes?: string,
+): boolean {
   const entries = loadAgentTokens(stateDir)
-  const kept = entries.filter(entry => entry.login !== login || entry.agentLogin.toLowerCase() !== agentLogin.toLowerCase())
+  const owns = (entry: AgentTokenEntry): boolean =>
+    entry.login === login && entry.agentLogin.toLowerCase() === agentLogin.toLowerCase()
+  if (supersedes !== undefined && entries.find(owns)?.refreshToken !== supersedes) return false
+  const kept = entries.filter(entry => !owns(entry))
   if (grant?.refresh_token === undefined || grant.expires_in === undefined) {
     if (kept.length !== entries.length) saveAgentTokens(stateDir, kept)
-    return
+    return true
   }
   const now = Date.now()
   saveAgentTokens(stateDir, [...kept, {
     login, deploymentId, agentLogin, refreshToken: grant.refresh_token, expiresAt: now + grant.expires_in * 1000,
     ...grant.refresh_token_expires_in === undefined ? {} : { refreshExpiresAt: now + grant.refresh_token_expires_in * 1000 },
   }])
+  return true
 }
 
 function personDeployments(registry: RegistryConfig, login: string): DeploymentConfig[] {
@@ -618,7 +626,8 @@ async function saveAgentCredentials(
  * @param stateDir Gateway state directory that holds the registry and `agent-tokens.json`.
  * @param entry Refresh state to renew.
  * @throws GatewayError when GitHub refuses the refresh token, the deployment is gone, or saving the credentials fails. A refused
- * refresh token or a missing deployment also removes the refresh state, since only a reconnect can replace it.
+ * refresh token or a missing deployment also removes the refresh state, since only a reconnect can replace it. When a reconnect
+ * replaced `entry` while GitHub was answering, the reconnect's refresh state and token stay and the renewal changes nothing.
  */
 async function renewAgentToken(fetcher: FetchLike, stateDir: string, entry: AgentTokenEntry): Promise<void> {
   const registry = loadRegistry(stateDir)
@@ -628,14 +637,16 @@ async function renewAgentToken(fetcher: FetchLike, stateDir: string, entry: Agen
     body: JSON.stringify({ client_id: registry.githubClientId, grant_type: 'refresh_token', refresh_token: entry.refreshToken }),
   })
   if ('error' in token) {
-    if (token.error === 'bad_refresh_token') storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined)
+    if (token.error === 'bad_refresh_token') {
+      storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined, entry.refreshToken)
+    }
     throw new GatewayError(502, `GitHub refused the refresh token of ${entry.agentLogin}: ${token.error}`)
   }
   const githubToken = AgentToken.parse(token.access_token)
-  storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, token)
+  if (!storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, token, entry.refreshToken)) return
   const deployment = findDeployment(registry, entry.login, entry.deploymentId)
   if (deployment === undefined) {
-    storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined)
+    storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined, token.refresh_token)
     throw new GatewayError(404, `Deployment not found: ${entry.deploymentId}`)
   }
   await saveAgentCredentials(fetcher, registry, stateDir, entry.login, deployment, githubToken, false)
