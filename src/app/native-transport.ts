@@ -1760,7 +1760,8 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
       return
     }
 
-    // Only Session listing and search aggregate every deployment; other RPCs need the gateway only for its deployments.
+    // `session/list` and `session/search` aggregate every deployment; any other RPC needs the gateway fleet only when it
+    // names a gateway deployment.
     let targets: FleetNativeTarget[]
     try {
       targets = [fallback, ...await fleet.nativeTargets()]
@@ -1772,9 +1773,14 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
       }
       try {
         targets = [fallback, ...fleet.localNativeTargets()]
+      } catch (localError) {
+        unavailable(response, localError)
+        return
+      }
+      try {
         requestOwner(envelope.payload, targets, fallback)
       } catch {
-        // The request names a gateway deployment (or fleet.json is invalid); report the gateway failure, not a bad id.
+        // The request names a gateway deployment; report the gateway failure, not an unknown id.
         unavailable(response, error)
         return
       }
