@@ -775,6 +775,68 @@ it('names cluster contexts, renews at a third of the lifetime, and keeps secrets
   expect(result.kubeconfig['current-context']).toBe('a/other')
 })
 
+// A renew whose token is fresh only checks /readyz; the fake answers 200 once something listens on the port.
+const renewFixture = [
+  'import json, runpy, socket, sys, tempfile, threading',
+  'from datetime import datetime, timedelta, timezone',
+  'from pathlib import Path',
+  `module = runpy.run_path(${JSON.stringify(script)})['renew_cluster'].__globals__`,
+  'def readyz(settings, method, path, token, body=None):',
+  '    try:',
+  "        socket.create_connection(('127.0.0.1', settings['port']), timeout=1).close()",
+  '    except OSError:',
+  '        return None, None',
+  '    return 200, None',
+  "module['cluster_call'] = readyz",
+  'now = datetime.now(timezone.utc)',
+  'directory = Path(tempfile.mkdtemp())',
+  "(directory / 'agent-token').write_text('agent-token-fixture')",
+  'probe = socket.create_server(("127.0.0.1", 0))',
+  'port = probe.getsockname()[1]',
+  'probe.close()',
+  "settings = {'name': 'a', 'namespace': 'supercompiler', 'port': port, 'issuedAt': module['auth_time_text'](now),",
+  "            'expiresAt': module['auth_time_text'](now + timedelta(hours=23))}",
+  "(directory / 'cluster.json').write_text(json.dumps(settings))",
+]
+
+it('renews a cluster whose tunnel port opens shortly after the renew starts as connected', () => {
+  const output = execFileSync('python3', ['-c', [
+    ...renewFixture,
+    'listeners = []',
+    "threading.Timer(0.7, lambda: listeners.append(socket.create_server(('127.0.0.1', port)))).start()",
+    "settings, renewed = module['renew_cluster'](directory, False, now)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "sys.stdout.write(json.dumps([settings['state'], recorded['state'], renewed]))",
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual(['connected', 'connected', false])
+})
+
+it('still records tunnel-down when the tunnel port never opens within the bounded wait', () => {
+  const output = execFileSync('python3', ['-c', [
+    ...renewFixture,
+    'waits = []',
+    "module['wait_for_port'] = lambda port, seconds: waits.append([port, seconds]) or False",
+    "settings, renewed = module['renew_cluster'](directory, True, now)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "sys.stdout.write(json.dumps({'state': recorded['state'], 'renewed': renewed, 'waits': waits, 'port': port}))",
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as { state: string; renewed: boolean; waits: number[][]; port: number }
+  expect(result).toMatchObject({ state: 'tunnel-down', renewed: false, waits: [[result.port, 20]] })
+})
+
+it('orders the renew service after the person\'s cluster tunnel units', () => {
+  const unit = execFileSync('python3', ['-c', [
+    'import runpy, sys',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    "sys.stdout.write(module['cluster_renew_unit_content']('/opt/dsh-superagent', '/var/lib/renew.json',",
+    "    ['dsh-superagent-person-alice-cluster-a.service', 'dsh-superagent-person-alice-cluster-b.service']))",
+  ].join('\n')], { encoding: 'utf8' })
+  const tunnels = 'dsh-superagent-person-alice-cluster-a.service dsh-superagent-person-alice-cluster-b.service'
+  expect(unit).toContain(`After=network-online.target ${tunnels}\n`)
+  expect(unit).toContain(`Wants=${tunnels}\n`)
+  expect(unit).toContain('StandardInput=file:/var/lib/renew.json\n')
+})
+
 it('defaults the TLS server name to the API host', () => {
   const output = execFileSync('python3', ['-c', [
     'import json, runpy, sys',

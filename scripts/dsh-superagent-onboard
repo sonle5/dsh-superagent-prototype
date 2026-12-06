@@ -76,6 +76,7 @@ HOST_KEY_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 DEFAULT_NAMESPACE = "supercompiler"
 AGENT_SERVICE_ACCOUNT = "nexus-compiler-agent"
 AGENT_TOKEN_SECONDS = 86400
+CLUSTER_TUNNEL_WAIT_SECONDS = 20
 CLUSTER_STATES = {"connected", "tunnel-down", "auth-failed", "minter-expired"}
 
 
@@ -1415,10 +1416,12 @@ def cluster_tunnel_unit_content(user, key_dir, port, route):
     return hardened_proxy_unit(user, f"Cluster API tunnel for {user}", "", ssh, key_dir, restart="always")
 
 
-def cluster_renew_unit_content(checkout, request_path):
+def cluster_renew_unit_content(checkout, request_path, tunnel_units):
+    tunnels = " ".join(tunnel_units)
     return f"""[Unit]
 Description=DeepSeek Harness Superagent cluster token renewal
-After=network-online.target
+After=network-online.target {tunnels}
+Wants={tunnels}
 
 [Service]
 Type=oneshot
@@ -1604,7 +1607,10 @@ def renew_cluster(directory, force, now):
     expires = parse_auth_time(settings.get("expiresAt"))
     renewed = False
     state = None
-    if force or issued is None or expires is None or not (directory / "agent-token").exists() \
+    # The tunnel unit may have started in the same second (a redeploy restarts both): give its port time to open.
+    if not wait_for_port(settings["port"], CLUSTER_TUNNEL_WAIT_SECONDS):
+        state = "tunnel-down"
+    elif force or issued is None or expires is None or not (directory / "agent-token").exists() \
             or needs_renewal(issued, expires, now):
         state = mint_agent_token(directory, settings, now)
         renewed = state is None
@@ -1768,14 +1774,15 @@ def cluster_connect(request, dry):
         write(request_path, json.dumps({"operation": "cluster", "action": "renew", "login": login,
                                         **{key: request[key] for key in
                                            ("gatewayUser", "gatewayGroup", "checkout", "baseDir")}}))
-        write(Path("/etc/systemd/system") / renew_service, cluster_renew_unit_content(checkout, request_path),
-              mode=0o644)
+        tunnel_units = [cluster_unit(login, entry["name"]) for _directory, entry in cluster_entries(login, base)]
+        write(Path("/etc/systemd/system") / renew_service,
+              cluster_renew_unit_content(checkout, request_path, tunnel_units), mode=0o644)
         write(Path("/etc/systemd/system") / renew_timer, cluster_renew_timer_content(renew_service), mode=0o644)
         run_checked(["systemctl", "daemon-reload"])
         run_checked(["systemctl", "enable", unit])
         run_checked(["systemctl", "restart", unit])
         run_checked(["systemctl", "enable", "--now", renew_timer])
-        if wait_for_port(settings["port"], 20):
+        if wait_for_port(settings["port"], CLUSTER_TUNNEL_WAIT_SECONDS):
             renew_cluster(directory, True, datetime.now(timezone.utc))
         entries = write_cluster_views(login, base)
     entry = next(item for item in entries if item["name"] == name)
