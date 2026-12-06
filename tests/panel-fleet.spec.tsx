@@ -57,6 +57,16 @@ it('renders the fleet in English', async () => {
   expect(all('.dt-fleet-grid .dt-tag').map(tag => tag.textContent)).toEqual(['Ready', 'Stopped'])
 })
 
+it('names the repository under a card title only when the title does not already show it', async () => {
+  server.fleet.deployments[1]!.name = 'onenexus-team/sglang · sglang'
+  await mount(en)
+  await click(tab(en['tab.fleet']))
+  expect(all('.dt-fleet-grid .dt-card-head .dt-row-meta').map(meta => meta.textContent)).toEqual([
+    'Profile superagent-inference-support-loop',
+    'onenexus-team/sglangProfile superagent-sglang',
+  ])
+})
+
 it('signs in to a gateway address typed into Fleet when none is configured', async () => {
   await mount(en)
   await click(tab(en['tab.fleet']))

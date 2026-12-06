@@ -6,13 +6,14 @@ import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
 import { jobRegistry } from './helpers/host.ts'
 
 /** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
-function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildren: () => Promise<void> = async () => {}) {
+function setup(waitForTreeWork: (agent: Agent) => Promise<boolean>) {
   const jobs = jobRegistry()
   const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
     Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
-  const subagents = { waitForChildren: vi.fn(waitForChildren), listChildren: async () => [{ id: 'child-1' }], drainChildren: vi.fn(drainChildren) }
+  const child = { id: 'child-1', status: 'running' }
+  const subagents = { waitForTreeWork: vi.fn(waitForTreeWork), listDescendants: async () => [{ id: 'child-1' }], interrupt: vi.fn() }
   const services: Record<string, unknown> = { jobs: jobs.service, subagents }
-  const ctx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
+  const ctx = { get: (name: string) => services[name], agents: { get: (id: string) => id === 'child-1' ? child : agent } } as unknown as Context
   return { ctx, agent, jobs, subagents }
 }
 
@@ -59,11 +60,11 @@ it('joins a worker\'s subagents once for the looks that wait on them, as DSH can
     stop.abort()
     expect(await quiet).toBe(false)
   }
-  expect(subagents.waitForChildren).toHaveBeenCalledTimes(1)
+  expect(subagents.waitForTreeWork).toHaveBeenCalledTimes(1)
 })
 
-it('gives up a release of subagents that does not end within 10 seconds, and cancels the turn their ends woke', async () => {
-  const { ctx, agent } = setup(async () => false, () => new Promise(() => {}))
+it('gives up a stop of subagents whose work does not end within 10 seconds, and cancels the turn their ends woke', async () => {
+  const { ctx, agent, subagents } = setup(() => new Promise(() => {}))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     let stopped = false
@@ -73,5 +74,22 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await vi.advanceTimersByTimeAsync(1)
     await stopping
   } finally { vi.useRealTimers() }
+  expect(subagents.interrupt).toHaveBeenCalledWith('child-1', { kind: 'ancestor', agent })
+  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('interrupts every subagent that runs when one interrupt fails, and still cancels the turn their ends woke', async () => {
+  const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
+    Agent & { cancel: ReturnType<typeof vi.fn> }
+  const children = new Map([['child-1', { id: 'child-1', status: 'running' }], ['child-2', { id: 'child-2', status: 'running' }]])
+  const subagents = {
+    listDescendants: vi.fn(async () => [...children.keys()].map(id => ({ id }))),
+    interrupt: vi.fn(() => { if (children.has('child-1')) throw new Error('UNAUTHORIZED') }),
+    waitForTreeWork: vi.fn(async () => false),
+  }
+  const ctx = { get: () => subagents, agents: { get: (id: 'child-1' | 'child-2') => children.get(id) ?? agent } } as unknown as Context
+  await expect(stopSubagents(ctx, agent)).rejects.toThrow('Interrupting the subagents of worker-t1 failed')
+  expect(subagents.interrupt).toHaveBeenCalledTimes(2)
+  expect(subagents.interrupt).toHaveBeenCalledWith('child-2', { kind: 'ancestor', agent })
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })

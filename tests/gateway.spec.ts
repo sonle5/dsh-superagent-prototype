@@ -30,7 +30,8 @@ Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }
 }
 
-type AgentAccount = { login: string; push: boolean; invitation?: string }
+/** `repositories`, when set, limits push access to those `owner/name` repositories, as a fine-grained PAT does. */
+type AgentAccount = { login: string; push: boolean; invitation?: string; repositories?: string[] }
 
 /** Fake GitHub; `deviceTokens` maps a device code to its token response, and accepting an invitation grants push. */
 function gatewayFetch(member = true, login = 'member', agents: Record<string, AgentAccount> = {},
@@ -48,7 +49,8 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
       return new Response(null, { status: 204 })
     }
     if (agent && url.startsWith('https://api.github.com/repos/')) {
-      return agent.push ? Response.json({ permissions: { push: true } }) : Response.json({ message: 'Not Found' }, { status: 404 })
+      const repository = url.slice('https://api.github.com/repos/'.length)
+      return agent.push && (agent.repositories?.includes(repository) ?? true) ? Response.json({ permissions: { push: true } }) : Response.json({ message: 'Not Found' }, { status: 404 })
     }
     if (url.startsWith('https://api.github.com/repos/')) {
       return Response.json({ permissions: { push: pushable.includes(url.slice('https://api.github.com/repos/'.length)) } })
@@ -71,8 +73,12 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
     webServer: {
       protocol: 'http:' as const,
       register: (route: { handler: typeof handler }) => { handler = route.handler; return () => { handler = undefined } },
-      registerUpgrade: (route: { path: string; handler: UpgradeHandler }) => {
-        upgrades.set(route.path, route.handler)
+      registerUpgrade: (route: { path: string; auth?: () => string; handler: UpgradeHandler }) => {
+        // DSH answers 401 before the handler unless the route declares anonymous access.
+        const anonymous = route.auth?.() === 'anonymous'
+        upgrades.set(route.path, anonymous ? route.handler : async (_request, socket) => {
+          socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        })
         return () => upgrades.delete(route.path)
       },
     },
@@ -120,7 +126,8 @@ function onboardingRegistry(stateDir: string, helper: string, legacyUrl: string)
   }))
 }
 
-function onboardingHelper(state: string, deploymentUrl: string): string {
+/** `urls`, when set, gives the URL of a deployment id other than `widgets`. */
+function onboardingHelper(state: string, deploymentUrl: string, urls: Record<string, string> = {}): string {
   const path = join(state, 'onboard')
   const requestsPath = join(state, 'onboard-requests')
   writeFileSync(path, `#!/usr/bin/env python3
@@ -136,8 +143,8 @@ if request['operation'] == 'person':
 elif request['operation'] == 'deployment':
     deployment_id = request['id'] if request['id'].startswith('widgets') else 'widgets'
     print(json.dumps({
-        'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': 'example-org/widgets',
-        'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts'])),
+        'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': request['repository'],
+        'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else ${JSON.stringify(urls)}.get(deployment_id, 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts']))),
         'stateDir': '/var/lib/dsh-superagent/people/member/deployments/' + deployment_id,
         'workspace': '/var/lib/dsh-superagent/people/member/worktrees/' + deployment_id,
         'tokenDir': ${JSON.stringify(join(state, 'gateway-tokens'))},
@@ -876,4 +883,66 @@ it('lets one person run several deployments on a repository, each with its own a
   expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')).people[0].deployments
     .map((deployment: { id: string; agentLogin?: string }) => [deployment.id, deployment.agentLogin]))
     .toEqual([['widgets', 'reviewer-agent'], ['widgets-compiler', 'compiler-agent']])
+})
+
+it('writes a reconnected agent token for every deployment of that agent the token can push to', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-shared-agent-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const ids = ['widgets', 'widgets-gears', 'widgets-compiler', 'widgets-unconnected']
+  const checks: string[] = []
+  const urls: Record<string, string> = {}
+  for (const id of ids) {
+    urls[id] = (await listen((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        const reply = (body: object) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+        if (request.method === 'GET' && request.url === '/orchestrator/api/settings') {
+          reply({ sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] })
+        } else if (request.method === 'PUT' && request.url === '/orchestrator/api/settings/source:github') {
+          reply({ saved: true, revision: 1, restarting: false })
+        } else if (request.method === 'POST' && request.url === '/orchestrator/api/setup/check') {
+          checks.push(id)
+          reply({ restarting: true })
+        } else response.writeHead(404).end()
+      })
+    })).url
+  }
+  const helper = onboardingHelper(state, urls.widgets!, urls)
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch(true, 'member', {
+    'superagent-token-old-0000': { login: 'superagent', push: true },
+    'superagent-token-new-0000': { login: 'superagent', push: true },
+    'superagent-token-scoped-0': { login: 'superagent', push: true, repositories: ['example-org/widgets'] },
+    'compiler-agent-token-0000': { login: 'compiler-agent', push: true },
+  }))
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  for (const [id, repository] of [['widgets', 'example-org/widgets'], ['widgets-gears', 'example-org/gears'],
+    ['widgets-compiler', 'example-org/widgets'], ['widgets-unconnected', 'example-org/sprockets']]) {
+    await gateway.call('POST', '/gateway/api/deployment', { id, repository }, { cookie })
+  }
+  const save = (id: string, githubToken: string) => gateway.call('POST', `/gateway/api/deployment/${id}/credentials`,
+    { githubToken }, { cookie })
+  await save('widgets', 'superagent-token-old-0000')
+  await save('widgets-gears', 'superagent-token-old-0000')
+  await save('widgets-compiler', 'compiler-agent-token-0000')
+  const credentialWrites = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; id?: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials')
+    .map(request => [request.id, request.githubToken])
+  const before = credentialWrites().length
+  checks.length = 0
+
+  await save('widgets', 'superagent-token-new-0000')
+  expect(credentialWrites().slice(before)).toEqual([
+    ['widgets', 'superagent-token-new-0000'], ['widgets-gears', 'superagent-token-new-0000']])
+  // A sibling waiting for setup restarts too, since its GitHub Source did not change.
+  expect(checks).toEqual(['widgets-gears', 'widgets'])
+
+  const scoped = credentialWrites().length
+  await save('widgets', 'superagent-token-scoped-0')
+  expect(credentialWrites().slice(scoped)).toEqual([['widgets', 'superagent-token-scoped-0']])
 })

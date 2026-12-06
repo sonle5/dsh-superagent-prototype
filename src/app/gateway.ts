@@ -364,6 +364,12 @@ function setSession(res: ServerResponse, stateDir: string, login: string, secure
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
+type GatewayRoute = {
+  readonly kind: 'prefix'
+  readonly path: string
+  readonly auth: () => 'anonymous'
+  readonly handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+}
 const ONBOARDING_TIMEOUT_MS = 180_000
 
 async function runOnboarding(
@@ -443,13 +449,25 @@ async function verifyAgentAccount(
     throw new GatewayError(400, `${agent} is already the agent of deployment ${shared.id} on ${deployment.repository}; use a separate agent GitHub account`)
   }
   if (acceptInvitation) await acceptRepositoryInvitation(fetcher, deployment.repository, token)
-  const repository = await fetcher(`https://api.github.com/repos/${deployment.repository}`, { headers })
-  const access = repository.ok ? RepositoryPermissions.safeParse(await repository.json().catch(() => undefined)) : undefined
-  if (access?.success !== true || access.data.permissions?.push !== true) {
-    if (!repository.ok) await repository.body?.cancel()
+  if (!await canPush(fetcher, deployment.repository, token)) {
     throw new GatewayError(400, `${agent} cannot push to ${deployment.repository}; invite ${agent} as a collaborator with write access and accept the invitation as ${agent}`)
   }
   return agent
+}
+
+/**
+ * Report whether a GitHub token can push to a repository.
+ * @param fetcher GitHub HTTP client.
+ * @param repository `owner/name` of the repository.
+ * @param token GitHub token; it is sent only to GitHub.
+ * @returns Whether GitHub reports push permission for the token on `repository`.
+ */
+async function canPush(fetcher: FetchLike, repository: string, token: string): Promise<boolean> {
+  const headers = { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` }
+  const response = await fetcher(`https://api.github.com/repos/${repository}`, { headers })
+  const access = response.ok ? RepositoryPermissions.safeParse(await response.json().catch(() => undefined)) : undefined
+  if (!response.ok) await response.body?.cancel()
+  return access?.success === true && access.data.permissions?.push === true
 }
 
 /**
@@ -470,6 +488,8 @@ async function acceptRepositoryInvitation(fetcher: FetchLike, repository: string
 
 /**
  * Verify an agent GitHub token, write it into the deployment's gh wrapper, and point the deployment's GitHub Source at it.
+ * The token also replaces the wrapper token of the person's other deployments of the same agent account whose repository it
+ * can push to, so each agent account keeps one token.
  * @param fetcher GitHub HTTP client.
  * @param registry Gateway registry; `deployment.agentLogin` is saved into it.
  * @param stateDir Gateway state directory that holds the registry.
@@ -491,6 +511,20 @@ async function saveAgentCredentials(
   }))
   if (created.id !== deployment.id) {
     throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+  }
+  // GitHub revokes the oldest OAuth tokens of an account past its per-app limit, so each agent account keeps one token.
+  // The person's other deployments of this agent read the rewritten wrapper on their next gh call, and one waiting for setup
+  // restarts through its setup check; a deployment whose repository the token cannot push to, such as one outside a
+  // fine-grained PAT's repositories, keeps its own token.
+  for (const sibling of personDeployments(registry, login)) {
+    if (sibling.id === deployment.id || sibling.agentLogin?.toLowerCase() !== agentLogin.toLowerCase()) continue
+    if (!await canPush(fetcher, sibling.repository, token)) continue
+    const shared = OnboardingCredentials.parse(await runOnboarding(registry.onboarding, {
+      operation: 'credentials', login, id: sibling.id, githubToken: token,
+      ...registry.onboarding,
+    }))
+    if (shared.id !== sibling.id) throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+    await checkSetup(sibling)
   }
   deployment.agentLogin = agentLogin
   saveRegistry(stateDir, registry)
@@ -867,15 +901,20 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const nativeRoutes: NativeRoute[] = []
   const registerNativeRoute = (deployment: DeploymentConfig): void => {
     const route = proxyNativeMux(ctx, stateDir, deployment)
-    nativeRoutes.push({
-      dispose: ctx.webServer.registerUpgrade({ path: `/gateway/native/${deployment.id}/remote.mux`, handler: route.handler }),
-      close: route.close,
-    })
+    // DSH upgrade routes require DSH authentication by default; the handler authenticates the gateway session itself.
+    const upgrade: Omit<GatewayRoute, 'kind' | 'handler'> & { readonly handler: typeof route.handler } = {
+      path: `/gateway/native/${deployment.id}/remote.mux`,
+      auth: () => 'anonymous',
+      handler: route.handler,
+    }
+    nativeRoutes.push({ dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
   }
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()
   const pendingClaude = new Map<string, { login: string; state: string; url: string; expiresAt: number }>()
-  const disposeHttp = ctx.webServer.register({ kind: 'prefix', path: '/gateway', handler: async (req, res) => {
+  // Sign-in and Fleet requests reach the gateway without a DSH session; the handler checks the origin and the registry itself.
+  // DSH hosts that predate route `auth` ignore the field, so the route is typed here.
+  const gatewayRoute: GatewayRoute = { kind: 'prefix', path: '/gateway', auth: () => 'anonymous', handler: async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://dsh.internal')
     try {
       const registry = loadRegistry(stateDir)
@@ -1298,7 +1337,8 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       const status = error instanceof z.ZodError ? 400 : error instanceof GatewayError ? error.status : 500
       json(res, status, { error: status === 500 ? 'Gateway request failed' : error instanceof Error ? error.message : String(error) })
     }
-  } })
+  } }
+  const disposeHttp = ctx.webServer.register(gatewayRoute)
   let registry: RegistryConfig | undefined
   try { registry = loadRegistry(stateDir) } catch { /* The HTTP route reports the invalid registry. */ }
   for (const deployment of registry === undefined ? [] : allDeployments(registry)) registerNativeRoute(deployment)

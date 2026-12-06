@@ -16,7 +16,7 @@ import { Later, type Effects, type ResultSettlement } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
-import { briefFailure, resultRelay, unpushedWorkNotice } from '../app/notices.ts'
+import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
@@ -32,6 +32,8 @@ const exists = (path: string): Promise<boolean> => stat(path).then(() => true, (
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
+/** How often the workspaces that ended tickets kept are checked again. */
+const SWEEP_MS = 10 * 60_000
 /** Removes the workspace `$1` and, when it is a linked git worktree, prunes its record from the repository it belongs to. */
 const REMOVE_WORKSPACE = 'common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=; rm -rf -- "$1" && '
   + 'if [ -n "$common" ] && [ -d "$common" ]; then git --git-dir="$common" worktree prune; fi'
@@ -355,6 +357,8 @@ export class DshExecutor implements Executor {
   private readonly held = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** Whether the sweep of kept workspaces runs, which the first `resume()` starts. */
+  private sweeping = false
   /**
    * Assignment IDs whose worker turn is held for a model provider cooldown, mapped to the waiting worker's request ID, which
    * the in-place retry ends. The watchdog counts no such wait, and the wait ends with the Assignment's stop. A hold lives in
@@ -540,31 +544,48 @@ export class DshExecutor implements Executor {
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
    * Keeps the workspace of a ticket that resumed meanwhile, and a directory outside the execution root that no longer exists.
-   * @throws Error naming the directory and the execution root for an existing directory outside the root, such as one from
-   *   before it existed or under a previous root, which stays for a person to remove; it surfaces in the `worker` health entry.
-   * @throws Error naming the directory and listing its work for a directory whose git repositories, its own or nested, hold
-   *   uncommitted changes or commits that no ref of their remotes holds; the workspace stays so the work is not lost, the error
-   *   surfaces in the `worker` health entry, and a durable notice per ticket tells the main Session.
+   * Keeps a workspace on purpose, without failing, when it is an existing directory outside the root (such as one from before
+   * the root existed or under a previous root), or when its git repositories, its own or nested, hold uncommitted changes,
+   * untracked files or commits that no ref of their remotes holds. With `notify`, a durable notice per ticket names the kept
+   * workspace to the main Session; the sweep re-checks without it, and its removal of a kept workspace tells the main Session.
    * @throws CliError with the command's output when the check or the removal fails; the workspace stays when the check fails.
    */
-  private async removeWorkspace(ticketId: string): Promise<void> {
+  private async removeWorkspace(ticketId: string, notify = true): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
     const directory = ticket?.execution?.directory
     const root = this.root()
     if (!ticket || liveTicket(ticket) || !directory) return
+    const keep = (work: string): void => {
+      if (notify) this.host.store.atomic(() => { this.host.sessions.notify(...unpushedWorkNotice(ticketId, directory, capText(work))) })
+    }
     if (dirname(directory) !== root) {
-      if (await exists(directory)) throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it is outside the execution root ${root}`)
+      if (await exists(directory)) keep(`It is outside the execution root ${root}.`)
       return
     }
     const unpushed = (await runAsWorker(this.host.context.subprocess, ['sh', '-c', UNPUSHED_WORK, 'sh', directory], root,
       AbortSignal.any([this.host.lifetime, AbortSignal.timeout(UNPUSHED_TIMEOUT_MS)]),
       { label: `the check of ${directory} for work no remote has`, timeoutMs: UNPUSHED_TIMEOUT_MS })).trim()
-    if (unpushed) {
-      this.host.store.atomic(() => { this.host.sessions.notify(...unpushedWorkNotice(ticketId, directory, capText(unpushed))) })
-      throw new Error(`Kept the workspace ${directory} of ended ticket ${ticketId}: it holds work no remote has:\n${unpushed}`)
-    }
+    if (unpushed) return keep(unpushed)
+    // Callers chain this on the ticket's `stopping` entry, which a launch waits for, so checks and removals of one ticket run
+    // one at a time and no worker of it runs meanwhile; a ticket that resumed during the check keeps its workspace.
+    if (liveTicket(this.host.store.tickets.get(ticketId) ?? ticket)) return
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime,
       { label: `the removal of ${directory}` })
+    if (!notify) this.host.store.atomic(() => { this.host.sessions.notify(...workspaceRemovedNotice(ticketId, directory)) })
+  }
+  /**
+   * Re-checks the workspaces that ended tickets left on disk, after any stop of their background work, and removes those that
+   * hold nothing a remote lacks any more; runs again every `SWEEP_MS` until `dispose()`.
+   */
+  private sweep(): void {
+    for (const ticket of this.host.store.tickets.list()) {
+      const directory = ticket.execution?.directory
+      if (liveTicket(ticket) || !directory) continue
+      void exists(directory).then(found => {
+        if (found) this.track(ticket.id, (this.stopping.get(ticket.id) ?? Promise.resolve()).then(() => this.removeWorkspace(ticket.id, false)))
+      })
+    }
+    this.after(SWEEP_MS, () => this.sweep())
   }
   /**
    * The work in a failing ticket's workspace that no remote has, as `UNPUSHED_WORK` prints it with the branch and HEAD of each
@@ -856,6 +877,7 @@ export class DshExecutor implements Executor {
       }
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
+    if (!this.sweeping) { this.sweeping = true; this.sweep() }
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
   private background(work: Promise<void>): Promise<void> {

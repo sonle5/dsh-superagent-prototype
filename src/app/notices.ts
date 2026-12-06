@@ -84,6 +84,12 @@ export const unpushedWorkNotice = (ticketId: string, directory: string, work: st
     note: 'The workspace stays until a person pushes or discards this work and removes it.' },
   `The workspace of ticket ${ticketId} holds work no remote has: ${directory}`]
 
+/** Builds a notice that the kept workspace `directory` of ticket `ticketId` was removed; it replaces an unsent kept-workspace notice. */
+export const workspaceRemovedNotice = (ticketId: string, directory: string): Notice =>
+  [`workspace:${ticketId}`, { workspace_removed: { ticket_id: ticketId, directory },
+    note: 'A check found nothing in it that its remotes lack any more, so the kept workspace is gone.' },
+  `The kept workspace of ticket ${ticketId} was removed: ${directory}`]
+
 /** Steering relay payload for the main Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
 export interface Relay { id: string; text: string; result?: ResultSettlement }
 /** What a follow-up asks of the main Session: nothing but a stop the person asks for, since its ticket's worker decides it. */

@@ -126,13 +126,14 @@ function DeploymentCard({ deployment, run, busy }: { deployment: Deployment; run
   busy: boolean }) {
   const { t, navigate, selectDeployment } = usePanel()
   const health = deployment.health.filter(item => item.state !== 'ready')
+  const location = deployment.repository || deployment.stateDir
   return <article className="dt-card dt-fleet-card" data-status={deployment.status}>
     <div className="dt-card-head">
       <Dot state={dot(deployment.status)} label={t(`fleetStatus.${deployment.status}`)} />
       <div className="dt-row-main">
         <div className="dt-row-title"><span className="dt-card-title">{deployment.name}</span></div>
         <div className="dt-row-meta">
-          <span className="dt-mono">{deployment.repository || deployment.stateDir}</span>
+          {location !== deployment.name && <span className="dt-mono">{location}</span>}
           <span>{t('fleetProfile')} {deployment.profile}</span>
         </div>
       </div>
