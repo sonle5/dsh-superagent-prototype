@@ -16,10 +16,31 @@ const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 const SHIM_GUARD = 'DSH_SUPERAGENT_IN_SHIM'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
-/** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
+/** Commands workers need, which `blockedCommands` cannot block: each has its own shim. */
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
+/** Directory of the review tickets' markers: one file per ticket, named by its worktree, holding its directory's physical path. */
+export const reviewTickets = (stateDir: string): string => join(stateDir, 'review-tickets')
+
+/**
+ * Records a review ticket's directory, so the `git` shim refuses `git push` in it and below it.
+ * @param stateDir - The state directory.
+ * @param name - The ticket's worktree name, which names the marker file.
+ * @param directory - The ticket's existing directory, recorded by its physical path.
+ */
+export async function markReview(stateDir: string, name: string, directory: string): Promise<void> {
+  await mkdir(reviewTickets(stateDir), { recursive: true })
+  await writeFile(join(reviewTickets(stateDir), name), realpathSync(directory))
+}
+
+/** Removes a ticket's review marker, if it has one. */
+export async function unmarkReview(stateDir: string, name: string): Promise<void> {
+  await unlink(join(reviewTickets(stateDir), name)).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+}
+/** What a review ticket's worker is told when its command would push: the review is its only deliverable. */
+export const NO_PUSH = 'This ticket reviews a pull request; its deliverable is the review, so it pushes no commits. '
+  + 'Submit the changes you want with `gh pr review --request-changes` and leave the commits to the author.'
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
 export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
@@ -174,59 +195,193 @@ const markWrites = [
 ].join('\n')
 
 /**
- * Shell lines that refuse `gh pr review --approve` (or `-a`) when the agent account authored or committed the pull
- * request's head commit, or when a head-commit check run or commit status other than a review gate failed or still runs,
- * read with the agent's CLI, so a reviewer cannot approve its own commit or a head whose checks are not green.
- * Review gates are exempt because they wait for this approval. The command also stops when the head commit or its checks
- * cannot be read. A login GitHub could not link to the commit reads as `null` and matches no account, so such a head is not refused.
+ * Shell lines that guard each pull request review a worker submits, whether through `gh pr review` with `--approve`,
+ * `--request-changes` or `--comment` (or `-a`, `-r`, `-c`), or by posting to `repos/<owner>/<repo>/pulls/<number>/reviews`
+ * through `gh api` with an `event` field or an `--input` file whose `event` is set. They read with the agent's CLI and refuse:
+ * - an approval when the agent account authored or committed the reviewed commit, or when a check run or commit status on
+ *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval. A login
+ *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
+ * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
+ *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
+ *   state, such as requesting changes after a check failed on an approved commit, is let through, since GitHub cannot change
+ *   the state of a submitted review. Dismissed and pending reviews do not count.
+ * The reviewed commit is the API request's `commit_id`, or the pull request's head. The command stops when the pull request,
+ * the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
+ * a present `commit_id`, empty included, is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
+ * for an `--input` file.
  *
  * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
- * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let an
- * approval written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or
- * body that happens to read `pr` or `review` cannot pose as the subcommand.
+ * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let a review
+ * written that way reach the CLI unguarded. Words are read the way `gh` parses them: bundled short flags one letter at a
+ * time (`-ab`, `-ifevent=APPROVE`), a flag's value skipped with it, so a repo or body that happens to read `pr` or `review`
+ * cannot pose as the subcommand, and every word after `--` as positional.
  * @param github - The agent's CLI and login.
  * @param gates - Names of the check runs and commit statuses that wait for review approval.
  * @returns The shell lines.
  */
-function refuseOwnApproval(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
+function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
+  const cli = shellQuote(github.cli)
+  const reviewsOf = `.[] | select((.user.login | ascii_downcase) == ${JSON.stringify(github.login.toLowerCase())}) | .commit_id + " " + (.state | ascii_upcase) + " " + (.id | tostring)`
   return [
-    // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
-    // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
+    // `each` hands its visitor one word at a time and splits bundled short flags the way `gh` does: `-ab` is `-a -b`, and
+    // once a letter makes the visitor wait for a value (`pending`), the rest of the word is that value (`-bLGTM`). A value
+    // and every word after `--` reach the visitor whole. Non-flag words are counted, not joined, so a value containing a
     // space cannot shift the positions.
-    'approving=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
-    'for arg in "$@"; do',
-    '  if [ -n "$take" ]; then',
-    '    take=',
-    '    if [ -n "$takerepo" ]; then repo=$arg; takerepo=; fi',
-    '    continue',
+    'each() {',
+    '  visit=$1; shift',
+    '  for arg in "$@"; do',
+    '    if [ -n "$pending" ] || [ -n "$ended" ]; then "$visit" "$arg"; continue; fi',
+    '    case "$arg" in',
+    '      --) ended=1;;',
+    "      --*|-|''|[!-]*) \"$visit\" \"$arg\";;",
+    '      *) word=${arg#-}',
+    '        while [ -n "$word" ]; do',
+    '          "$visit" "-${word%"${word#?}"}"; word=${word#?}',
+    '          if [ -n "$pending" ] && [ -n "$word" ]; then "$visit" "$word"; word=; fi',
+    '        done;;',
+    '    esac',
+    '  done',
+    '}',
+    'event=; pending=; ended=; takerepo=; repo=; n=0; word1=; word2=; word3=',
+    'command_word() {',
+    '  if [ -n "$pending" ]; then',
+    '    pending=',
+    '    if [ -n "$takerepo" ]; then repo=$1; takerepo=; fi',
+    '    return',
     '  fi',
-    '  case "$arg" in',
-    '    -a|--approve) approving=1;;',
-    '    --approve=*) approving=1;;',
-    '    -R|--repo) take=1; takerepo=1;;',
-    '    --repo=*) repo=${arg#--repo=};;',
-    '    -R?*) repo=${arg#-R};;',
-    '    --hostname|-b|--body|-F|--body-file|--hostname=*|--body=*|--body-file=*) take=1;;',
+    '  if [ -z "$ended" ]; then',
+    '    case "$1" in',
+    '      -a|--approve|--approve=*) event=APPROVE; return;;',
+    '      -r|--request-changes|--request-changes=*) event=REQUEST_CHANGES; return;;',
+    '      -c|--comment|--comment=*) event=COMMENT; return;;',
+    '      -R|--repo) pending=1; takerepo=1; return;;',
+    '      --repo=*) repo=${1#--repo=}; return;;',
+    '      --hostname|-b|--body|-F|--body-file) pending=1; return;;',
+    '      -*) return;;',
+    '    esac',
+    '  fi',
+    '  n=$((n + 1)); case $n in 1) word1=$1;; 2) word2=$1;; 3) word3=$1;; esac',
+    '}',
+    'each command_word "$@"',
+    'refuse() { printf \'gh: %s\\n\' "$1" >&2; exit 1; }',
+    'target=',
+    'if [ "$word1 $word2" = "pr review" ] && [ -n "$event" ]; then',
+    '  pr=$word3',
+    `  head=$(${cli} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') ||`,
+    "    refuse 'could not read the pull request, so the review was not sent.'",
+    '  url=${head% *}; path=${url#https://*/}; repopath=${path%/pull/*}; number=${path##*/pull/}; sha=${head##* }; target=1',
+    'elif [ "$word1" = api ]; then',
+    // `gh api` takes the endpoint as its first non-flag word and posts when it has fields or an input, unless a method is named.
+    '  event=; commit=; nocommit=1; method=; sends=; input=; endpoint=; pending=; ended=; seen=',
+    '  field() { case "${1%%=*}" in event) event=$(printf \'%s\' "${1#*=}" | tr \'[:lower:]\' \'[:upper:]\');; commit_id) commit=${1#*=}; nocommit=;; esac; }',
+    '  api_word() {',
+    '    if [ -n "$pending" ]; then',
+    '      case $pending in field) field "$1";; method) method=$1;; input) input=$1;; esac',
+    '      pending=; return',
+    '    fi',
+    '    if [ -z "$ended" ]; then',
+    '      case "$1" in',
+    '        -f|-F|--field|--raw-field) pending=field; sends=1; return;;',
+    '        --field=*|--raw-field=*) field "${1#*=}"; sends=1; return;;',
+    '        -X|--method) pending=method; return;;',
+    '        --method=*) method=${1#--method=}; return;;',
+    '        --input) pending=input; sends=1; return;;',
+    '        --input=*) input=${1#--input=}; sends=1; return;;',
+    '        -H|--header|-q|--jq|-t|--template|-p|--preview|--cache|--hostname|-R|--repo) pending=skip; return;;',
+    '        -*) return;;',
+    '      esac',
+    '    fi',
+    '    if [ -z "$seen" ]; then seen=1; elif [ -z "$endpoint" ]; then endpoint=$1; fi',
+    '  }',
+    '  each api_word "$@"',
+    '  method=$(printf \'%s\' "${method:-${sends:+POST}}" | tr \'[:lower:]\' \'[:upper:]\')',
+    `  found=$(printf '%s' "\${endpoint%%\\?*}" | sed -n 's#^/\\{0,1\\}repos/\\([^/][^/]*/[^/][^/]*\\)/pulls/\\([0-9][0-9]*\\)/reviews/\\{0,1\\}$#\\1 \\2#p')`,
+    '  if [ "$method" = POST ] && [ -n "$found" ]; then',
+    '    repopath=${found% *}; number=${found##* }',
+    '    if [ -n "$input" ]; then',
+    "      [ \"$input\" = - ] && refuse 'a review posted from standard input is not checked, so it was not sent; pass the JSON with --input <file>.'",
+    // A present commit_id is prefixed with `=`, so an empty one stays apart from a missing one.
+    `      read=$(jq -r '[(.event // "" | ascii_upcase), (if has("commit_id") then "=" + (.commit_id | tostring) else "" end)] | join(" ")' < "$input") ||`,
+    "        refuse 'could not read the event and commit_id of the --input file, so the review was not sent.'",
+    '      event=${read% *}; commit=${read#* }',
+    '      case $commit in =*) commit=${commit#=}; nocommit=;; esac',
+    '    fi',
+    '    if [ -n "$event" ]; then',
+    '      if [ -z "$nocommit" ]; then sha=$commit',
+    `      else sha=$(${cli} api "repos/$repopath/pulls/$number" --jq .head.sha) ||`,
+    "        refuse 'could not read the pull request, so the review was not sent.'",
+    '      fi',
+    "      case $sha in ''|*[!0-9a-fA-F]*) refuse \"commit_id $sha is not a commit SHA, so the review was not sent.\";; esac",
+    '      target=1',
+    '    fi',
+    '  fi',
+    'fi',
+    'if [ -n "$target" ]; then',
+    '  if [ "$event" = APPROVE ]; then',
+    `    authors=$(${cli} api "repos/$repopath/commits/$sha" --jq '.author.login, .committer.login') ||`,
+    "      refuse 'could not read the author and committer of the head commit, so the approval was not sent.'",
+    `    if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
+    `      refuse ${shellQuote(`${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead.`)}`,
+    '    fi',
+    `    runs=$(${cli} api "repos/$repopath/commits/$sha/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
+    `    statuses=$(${cli} api "repos/$repopath/commits/$sha/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) ||`,
+    "      refuse 'could not read the checks of the head commit, so the approval was not sent.'",
+    `    open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
+    '    if [ -n "$open" ]; then',
+    '      refuse "the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish."',
+    '    fi',
+    '  fi',
+    `  reviews=$(${cli} api "repos/$repopath/pulls/$number/reviews" --paginate --jq ${shellQuote(reviewsOf)}) ||`,
+    "    refuse 'could not read the reviews of the pull request, so the review was not sent.'",
+    `  last=$(printf '%s\\n' "$reviews" | awk -v sha="$sha" '$1 == sha && $2 != "DISMISSED" && $2 != "PENDING"' | tail -n 1)`,
+    '  if [ -n "$last" ]; then',
+    '    state=${last#* }; id=${state#* }; state=${state% *}',
+    '    case "$event:$state" in',
+    '      APPROVE:APPROVED|REQUEST_CHANGES:CHANGES_REQUESTED|COMMENT:*)',
+    `        refuse "${github.login} already reviewed commit $sha of this pull request (review $id, $state), so this review was not sent. Edit that review's body with gh api -X PUT repos/$repopath/pulls/$number/reviews/$id -f body=<text>; post a new review of this commit only to change its state, or review again after a push moves the head.";;`,
+    '    esac',
+    '  fi',
+    'fi',
+  ].join('\n')
+}
+
+/**
+ * Returns the `git` shim's check that refuses `git push` in a review ticket's directory or below it. It reads git's global
+ * options before the subcommand, follows each `-C <path>`, and also checks the paths that `--git-dir` and `--work-tree` name.
+ * A git started by its absolute path, a push from a directory outside the ticket's, and an alias of `push` are not checked.
+ * @param stateDir - The state directory, whose `review-tickets` directory holds one physical directory path per file.
+ * @returns POSIX shell lines that print `NO_PUSH` and exit 1 when the check refuses.
+ */
+function guardPush(stateDir: string): string {
+  return [
+    'here=$(pwd -P); paths=; next=; sub=',
+    'for arg do',
+    '  case $next in',
+    '    C) case $arg in /*) here=$arg;; *) here=$here/$arg;; esac; next=; continue;;',
+    '    path) case $arg in /*) paths="$paths:$arg";; *) paths="$paths:$here/$arg";; esac; next=; continue;;',
+    '    skip) next=; continue;;',
+    '  esac',
+    '  case $arg in',
+    '    -C) next=C;;',
+    '    -c|--config-env|--namespace|--super-prefix) next=skip;;',
+    '    --git-dir|--work-tree) next=path;;',
+    '    --git-dir=*|--work-tree=*) value=${arg#*=}; case $value in /*) paths="$paths:$value";; *) paths="$paths:$here/$value";; esac;;',
     '    -*) ;;',
-    '    *) n=$((n + 1)); case $n in 1) word1=$arg;; 2) word2=$arg;; 3) word3=$arg;; esac;;',
+    '    *) sub=$arg; break;;',
     '  esac',
     'done',
-    'if [ "$word1 $word2" = "pr review" ] && [ -n "$approving" ]; then',
-    '  pr=$word3',
-    `  head=$(${shellQuote(github.cli)} pr view \${pr:+"$pr"} \${repo:+--repo "$repo"} --json url,headRefOid --jq '.url + " " + .headRefOid') &&`,
-    `  url=\${head% *} && path=\${url#https://*/} &&`,
-    `  authors=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }" --jq '.author.login, .committer.login') || {`,
-    `    echo 'gh: could not read the author and committer of the head commit, so the approval was not sent.' >&2; exit 1; }`,
-    `  if printf '%s\\n' "$authors" | tr '[:upper:]' '[:lower:]' | grep -qx ${shellQuote(github.login.toLowerCase())}; then`,
-    `    echo ${shellQuote(`gh: ${github.login} authored or committed the head commit of this pull request, so it does not approve it. Request changes instead, or request the review of the person who asked for the change with gh pr edit <number> --add-reviewer <login>.`)} >&2; exit 1`,
-    '  fi',
-    `  runs=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/check-runs" --paginate --jq ${shellQuote(OPEN_CHECK_RUNS)}) &&`,
-    `  statuses=$(${shellQuote(github.cli)} api "repos/\${path%/pull/*}/commits/\${head##* }/status" --paginate --jq ${shellQuote(OPEN_STATUSES)}) || {`,
-    `    echo 'gh: could not read the checks of the head commit, so the approval was not sent.' >&2; exit 1; }`,
-    `  open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
-    '  if [ -n "$open" ]; then',
-    `    echo "gh: the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish." >&2; exit 1`,
-    '  fi',
+    'if [ "$sub" = push ]; then',
+    '  IFS=:; set -f',
+    '  for candidate in $here$paths; do',
+    '    set +f; unset IFS',
+    '    [ -n "$candidate" ] || continue',
+    '    physical=$(cd -P -- "$candidate" 2>/dev/null && pwd -P) || physical=$candidate',
+    `    for marker in ${shellQuote(reviewTickets(stateDir))}/*; do`,
+    '      [ -f "$marker" ] || continue',
+    '      marked=$(cat -- "$marker")',
+    `      case "$physical/" in "$marked"/*) echo ${shellQuote(NO_PUSH)} >&2; exit 1;; esac`,
+    '    done',
+    '  done',
     'fi',
   ].join('\n')
 }
@@ -264,22 +419,32 @@ export async function writeEnvironment(
   // PATH entries are compared by physical path, so `dir/` or a symlink to `dir` is removed too. A program that puts the
   // shim directory back on PATH and runs the command again reaches a shim with SHIM_GUARD set, which fails instead of
   // starting another copy of itself.
-  const withoutShims = [
-    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
-    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`,
+  const strip = [
     `self=${shellQuote(realpathSync(dir))}`, 'rest=', 'IFS=:', 'set -f',
     'for entry in $PATH; do',
     '  [ -d "$entry" ] && [ "$(cd -P -- "$entry" 2>/dev/null && pwd -P)" = "$self" ] || rest="${rest:+$rest:}$entry"',
     'done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
+  const withoutShims = [
+    `if [ -n "\${${SHIM_GUARD}:-}" ]; then echo "$0 reached itself again through PATH; refusing to run it recursively." >&2; exit 1; fi`,
+    `${SHIM_GUARD}=1`, `export ${SHIM_GUARD}`, strip,
+  ].join('\n')
   // The body that runs the agent's CLI without the shim directory on PATH first.
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
   // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
   // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
-  // The approval check runs after the shim directory is stripped, so its lookups reach the agent's CLI without passing through this shim.
-  await shim('gh', `${withoutShims}\n${refuseOwnApproval(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  // The review checks run after the shim directory is stripped, so their lookups reach the agent's CLI without passing through this shim.
+  await shim('gh', `${withoutShims}\n${guardReviews(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  // The `git` shim runs the real git by its path with PATH unchanged, so hooks and aliases still reach the other shims.
+  await shim('git', [
+    'saved=$PATH', strip,
+    "real=$(command -v git) || { echo 'git is not installed.' >&2; exit 127; }",
+    'PATH=$saved', 'export PATH',
+    guardPush(stateDir),
+    'exec "$real" "$@"',
+  ].join('\n'))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))

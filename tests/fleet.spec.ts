@@ -104,7 +104,7 @@ it('authenticates every deployment request with its native capability', async ()
       url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, stateDir, workspace: '/Users/alice/src/sglang-superagent' }],
   }))
 
-  expect(await new Fleet(state).view()).toMatchObject({ deployments: [{ id: 'sglang', status: 'ready' }] })
+  expect(await new Fleet(state).view()).toMatchObject({ deployments: [{ id: 'sglang', status: 'ready', detail: '' }] })
   expect(requests).toEqual([token, token, token])
 })
 

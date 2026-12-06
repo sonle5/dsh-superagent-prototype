@@ -8,6 +8,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
+import { NO_PUSH } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { RoleModel } from '../policy.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -34,7 +35,7 @@ const OUTAGE_WINDOW_MS = 24 * 60 * 60_000
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -87,6 +88,11 @@ const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeout
   + 'as a waiting step holds back new candidates.'
 /** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
 const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
+/**
+ * `git push` at a command position, as `SLEEP` places it, after any `NAME=value` assignments and with git's global options
+ * such as `-C <path>` before `push`.
+ */
+const GIT_PUSH = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/
 /**
  * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
  * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
@@ -473,17 +479,22 @@ export class Sessions {
   }
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
-   * ended. A failed or blocked worker keeps its tools, so a person may continue it in its Session; only automated input waits
-   * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
+   * ended. A ticket that a GitHub review request started may not run `git push` in bash or pwsh, since its deliverable is the
+   * review; the check matches the command text, and the `git` shim refuses a push that a script runs in the ticket's directory. A failed or blocked worker keeps its
+   * tools, so a person may continue it in its Session; only automated input waits (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      const command = (execution.arguments as { command?: unknown } | undefined)?.command
+      if ((execution.name !== 'bash' && execution.name !== 'pwsh') || typeof command !== 'string' || !GIT_PUSH.test(command)) return undefined
+      const source = store.triggers.get(current.origin.triggerId)
+      return source?.source === 'github' && source.meta.kind === 'review_request' ? NO_PUSH : undefined
     })]
   }
   /**

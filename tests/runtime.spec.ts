@@ -45,7 +45,8 @@ type RegisteredTool = { name: string; output: { render: (args: unknown, result: 
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
 let sections: Map<string, Section>
-type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
+type Guard = (execution: { name: string; arguments: unknown }) => string | undefined
+const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
@@ -773,7 +774,7 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: offline' })
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
   // A person may continue a failed worker in its Session; only an ended Ticket locks its tools.
-  expect(guards.get(`worker-${ticket.id}`)!()).toBeUndefined()
+  expect(guards.get(`worker-${ticket.id}`)!(bash('git status'))).toBeUndefined()
   const retried = await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(false)
@@ -1081,12 +1082,12 @@ it('runs setup again while the Feishu bot check failed, and restores the process
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
   // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'personal-gh'])
   expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
@@ -1114,10 +1115,10 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'personal-gh'])
   await save([])
   // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -1200,6 +1201,9 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 it('lets the agent approve as a requested reviewer, but never its own PR or for another reviewer', () => {
   const delivery = runtime.prompts.current().config.delivery
   expect(delivery).toContain('When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it')
+  // One review per head commit, submitted after its checks finished; a later finding on the same head edits it (#7).
+  expect(delivery).toContain('review each head once, after its checks finish, and edit that review while your verdict holds.')
+  expect(delivery).not.toContain('approve again after a push moves the head')
   expect(delivery).toContain('Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.')
   // "Never merge a PR you did not open" must not read as a ban on approving such a PR (#64).
   expect(delivery).toContain('Never merge a PR you did not open; this limits merging, not approving.')
@@ -1795,7 +1799,6 @@ it('fails a ticket at once on a worker error that is not passing, and relays it'
 })
 
 it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
-  const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
   const main = guards.get(runtime.masterId)!
   for (const command of ['sleep 60; echo done', 'cd x && sleep 5', 'gh pr checks 7 || sleep 30', 'echo a\nsleep 90', 'while true; do sleep 30; done',
     '(sleep 5)', '/bin/sleep 240', 'while sleep 30; do gh pr checks 7; done', 'if sleep 5; then gh pr view 7; fi', '{ sleep 60; }', '! sleep 5',
@@ -1858,11 +1861,24 @@ it('reads the main Session\'s preset from a registry with or without presetForSe
   expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
 })
 
+it('refuses git push in a review ticket\'s worker and leaves other tickets\' workers free to push', async () => {
+  const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
+  const { sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
+  const review = guards.get(sessionId)!
+  for (const command of ['git push origin HEAD:feature/x', 'cd repo && git -C ../x push', 'git -c push.default=current push', '/usr/bin/git push -f', 'GIT_SSH_COMMAND=ssh git push', 'FOO=1 BAR= git push origin HEAD', 'cd x && GIT_TRACE=1 git push']) {
+    expect(review(bash(command))).toMatch(/^This ticket reviews a pull request/)
+    expect(review({ name: 'pwsh', arguments: { command } })).toMatch(/^This ticket reviews a pull request/)
+  }
+  for (const command of ['git status', 'git log --grep push', 'gh pr review 64 --request-changes -b "push the fix"', 'echo git-push']) expect(review(bash(command))).toBeUndefined()
+  const other = await acceptedTicket(feishu('2', '@bot 修另一个回归'))
+  expect(guards.get(other.sessionId)!(bash('git push origin HEAD'))).toBeUndefined()
+})
+
 it('refuses an ended ticket\'s worker its tools, and restricts the main Session to the tools it may use', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!()).toBeUndefined()
+  expect(guards.get(sessionId)!(bash('git status'))).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get(sessionId)!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
   expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
@@ -2079,9 +2095,9 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
   expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  expect(guards.get('child-1')!()).toBeUndefined()
+  expect(guards.get('child-1')!(bash('git status'))).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('child-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
   // Another Session's subagent is left as it is.
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
   const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
@@ -2102,7 +2118,7 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   }
   expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('grandchild-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {

@@ -55,6 +55,7 @@ it('renders the fleet in English', async () => {
   expect(all('.dt-fleet-grid .dt-card-title').map(title => title.textContent)).toEqual(['onenexus-team/inference-support-loop',
     'onenexus-team/sglang'])
   expect(all('.dt-fleet-grid .dt-tag').map(tag => tag.textContent)).toEqual(['Ready', 'Stopped'])
+  expect(all('.dt-fleet-grid .dt-fleet-detail').map(detail => detail.textContent)).toEqual(['Stopped intentionally'])
 })
 
 it('names the repository under a card title only when the title does not already show it', async () => {

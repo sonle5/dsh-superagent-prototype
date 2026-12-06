@@ -435,10 +435,10 @@ function statusOf(state: z.infer<typeof State>): { status: FleetStatus; detail: 
   if (state.setup.problem) return { status: 'setup', detail: problems[0] ?? 'Waiting for setup' }
   const runtime = state.health.runtime?.state
   if (runtime === 'error') return { status: 'error', detail: problems[0] ?? 'Runtime is failing' }
-  if (runtime === 'starting') return { status: 'starting', detail: 'Starting' }
+  if (runtime === 'starting') return { status: 'starting', detail: '' }
   if (state.paused || runtime === 'paused') return { status: 'paused', detail: problems[0] ?? 'Processing is paused' }
   if (problems.length) return { status: 'warning', detail: problems[0]! }
-  return { status: 'ready', detail: 'Ready' }
+  return { status: 'ready', detail: '' }
 }
 
 function stopped(logDir: string | undefined, profile: string): boolean {
@@ -454,7 +454,7 @@ async function remoteLogTail(target: FleetNativeTarget): Promise<{ path: string;
 async function remoteStatus(target: FleetNativeTarget): Promise<{ status: FleetStatus; detail: string } | undefined> {
   const value = await json(managementApi(target, 'status'), RemoteStatus, target.token, 15_000)
   if (value.id !== target.id) throw new Error('Gateway returned status for a different deployment')
-  if (value.state === 'activating' || value.state === 'deactivating') return { status: 'starting', detail: 'Starting' }
+  if (value.state === 'activating' || value.state === 'deactivating') return { status: 'starting', detail: '' }
   if (value.state === 'inactive') return { status: 'stopped', detail: 'Stopped intentionally' }
   if (value.state === 'failed') return { status: 'error', detail: 'Deployment service failed' }
   if (value.state === 'active' || value.state === 'reloading') return undefined
@@ -1225,6 +1225,17 @@ export class Fleet {
   }
 
   /**
+   * Resolve only the `fleet.json` deployments, without reading the gateway fleet.
+   * @returns Local deployment peers.
+   * @throws FleetControlError with status 400 when `fleet.json` is invalid.
+   */
+  localNativeTargets(): FleetNativeTarget[] {
+    const loaded = loadRegistry(this.registryPath)
+    if (loaded.error) throw new FleetControlError(400, loaded.error)
+    return (loaded.value?.deployments ?? []).map(deployment => this.localManagementTarget(deployment))
+  }
+
+  /**
    * Resolve every validated deployment as an independently authenticated native peer.
    * Without a usable gateway sign-in only `fleet.json` deployments are returned.
    * @returns Local and gateway deployment peers.
@@ -1232,9 +1243,7 @@ export class Fleet {
    * deployments.
    */
   async nativeTargets(): Promise<FleetNativeTarget[]> {
-    const loaded = loadRegistry(this.registryPath)
-    if (loaded.error) throw new FleetControlError(400, loaded.error)
-    const local = (loaded.value?.deployments ?? []).map(deployment => this.localManagementTarget(deployment))
+    const local = this.localNativeTargets()
     const remote = await this.remoteTargets()
     const localIds = new Set(local.map(target => target.id))
     const session = loadGatewaySession(this.gatewaySessionPath)

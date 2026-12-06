@@ -1,11 +1,12 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, NO_PUSH, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, markReview, reviewTickets, runAsWorker, unmarkReview, verifyDirectory,
+  withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -18,15 +19,18 @@ let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
 type CheckRun = { name: string; status: string; conclusion: string | null }
 type CommitStatus = { context: string; state: string }
+type Review = { id: number; user: { login: string }; commit_id: string; state: string }
 /**
- * Fake agent CLI body: answers the head-commit lookups of pull request 7 with these logins, check runs and commit
- * statuses, applying the shim's own `--jq` filter to them, and echoes every other call.
+ * Fake agent CLI body: answers the head-commit and review lookups of pull request 7 with these logins, check runs, commit
+ * statuses and reviews, applying the shim's own `--jq` filter to them, and echoes every other call.
  */
-const headOf = (author: string, committer: string, runs: CheckRun[] = [], statuses: CommitStatus[] = []): string => `case "$*" in
+const headOf = (author: string, committer: string, runs: CheckRun[] = [], statuses: CommitStatus[] = [], reviews: Review[] = []): string => `case "$*" in
   "pr view "*"--json url,headRefOid"*) echo "https://github.com/o/r/pull/7 abc123";;
+  "api repos/o/r/pulls/7 --jq .head.sha") echo abc123;;
   "api repos/o/r/commits/abc123 "*) printf '%s\\n%s\\n' ${author} ${committer};;
   "api repos/o/r/commits/abc123/check-runs --paginate --jq "*) shift 4; echo '${JSON.stringify({ check_runs: runs })}' | jq -r "$1";;
   "api repos/o/r/commits/abc123/status --paginate --jq "*) shift 4; echo '${JSON.stringify({ statuses })}' | jq -r "$1";;
+  "api repos/o/r/pulls/7/reviews --paginate --jq "*) shift 4; echo '${JSON.stringify(reviews)}' | jq -r "$1";;
   *) for arg; do printf "%s|" "$arg"; done;;
 esac`
 /** Worker shell environment after DSH strips credential-shaped variables. */
@@ -66,13 +70,40 @@ describe('worker shims', () => {
     await expect(exec(join(bin, 'lark-cli'), ['im', '+chat-list'])).rejects.toMatchObject({ code: 1, stderr: 'lark-cli is unavailable: this installation has no Feishu bot.\n' })
     await expect(exec(join(bin, 'personal-gh'), [])).rejects.toMatchObject({ code: 1, stderr: 'personal-gh is blocked in this installation; use gh, which acts as agent-bot.\n' })
   })
-  it('keep `gh` and `lark-cli` working, and shim no `git`, when the blocked commands name the commands workers need', async () => {
+  it('keep `gh`, `git` and `lark-cli` working when the blocked commands name the commands workers need', async () => {
     const gh = program(join(dir, 'gh-agent'), 'echo gh "$@"'), lark = program(join(dir, 'lark-bot'), 'echo lark "$@"')
     const base = testDeployment()
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...base.github, cli: gh }, feishu: { ...base.feishu!, cli: lark } }), ['gh', 'git', 'lark-cli'], [])
     const bin = workerBin(dir)
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
-    expect(readdirSync(bin)).not.toContain('git')
+    program(join(dir, 'real', 'git'), 'echo git "$@"')
+    expect((await exec(join(bin, 'git'), ['status'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') } })).stdout).toBe('git status\n')
+  })
+  it('refuse `git push` in a review ticket\'s directory and below it, and run every other git command', async () => {
+    program(join(dir, 'real', 'git'), 'echo "git $* in $(pwd -P)"')
+    await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), [], [])
+    const bin = workerBin(dir)
+    const review = join(realpathSync(dir), 'tickets', 'review'), other = join(realpathSync(dir), 'tickets', 'other')
+    mkdirSync(join(review, 'sub'), { recursive: true }); mkdirSync(other)
+    symlinkSync(review, join(dir, 'review-link'))
+    await markReview(dir, 'review', join(dir, 'review-link'))
+    const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
+    const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd, env, timeout: 10_000 })
+    for (const [cwd, args] of [[review, ['push']], [join(review, 'sub'), ['push', 'origin', 'HEAD']], [join(dir, 'review-link'), ['-c', 'a=b', 'push']],
+      [other, ['-C', review, 'push']], [other, ['-C', '..', '-C', 'review/sub', 'push']], [other, ['--git-dir', join(review, '.git'), 'push']],
+      [other, [`--work-tree=${review}`, 'push']]] as const) {
+      await expect(git(cwd, ...args)).rejects.toMatchObject({ code: 1, stderr: `${NO_PUSH}\n` })
+    }
+    expect((await git(review, 'status')).stdout).toBe(`git status in ${review}\n`)
+    expect((await git(review, '-c', 'push.default=current', 'log')).stdout).toBe(`git -c push.default=current log in ${review}\n`)
+    expect((await git(other, 'push')).stdout).toBe(`git push in ${other}\n`)
+    // A sibling whose name starts with the review directory's name is not below it.
+    mkdirSync(`${review}-2`)
+    expect((await git(`${review}-2`, 'push')).stdout).toBe(`git push in ${review}-2\n`)
+    await unmarkReview(dir, 'review')
+    await unmarkReview(dir, 'review')
+    expect(readdirSync(reviewTickets(dir))).toEqual([])
+    expect((await git(review, 'push')).stdout).toBe(`git push in ${review}\n`)
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
     const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
@@ -129,6 +160,11 @@ describe('worker shims', () => {
         ['--repo', 'o/r', 'pr', 'review', '7', '--approve'],
         ['--repo=o/r', 'pr', 'review', '7', '-a'],
         ['pr', 'review', '7', '--approve=true'],
+        // `gh` reads bundled short flags one letter at a time, with a value-taking letter consuming the rest or the next word.
+        ['pr', 'review', '7', '-ab', 'LGTM'],
+        ['pr', 'review', '7', '-ra', 'LGTM'],
+        ['pr', 'review', '7', '-bLGTM', '-a'],
+        ['-Ro/r', 'pr', 'review', '7', '-ab', 'LGTM'],
       ]) {
         await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
       }
@@ -172,6 +208,75 @@ describe('worker shims', () => {
     await setup([], [], `case "$*" in *check-runs*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
+  it('guard an approval posted through `gh api` to the reviews of a pull request as it guards `gh pr review --approve`', async () => {
+    const log = join(dir, 'gh.log')
+    const shim = join(workerBin(dir), 'gh')
+    const setup = async (author: string, runs: CheckRun[] = []) => {
+      const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf(author, 'web-flow', runs)}`)
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
+    }
+    const payload = (body: object) => { const file = join(dir, `payload-${Math.random()}.json`); writeFileSync(file, JSON.stringify(body)); return file }
+    const approvals = () => [
+      ['api', 'repos/o/r/pulls/7/reviews', '--method', 'POST', '--input', payload({ commit_id: 'abc123', event: 'APPROVE', body: 'ok' })],
+      ['api', '/repos/o/r/pulls/7/reviews', '--input', payload({ event: 'approve' })],
+      ['api', 'repos/o/r/pulls/7/reviews', '-X', 'POST', '-f', 'event=APPROVE', '-f', 'body=ok'],
+      ['api', '-R', 'o/r', 'repos/o/r/pulls/7/reviews', '--raw-field=event=APPROVE', '-fcommit_id=abc123'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-Fevent=APPROVE'],
+      // After `--` every word is positional, a trailing value flag hides nothing, and bundled short flags are read one by one.
+      ['api', '-f', 'event=APPROVE', '--', 'repos/o/r/pulls/7/reviews'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-fevent=APPROVE', '-f'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-if', 'event=APPROVE'],
+      ['api', '-iXPOST', 'repos/o/r/pulls/7/reviews', '-ifevent=APPROVE'],
+    ]
+    await setup('agent-bot')
+    for (const args of approvals()) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
+    }
+    await setup('alice', [{ name: 'build', status: 'completed', conclusion: 'failure' }])
+    for (const args of approvals()) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('(build)') })
+    }
+    expect(readFileSync(log, 'utf8')).not.toMatch(/reviews (--method|-X|--input|-f|-F|--raw)/)
+    // Requesting changes stays possible while checks are red, and a pending draft without an event is not a review.
+    expect((await exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=REQUEST_CHANGES', '-f', 'body=Fix'])).stdout).toContain('event=REQUEST_CHANGES')
+    expect((await exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'body=Draft'])).stdout).toContain('body=Draft')
+    await setup('alice')
+    expect((await exec(shim, approvals()[0]!)).stdout).toContain('repos/o/r/pulls/7/reviews|--method|POST|--input|')
+    expect((await exec(shim, approvals()[2]!)).stdout).toContain('event=APPROVE')
+    // A commit_id that is not a SHA, standard input and an input that is not JSON are not checked, so they are refused.
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE', '-f', 'commit_id=$(id)'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
+    // An empty commit_id names no commit, so it does not fall back to the head.
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE', '-fcommit_id='])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', payload({ event: 'APPROVE', commit_id: '' })])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', '-'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('standard input') })
+    writeFileSync(join(dir, 'broken.json'), '{')
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', join(dir, 'broken.json')])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('--input file') })
+  })
+  it('refuse a second review of a commit that keeps the state of the agent\'s review there, and point to editing that review', async () => {
+    const shim = join(workerBin(dir), 'gh')
+    const setup = async (reviews: Review[]) => {
+      const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow', [], [], reviews))
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
+    }
+    const review = (id: number, state: string, login = 'Agent-Bot', commit = 'abc123'): Review => ({ id, user: { login }, commit_id: commit, state })
+    await setup([review(41, 'CHANGES_REQUESTED'), review(42, 'Approved')])
+    for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '7', '-c', '-b', 'Note'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE'], ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=COMMENT', '-f', 'body=x']]) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('already reviewed commit abc123 of this pull request (review 42, APPROVED)') })
+    }
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ stderr: expect.stringContaining('gh api -X PUT repos/o/r/pulls/7/reviews/42 -f body=<text>') })
+    // GitHub cannot change a submitted review's state, so a check that fails after the approval is reported in a new review.
+    expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'build failed'])).stdout).toContain('pr|review|7|--request-changes|')
+    // Editing the body of the review is not a new review.
+    expect((await exec(shim, ['api', '-X', 'PUT', 'repos/o/r/pulls/7/reviews/42', '-f', 'body=build failed'])).stdout).toContain('reviews/42|-f|body=build failed')
+    // Reviews of another commit or by another account, and dismissed reviews, do not count.
+    await setup([review(40, 'APPROVED', 'agent-bot', 'old999'), review(41, 'APPROVED', 'alice'), review(42, 'dismissed')])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    expect((await exec(shim, ['pr', 'review', '7', '--comment', '-b', 'Note'])).stdout).toContain('pr|review|7|--comment|')
+    const broken = program(join(dir, 'gh-agent'), `case "$*" in *pulls/7/reviews*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [], [])
+    await expect(exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'x'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read the reviews') })
+  })
   it('read the head commit of an approval through a wrapper that calls `gh` by name once, and refuse the approval when the wrapper reaches the shim again', async () => {
     const log = join(dir, 'gh.log')
     program(join(dir, 'real', 'gh'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow')}`)
@@ -180,8 +285,8 @@ describe('worker shims', () => {
     const bin = workerBin(dir)
     const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
     expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
-    // Each of the four lookups and the review runs the wrapper once; none passes through the shim again.
-    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(5)
+    // Each of the five lookups and the review runs the wrapper once; none passes through the shim again.
+    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(6)
     program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
     await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
       .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
@@ -209,7 +314,7 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [])
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
     // `github-linked-at` records when the agent's token was saved, which starts its rate-limit budget.
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
@@ -226,7 +331,7 @@ describe('worker shims', () => {
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
     legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
   })
 })
