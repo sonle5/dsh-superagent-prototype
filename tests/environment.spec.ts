@@ -247,6 +247,9 @@ describe('agent git configuration', () => {
     expect(await git('-C', 'repo', 'remote', 'get-url', '--push', 'origin')).toBe('https://github.com/acme/widgets.git')
     expect(await git('config', '--show-origin', '--get-all', 'credential.https://github.com.helper')).toBe(`file:${workerGitConfig(dir)}\t${credentialHelper('/opt/agent tools/gh')}`)
     expect(await git('config', '--get-all', 'credential.helper')).toBe('')
+    // A stalled transfer ends on its own: one remote cannot use up the whole deadline of a check over every remote.
+    expect(await git('config', 'http.lowSpeedLimit')).toBe('1')
+    expect(await git('config', 'http.lowSpeedTime')).toBe('60')
     await expect(git('config', 'commit.gpgsign')).rejects.toThrow()
     await expect(git('config', 'core.abbrev')).rejects.toThrow()
     await git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'as the agent')
@@ -296,6 +299,32 @@ const subprocess = (config: string): SubprocessRuntime => ({
     return { done, collected: { stdout: reader('stdout'), stderr: reader('stderr') } }
   },
 }) as unknown as SubprocessRuntime
+describe('a worker command that was killed', () => {
+  /** A SubprocessRuntime that ends its child with SIGTERM when the caller's signal aborts, as DSH's escalation does. */
+  const killing = (): SubprocessRuntime => ({
+    spawn: ({ argv, cwd, signal }: { argv: readonly string[]; cwd: string; signal?: AbortSignal }) => {
+      const child = spawn(argv[0]!, argv.slice(1), { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+      signal?.addEventListener('abort', () => { child.kill('SIGTERM') }, { once: true })
+      const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolve => { child.on('close', (code, ended) => resolve({ exitCode: code, signal: ended })) })
+      return { done, collected: { stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } } }
+    },
+  }) as unknown as SubprocessRuntime
+  const killed = (signal: AbortSignal, command?: { label?: string; timeoutMs?: number }): Promise<unknown> =>
+    runAsWorker(killing(), ['sh', '-c', 'exec sleep 30'], dir, signal, command).catch((error: unknown) => error)
+  it('names the deadline it hit rather than printing the script it ran', async () => {
+    const error = await killed(AbortSignal.timeout(50), { label: 'the check of /srv/work/t1 for work no remote has', timeoutMs: 120_000 })
+    expect(error).toBeInstanceOf(CliError)
+    expect(error).toMatchObject({ message: 'the check of /srv/work/t1 for work no remote has hit its time limit of 120 s', signal: 'SIGTERM' })
+    expect((error as Error).message).not.toContain('sleep 30')
+  })
+  it('names the signal that stopped it when the host went down, which carries no reason of its own', async () => {
+    const controller = new AbortController()
+    const run = killed(controller.signal)
+    setTimeout(() => controller.abort(), 50)
+    expect(await run).toMatchObject({ message: 'sh was stopped by SIGTERM' })
+  })
+})
+
 describe('ticket directory check', () => {
   const signal = new AbortController().signal
   const env = () => gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' })

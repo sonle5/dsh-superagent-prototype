@@ -1271,6 +1271,21 @@ it('keeps an ended ticket\'s workspace that holds uncommitted changes or unpushe
   expect(JSON.stringify(vi.mocked(agents.get(runtime.masterId)!.inject).mock.calls)).toContain('1a2b3c4 fix the title')
 })
 
+it('reports a check of unpushed work that fails with no output as what it was doing, not as the script it ran', async () => {
+  const { ticket } = await acceptedTicket()
+  const directory = runtime.store.tickets.get(ticket.id)!.execution!.directory
+  // A killed check prints nothing: its stderr is empty and its exit status says nothing about why it stopped.
+  answers[`sh -c ${UNPUSHED_WORK} sh ${directory}`] = new Error('')
+  runtime.engine.stopTicket(ticket.id)
+  await runtime.idle()
+  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error' }))
+  const detail = runtime.health.worker?.detail ?? ''
+  expect(detail).toContain(`the check of ${directory} for work no remote has`)
+  // The guard's own source is not the failure: none of it reaches the entry.
+  expect(detail).not.toContain('ls-remote')
+  expect(detail).not.toContain('find "$1"')
+})
+
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
