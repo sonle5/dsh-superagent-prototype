@@ -77,3 +77,19 @@ it('gives up a stop of subagents whose work does not end within 10 seconds, and 
   expect(subagents.interrupt).toHaveBeenCalledWith('child-1', { kind: 'ancestor', agent })
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })
+
+it('interrupts every subagent that runs when one interrupt fails, and still cancels the turn their ends woke', async () => {
+  const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
+    Agent & { cancel: ReturnType<typeof vi.fn> }
+  const children = new Map([['child-1', { id: 'child-1', status: 'running' }], ['child-2', { id: 'child-2', status: 'running' }]])
+  const subagents = {
+    listDescendants: vi.fn(async () => [...children.keys()].map(id => ({ id }))),
+    interrupt: vi.fn(() => { if (children.has('child-1')) throw new Error('UNAUTHORIZED') }),
+    waitForTreeWork: vi.fn(async () => false),
+  }
+  const ctx = { get: () => subagents, agents: { get: (id: 'child-1' | 'child-2') => children.get(id) ?? agent } } as unknown as Context
+  await expect(stopSubagents(ctx, agent)).rejects.toThrow('Interrupting the subagents of worker-t1 failed')
+  expect(subagents.interrupt).toHaveBeenCalledTimes(2)
+  expect(subagents.interrupt).toHaveBeenCalledWith('child-2', { kind: 'ancestor', agent })
+  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})

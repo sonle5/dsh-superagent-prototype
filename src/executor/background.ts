@@ -147,14 +147,19 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
   const live = (await subagents.listDescendants(agent.id)).map(entry => entry.id as SessionId)
     .filter(id => { const child = ctx.agents.get(id); return child !== undefined && child.status !== 'idle' })
   if (!live.length) return
+  // One failure interrupts none other, as one job's kill stops none other.
+  const failures: unknown[] = []
+  for (const id of live) {
+    try { subagents.interrupt(id, { kind: 'ancestor', agent }) } catch (error) { failures.push(error) }
+  }
   try {
-    for (const id of live) subagents.interrupt(id, { kind: 'ancestor', agent })
-    await until(childrenEnd(subagents, agent), undefined, DRAIN_LIMIT_MS)
+    if (live.length > failures.length) await until(childrenEnd(subagents, agent), undefined, DRAIN_LIMIT_MS)
   } finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
     await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS)
   }
+  if (failures.length) throw new AggregateError(failures, `Interrupting the subagents of ${agent.id} failed`)
 }
 
 /**
