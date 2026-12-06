@@ -199,7 +199,8 @@ const markWrites = [
  * `--request-changes` or `--comment` (or `-a`, `-r`, `-c`), or by posting to `repos/<owner>/<repo>/pulls/<number>/reviews`
  * through `gh api` with an `event` field or an `--input` file whose `event` is set. They read with the agent's CLI and refuse:
  * - an approval when the agent account authored or committed the reviewed commit, or when a check run or commit status on
- *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval. A login
+ *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval, and so is
+ *   a check run that concluded `action_required`, GitHub's word for waiting on a person, which this approval is. A login
  *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
  * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
  *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
@@ -386,8 +387,12 @@ function guardPush(stateDir: string): string {
   ].join('\n')
 }
 
-/** jq filter naming each head-commit check run that has not completed with a passing conclusion. */
-const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not)) | .name'
+/**
+ * jq filter naming each head-commit check run that failed or still runs. A run concluding `action_required` is left out: that
+ * is GitHub's conclusion for a run waiting on a person, and a reviewer's approval is that person's action, so a check that
+ * waits for the review must not block the review it waits for. Branch protection still requires it before a merge.
+ */
+const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped", "action_required") | not)) | .name'
 /** jq filter naming each head-commit status context that is not `success`. */
 const OPEN_STATUSES = '.statuses[] | select(.state != "success") | .context'
 

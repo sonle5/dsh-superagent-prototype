@@ -193,7 +193,7 @@ describe('worker shims', () => {
       [[green, { name: 'build', status: 'completed', conclusion: 'failure' }], [], 'build'],
       [[green, { name: 'e2e', status: 'in_progress', conclusion: null }], [], 'e2e'],
       [[green], [{ context: 'ci/lint', state: 'pending' }], 'ci/lint'],
-      [[green, { name: 'lint', status: 'completed', conclusion: 'action_required' }], [], 'lint'],
+      [[green, { name: 'lint', status: 'completed', conclusion: 'cancelled' }], [], 'lint'],
     ]
     for (const [runs, statuses, name] of refusals) {
       await setup(runs, statuses)
@@ -201,9 +201,21 @@ describe('worker shims', () => {
       // Requesting changes stays possible while checks are red, since that is how the reviewer reports them.
       expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
     }
+    // `action_required` is GitHub's conclusion for a run waiting on a person, not a failure, so it never blocks a review even
+    // under a name no gate lists: the reviewer's approval is the person it waits for. A failed run under the same name does.
+    await setup([green, { name: 'approve me', status: 'completed', conclusion: 'action_required' }], [])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    await setup([green, { name: 'approve me', status: 'completed', conclusion: 'failure' }], [])
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('approve me') })
     // The review gates wait for this approval, so their own pending state must not block it.
     await setup([green, { name: 'skip', status: 'completed', conclusion: 'skipped' }, { name: 'weighted approval decision', status: 'in_progress', conclusion: null }],
       [{ context: 'weighted approval', state: 'pending' }, { context: 'ci/lint', state: 'success' }])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    // A gate that publishes both a status and a check run: the status is pending and the run concluded `action_required`,
+    // GitHub's word for waiting on a person. Naming only the status in the gates must not refuse the approval on the run,
+    // which is the deadlock a reviewer hits after requesting changes on its own pull request (#256).
+    await setup([green, { name: 'weighted approval decision', status: 'completed', conclusion: 'action_required' }],
+      [{ context: 'weighted approval', state: 'pending' }])
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
     await setup([], [], `case "$*" in *check-runs*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
