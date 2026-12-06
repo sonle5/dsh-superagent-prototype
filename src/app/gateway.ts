@@ -507,8 +507,9 @@ async function saveAgentCredentials(
     throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
   }
   // GitHub revokes the oldest OAuth tokens of an account past its per-app limit, so each agent account keeps one token.
-  // The person's other deployments of this agent read the rewritten wrapper on their next gh call; a deployment whose
-  // repository the token cannot push to, such as one outside a fine-grained PAT's repositories, keeps its own token.
+  // The person's other deployments of this agent read the rewritten wrapper on their next gh call, and one waiting for setup
+  // restarts through its setup check; a deployment whose repository the token cannot push to, such as one outside a
+  // fine-grained PAT's repositories, keeps its own token.
   for (const sibling of personDeployments(registry, login)) {
     if (sibling.id === deployment.id || sibling.agentLogin?.toLowerCase() !== agentLogin.toLowerCase()) continue
     if (!await canPush(fetcher, sibling.repository, token)) continue
@@ -517,6 +518,7 @@ async function saveAgentCredentials(
       ...registry.onboarding,
     }))
     if (shared.id !== sibling.id) throw new GatewayError(502, 'Self-service onboarding returned a different deployment')
+    await checkSetup(sibling)
   }
   deployment.agentLogin = agentLogin
   saveRegistry(stateDir, registry)

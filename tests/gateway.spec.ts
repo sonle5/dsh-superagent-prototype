@@ -122,7 +122,8 @@ function onboardingRegistry(stateDir: string, helper: string, legacyUrl: string)
   }))
 }
 
-function onboardingHelper(state: string, deploymentUrl: string): string {
+/** `urls`, when set, gives the URL of a deployment id other than `widgets`. */
+function onboardingHelper(state: string, deploymentUrl: string, urls: Record<string, string> = {}): string {
   const path = join(state, 'onboard')
   const requestsPath = join(state, 'onboard-requests')
   writeFileSync(path, `#!/usr/bin/env python3
@@ -139,7 +140,7 @@ elif request['operation'] == 'deployment':
     deployment_id = request['id'] if request['id'].startswith('widgets') else 'widgets'
     print(json.dumps({
         'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': request['repository'],
-        'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts'])),
+        'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else ${JSON.stringify(urls)}.get(deployment_id, 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts']))),
         'stateDir': '/var/lib/dsh-superagent/people/member/deployments/' + deployment_id,
         'workspace': '/var/lib/dsh-superagent/people/member/worktrees/' + deployment_id,
         'tokenDir': ${JSON.stringify(join(state, 'gateway-tokens'))},
@@ -883,7 +884,27 @@ it('lets one person run several deployments on a repository, each with its own a
 it('writes a reconnected agent token for every deployment of that agent the token can push to', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-shared-agent-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))
-  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  nativeToken(join(state, 'gateway-tokens'))
+  const ids = ['widgets', 'widgets-gears', 'widgets-compiler', 'widgets-unconnected']
+  const checks: string[] = []
+  const urls: Record<string, string> = {}
+  for (const id of ids) {
+    urls[id] = (await listen((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        const reply = (body: object) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+        if (request.method === 'GET' && request.url === '/orchestrator/api/settings') {
+          reply({ sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] })
+        } else if (request.method === 'PUT' && request.url === '/orchestrator/api/settings/source:github') {
+          reply({ saved: true, revision: 1, restarting: false })
+        } else if (request.method === 'POST' && request.url === '/orchestrator/api/setup/check') {
+          checks.push(id)
+          reply({ restarting: true })
+        } else response.writeHead(404).end()
+      })
+    })).url
+  }
+  const helper = onboardingHelper(state, urls.widgets!, urls)
   onboardingRegistry(state, helper, 'http://127.0.0.1:9')
   const gateway = await serveGateway(state, gatewayFetch(true, 'member', {
     'superagent-token-old-0000': { login: 'superagent', push: true },
@@ -909,10 +930,13 @@ it('writes a reconnected agent token for every deployment of that agent the toke
     .filter(request => request.operation === 'credentials')
     .map(request => [request.id, request.githubToken])
   const before = credentialWrites().length
+  checks.length = 0
 
   await save('widgets', 'superagent-token-new-0000')
   expect(credentialWrites().slice(before)).toEqual([
     ['widgets', 'superagent-token-new-0000'], ['widgets-gears', 'superagent-token-new-0000']])
+  // A sibling waiting for setup restarts too, since its GitHub Source did not change.
+  expect(checks).toEqual(['widgets-gears', 'widgets'])
 
   const scoped = credentialWrites().length
   await save('widgets', 'superagent-token-scoped-0')
