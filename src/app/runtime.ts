@@ -14,7 +14,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { z } from 'zod'
-import { Engine, key, latestAssignment, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, reasonText, UserError, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -185,7 +185,14 @@ export class Runtime extends Service implements SourceHost {
         // A turn's own words go out as they are, bounded like any result; only a worker's report takes a lead its state gives.
         const source = store.triggers.get(ticket.origin.triggerId)?.channel?.source
         const text = result.state === 'waiting' ? boundedResultText(result, source) : fallbackResultText(result, source)
-        engine.reply({ purpose: 'result', ticketId: ticket.id, text })
+        try {
+          engine.reply({ purpose: 'result', ticketId: ticket.id, text })
+        } catch (error) {
+          // Replies refuses a result for a ticket it does not deliver, such as one that ended with a closed PR; a retry
+          // would be refused the same way.
+          if (error instanceof UserError && error.code === 'notReady') return
+          throw error
+        }
         await outbox.sent()
       }, { retry: [2_000, 60_000], quiet: true })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
