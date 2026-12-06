@@ -1782,8 +1782,7 @@ def cluster_connect(request, dry):
         run_checked(["systemctl", "enable", unit])
         run_checked(["systemctl", "restart", unit])
         run_checked(["systemctl", "enable", "--now", renew_timer])
-        if wait_for_port(settings["port"], CLUSTER_TUNNEL_WAIT_SECONDS):
-            renew_cluster(directory, True, datetime.now(timezone.utc))
+        renew_cluster(directory, True, datetime.now(timezone.utc))  # waits for the tunnel port itself
         entries = write_cluster_views(login, base)
     entry = next(item for item in entries if item["name"] == name)
     return {**plan, **entry}

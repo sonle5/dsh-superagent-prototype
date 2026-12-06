@@ -837,6 +837,49 @@ it('orders the renew service after the person\'s cluster tunnel units', () => {
   expect(unit).toContain('StandardInput=file:/var/lib/renew.json\n')
 })
 
+it('records tunnel-down through renew when a connect\'s tunnel port never opens, and orders the renew unit after it', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['cluster_connect'].__globals__`,
+    'base, etc = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())',
+    'original_write = module["write"]',
+    "def write(path, content, mode=0o600, user=None, group=None):",
+    "    path = etc / path.name if str(path).startswith('/etc/systemd/system') else path",
+    '    original_write(path, content, mode)',
+    "module['write'] = write",
+    "module['create_person'] = lambda login, root, dry: None",
+    'def tunnel_key(login, name, root):',
+    "    key_dir = module['cluster_root'](login, root) / name / 'tunnel'",
+    '    key_dir.mkdir(parents=True)',
+    "    (key_dir / 'id_ed25519.pub').write_text('ssh-ed25519 AAAAkey tunnel')",
+    "    return 'dsh-alice-tunnel', key_dir.parent, key_dir",
+    "module['ensure_tunnel_key'] = tunnel_key",
+    "module['host_key_scan'] = lambda host: ('bastion ssh-ed25519 AAAAhost', 'SHA256:' + 'A' * 43)",
+    "module['port_is_available'] = lambda port: True",
+    'commands, waits, calls = [], [], []',
+    "module['run_checked'] = commands.append",
+    "module['wait_for_port'] = lambda port, seconds: waits.append(seconds) or False",
+    "module['cluster_call'] = lambda *args, **kwargs: calls.append(args[2]) or (None, None)",
+    "module['write_cluster_views'] = lambda login, root: [module['cluster_index_entry'](settings)",
+    "                                                     for _directory, settings in module['cluster_entries'](login, root)]",
+    `request = json.loads(${JSON.stringify(JSON.stringify(clusterRequest({ hostKeyFingerprint: `SHA256:${'A'.repeat(43)}` })))})`,
+    "request['baseDir'] = str(base)",
+    "result = module['cluster_connect'](request, False)",
+    "recorded = json.loads((base / 'clusters' / 'alice' / 'mi355x-a' / 'cluster.json').read_text())",
+    "renew = (etc / 'dsh-superagent-person-alice-cluster-renew.service').read_text()",
+    "sys.stdout.write(json.dumps({'result': result, 'recorded': recorded['state'], 'waits': waits, 'calls': calls, 'renew': renew}))",
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as { result: Record<string, unknown>; recorded: string; waits: number[]; calls: string[]; renew: string }
+  expect(result.result).toMatchObject({ name: 'mi355x-a', state: 'tunnel-down' })
+  expect(result.recorded).toBe('tunnel-down')
+  // One bounded wait, inside renew, and no cluster call once the port stayed closed.
+  expect(result.waits).toEqual([20])
+  expect(result.calls).toEqual([])
+  expect(result.renew).toContain('After=network-online.target dsh-superagent-person-alice-cluster-mi355x-a.service\n')
+  expect(result.renew).toContain('Wants=dsh-superagent-person-alice-cluster-mi355x-a.service\n')
+})
+
 it('defaults the TLS server name to the API host', () => {
   const output = execFileSync('python3', ['-c', [
     'import json, runpy, sys',
