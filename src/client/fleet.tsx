@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react'
 import { usePoll, type FleetView } from './api.ts'
 import { Button, Dot, Icon, Tag, type DotState, type TagTone } from './controls.tsx'
 import { useAction, usePanel } from './provider.tsx'
-import { Hint, LoadState, Section, When } from './widgets.tsx'
+import { ConfirmButton, Hint, LoadState, Section, When } from './widgets.tsx'
 
 type Action = 'start' | 'stop' | 'restart'
 type Deployment = FleetView['deployments'][number]
@@ -122,8 +122,19 @@ function CloudGateway({ reload }: { reload: () => Promise<void> }) {
   </article>
 }
 
-function DeploymentCard({ deployment, run, busy }: { deployment: Deployment; run: (id: string, action: Action) => Promise<unknown>
-  busy: boolean }) {
+function RemoveDeployment({ deployment, reload }: { deployment: Deployment; reload: () => Promise<void> }) {
+  const { t, call, notify, reloadDeployments } = usePanel()
+  if (!deployment.remote || !deployment.canControl) return null
+  return <ConfirmButton variant="outline" icon="trash" label={t('fleetRemove')} title={t('fleetRemoveTitle')}
+    message={t('fleetRemoveMessage', { name: deployment.name })} onConfirm={async () => {
+      const result = await call('DELETE gateway/deployment/:id', { id: deployment.id })
+      notify(t('fleetRemoved', { name: deployment.name, archive: result.archive }))
+      await Promise.all([reload(), reloadDeployments()])
+    }} />
+}
+
+function DeploymentCard({ deployment, run, busy, reload }: { deployment: Deployment
+  run: (id: string, action: Action) => Promise<unknown>; busy: boolean; reload: () => Promise<void> }) {
   const { t, navigate, selectDeployment } = usePanel()
   const health = deployment.health.filter(item => item.state !== 'ready')
   const location = deployment.repository || deployment.stateDir
@@ -157,6 +168,7 @@ function DeploymentCard({ deployment, run, busy }: { deployment: Deployment; run
       <Controls deployment={deployment} run={run} busy={busy} />
       <Button variant="outline" size="sm" icon={<Icon name="settings" size={14} />}
         onClick={() => { selectDeployment(deployment.id); navigate({ page: 'overview' }) }}>{t('fleetManage')}</Button>
+      <RemoveDeployment deployment={deployment} reload={reload} />
     </div>
     <details className="dt-fleet-details">
       <summary>{t('fleetDetails')}</summary>
@@ -207,7 +219,8 @@ export function FleetPage() {
       {data.error && <p className="dt-error">{data.error}</p>}
       <CloudGateway reload={reload} />
       <div className="dt-fleet-grid">
-        {data.deployments.map(deployment => <DeploymentCard key={deployment.id} deployment={deployment} run={act.run} busy={act.busy} />)}
+        {data.deployments.map(deployment => <DeploymentCard key={deployment.id} deployment={deployment} run={act.run} busy={act.busy}
+          reload={reload} />)}
       </div>
       <Hint>{data.configured ? t('fleetRegistry', { path: data.registryPath })
         : t('fleetRegistryMissing', { path: data.registryPath })}</Hint>
