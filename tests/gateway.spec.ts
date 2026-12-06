@@ -30,7 +30,8 @@ Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }
 }
 
-type AgentAccount = { login: string; push: boolean; invitation?: string }
+/** `repositories`, when set, limits push access to those `owner/name` repositories, as a fine-grained PAT does. */
+type AgentAccount = { login: string; push: boolean; invitation?: string; repositories?: string[] }
 
 /** Fake GitHub; `deviceTokens` maps a device code to its token response, and accepting an invitation grants push. */
 function gatewayFetch(member = true, login = 'member', agents: Record<string, AgentAccount> = {},
@@ -48,7 +49,8 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
       return new Response(null, { status: 204 })
     }
     if (agent && url.startsWith('https://api.github.com/repos/')) {
-      return agent.push ? Response.json({ permissions: { push: true } }) : Response.json({ message: 'Not Found' }, { status: 404 })
+      const repository = url.slice('https://api.github.com/repos/'.length)
+      return agent.push && (agent.repositories?.includes(repository) ?? true) ? Response.json({ permissions: { push: true } }) : Response.json({ message: 'Not Found' }, { status: 404 })
     }
     if (url.startsWith('https://api.github.com/repos/')) {
       return Response.json({ permissions: { push: pushable.includes(url.slice('https://api.github.com/repos/'.length)) } })
@@ -136,7 +138,7 @@ if request['operation'] == 'person':
 elif request['operation'] == 'deployment':
     deployment_id = request['id'] if request['id'].startswith('widgets') else 'widgets'
     print(json.dumps({
-        'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': 'example-org/widgets',
+        'id': deployment_id, 'profile': 'superagent-' + deployment_id, 'repository': request['repository'],
         'url': ${JSON.stringify(deploymentUrl)} if deployment_id == 'widgets' else 'http://127.0.0.1:%d' % (20000 + len(request['usedPorts'])),
         'stateDir': '/var/lib/dsh-superagent/people/member/deployments/' + deployment_id,
         'workspace': '/var/lib/dsh-superagent/people/member/worktrees/' + deployment_id,
@@ -876,4 +878,43 @@ it('lets one person run several deployments on a repository, each with its own a
   expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')).people[0].deployments
     .map((deployment: { id: string; agentLogin?: string }) => [deployment.id, deployment.agentLogin]))
     .toEqual([['widgets', 'reviewer-agent'], ['widgets-compiler', 'compiler-agent']])
+})
+
+it('writes a reconnected agent token for every deployment of that agent the token can push to', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-shared-agent-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch(true, 'member', {
+    'superagent-token-old-0000': { login: 'superagent', push: true },
+    'superagent-token-new-0000': { login: 'superagent', push: true },
+    'superagent-token-scoped-0': { login: 'superagent', push: true, repositories: ['example-org/widgets'] },
+    'compiler-agent-token-0000': { login: 'compiler-agent', push: true },
+  }))
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  for (const [id, repository] of [['widgets', 'example-org/widgets'], ['widgets-gears', 'example-org/gears'],
+    ['widgets-compiler', 'example-org/widgets'], ['widgets-unconnected', 'example-org/sprockets']]) {
+    await gateway.call('POST', '/gateway/api/deployment', { id, repository }, { cookie })
+  }
+  const save = (id: string, githubToken: string) => gateway.call('POST', `/gateway/api/deployment/${id}/credentials`,
+    { githubToken }, { cookie })
+  await save('widgets', 'superagent-token-old-0000')
+  await save('widgets-gears', 'superagent-token-old-0000')
+  await save('widgets-compiler', 'compiler-agent-token-0000')
+  const credentialWrites = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; id?: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials')
+    .map(request => [request.id, request.githubToken])
+  const before = credentialWrites().length
+
+  await save('widgets', 'superagent-token-new-0000')
+  expect(credentialWrites().slice(before)).toEqual([
+    ['widgets', 'superagent-token-new-0000'], ['widgets-gears', 'superagent-token-new-0000']])
+
+  const scoped = credentialWrites().length
+  await save('widgets', 'superagent-token-scoped-0')
+  expect(credentialWrites().slice(scoped)).toEqual([['widgets', 'superagent-token-scoped-0']])
 })
