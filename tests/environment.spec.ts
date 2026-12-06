@@ -132,6 +132,11 @@ describe('worker shims', () => {
         ['--repo', 'o/r', 'pr', 'review', '7', '--approve'],
         ['--repo=o/r', 'pr', 'review', '7', '-a'],
         ['pr', 'review', '7', '--approve=true'],
+        // `gh` reads bundled short flags one letter at a time, with a value-taking letter consuming the rest or the next word.
+        ['pr', 'review', '7', '-ab', 'LGTM'],
+        ['pr', 'review', '7', '-ra', 'LGTM'],
+        ['pr', 'review', '7', '-bLGTM', '-a'],
+        ['-Ro/r', 'pr', 'review', '7', '-ab', 'LGTM'],
       ]) {
         await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('agent-bot authored or committed the head commit') })
       }
@@ -189,6 +194,11 @@ describe('worker shims', () => {
       ['api', 'repos/o/r/pulls/7/reviews', '-X', 'POST', '-f', 'event=APPROVE', '-f', 'body=ok'],
       ['api', '-R', 'o/r', 'repos/o/r/pulls/7/reviews', '--raw-field=event=APPROVE', '-fcommit_id=abc123'],
       ['api', 'repos/o/r/pulls/7/reviews', '-Fevent=APPROVE'],
+      // After `--` every word is positional, a trailing value flag hides nothing, and bundled short flags are read one by one.
+      ['api', '-f', 'event=APPROVE', '--', 'repos/o/r/pulls/7/reviews'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-fevent=APPROVE', '-f'],
+      ['api', 'repos/o/r/pulls/7/reviews', '-if', 'event=APPROVE'],
+      ['api', '-iXPOST', 'repos/o/r/pulls/7/reviews', '-ifevent=APPROVE'],
     ]
     await setup('agent-bot')
     for (const args of approvals()) {
@@ -207,6 +217,9 @@ describe('worker shims', () => {
     expect((await exec(shim, approvals()[2]!)).stdout).toContain('event=APPROVE')
     // A commit_id that is not a SHA, standard input and an input that is not JSON are not checked, so they are refused.
     await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE', '-f', 'commit_id=$(id)'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
+    // An empty commit_id names no commit, so it does not fall back to the head.
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE', '-fcommit_id='])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
+    await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', payload({ event: 'APPROVE', commit_id: '' })])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('not a commit SHA') })
     await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', '-'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('standard input') })
     writeFileSync(join(dir, 'broken.json'), '{')
     await expect(exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '--input', join(dir, 'broken.json')])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('--input file') })
@@ -218,7 +231,7 @@ describe('worker shims', () => {
       await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     }
     const review = (id: number, state: string, login = 'Agent-Bot', commit = 'abc123'): Review => ({ id, user: { login }, commit_id: commit, state })
-    await setup([review(41, 'CHANGES_REQUESTED'), review(42, 'APPROVED')])
+    await setup([review(41, 'CHANGES_REQUESTED'), review(42, 'Approved')])
     for (const args of [['pr', 'review', '7', '--approve'], ['pr', 'review', '7', '-c', '-b', 'Note'],
       ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE'], ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=COMMENT', '-f', 'body=x']]) {
       await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('already reviewed commit abc123 of this pull request (review 42, APPROVED)') })
@@ -229,7 +242,7 @@ describe('worker shims', () => {
     // Editing the body of the review is not a new review.
     expect((await exec(shim, ['api', '-X', 'PUT', 'repos/o/r/pulls/7/reviews/42', '-f', 'body=build failed'])).stdout).toContain('reviews/42|-f|body=build failed')
     // Reviews of another commit or by another account, and dismissed reviews, do not count.
-    await setup([review(40, 'APPROVED', 'agent-bot', 'old999'), review(41, 'APPROVED', 'alice'), review(42, 'DISMISSED')])
+    await setup([review(40, 'APPROVED', 'agent-bot', 'old999'), review(41, 'APPROVED', 'alice'), review(42, 'dismissed')])
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
     expect((await exec(shim, ['pr', 'review', '7', '--comment', '-b', 'Note'])).stdout).toContain('pr|review|7|--comment|')
     const broken = program(join(dir, 'gh-agent'), `case "$*" in *pulls/7/reviews*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)

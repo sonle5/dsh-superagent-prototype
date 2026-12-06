@@ -186,43 +186,62 @@ const markWrites = [
  *   the state of a submitted review. Dismissed and pending reviews do not count.
  * The reviewed commit is the API request's `commit_id`, or the pull request's head. The command stops when the pull request,
  * the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
- * `commit_id` is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
+ * a present `commit_id`, empty included, is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
  * for an `--input` file.
  *
  * The subcommand is found by position among the non-flag words rather than by `"$1 $2"`: `gh` accepts its global flags
  * before the subcommand (`gh -R o/r pr review 7 --approve`), so reading only the first two arguments would let a review
- * written that way reach the CLI unguarded. Flags that take a value are skipped with their value, so a repo or body that
- * happens to read `pr` or `review` cannot pose as the subcommand.
+ * written that way reach the CLI unguarded. Words are read the way `gh` parses them: bundled short flags one letter at a
+ * time (`-ab`, `-ifevent=APPROVE`), a flag's value skipped with it, so a repo or body that happens to read `pr` or `review`
+ * cannot pose as the subcommand, and every word after `--` as positional.
  * @param github - The agent's CLI and login.
  * @param gates - Names of the check runs and commit statuses that wait for review approval.
  * @returns The shell lines.
  */
 function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates: readonly string[]): string {
   const cli = shellQuote(github.cli)
-  const reviewsOf = `.[] | select((.user.login | ascii_downcase) == ${JSON.stringify(github.login.toLowerCase())}) | .commit_id + " " + .state + " " + (.id | tostring)`
+  const reviewsOf = `.[] | select((.user.login | ascii_downcase) == ${JSON.stringify(github.login.toLowerCase())}) | .commit_id + " " + (.state | ascii_upcase) + " " + (.id | tostring)`
   return [
-    // Walk the arguments once. `take` swallows the value of a flag that has one, so a value that reads `pr` or
-    // `review` is never mistaken for the subcommand. Non-flag words are counted, not joined, so a value containing a
+    // `each` hands its visitor one word at a time and splits bundled short flags the way `gh` does: `-ab` is `-a -b`, and
+    // once a letter makes the visitor wait for a value (`pending`), the rest of the word is that value (`-bLGTM`). A value
+    // and every word after `--` reach the visitor whole. Non-flag words are counted, not joined, so a value containing a
     // space cannot shift the positions.
-    'event=; take=; takerepo=; repo=; n=0; word1=; word2=; word3=',
-    'for arg in "$@"; do',
-    '  if [ -n "$take" ]; then',
-    '    take=',
-    '    if [ -n "$takerepo" ]; then repo=$arg; takerepo=; fi',
-    '    continue',
+    'each() {',
+    '  visit=$1; shift',
+    '  for arg in "$@"; do',
+    '    if [ -n "$pending" ] || [ -n "$ended" ]; then "$visit" "$arg"; continue; fi',
+    '    case "$arg" in',
+    '      --) ended=1;;',
+    "      --*|-|''|[!-]*) \"$visit\" \"$arg\";;",
+    '      *) word=${arg#-}',
+    '        while [ -n "$word" ]; do',
+    '          "$visit" "-${word%"${word#?}"}"; word=${word#?}',
+    '          if [ -n "$pending" ] && [ -n "$word" ]; then "$visit" "$word"; word=; fi',
+    '        done;;',
+    '    esac',
+    '  done',
+    '}',
+    'event=; pending=; ended=; takerepo=; repo=; n=0; word1=; word2=; word3=',
+    'command_word() {',
+    '  if [ -n "$pending" ]; then',
+    '    pending=',
+    '    if [ -n "$takerepo" ]; then repo=$1; takerepo=; fi',
+    '    return',
     '  fi',
-    '  case "$arg" in',
-    '    -a|--approve|--approve=*) event=APPROVE;;',
-    '    -r|--request-changes|--request-changes=*) event=REQUEST_CHANGES;;',
-    '    -c|--comment|--comment=*) event=COMMENT;;',
-    '    -R|--repo) take=1; takerepo=1;;',
-    '    --repo=*) repo=${arg#--repo=};;',
-    '    -R?*) repo=${arg#-R};;',
-    '    --hostname|-b|--body|-F|--body-file|--hostname=*|--body=*|--body-file=*) take=1;;',
-    '    -*) ;;',
-    '    *) n=$((n + 1)); case $n in 1) word1=$arg;; 2) word2=$arg;; 3) word3=$arg;; esac;;',
-    '  esac',
-    'done',
+    '  if [ -z "$ended" ]; then',
+    '    case "$1" in',
+    '      -a|--approve|--approve=*) event=APPROVE; return;;',
+    '      -r|--request-changes|--request-changes=*) event=REQUEST_CHANGES; return;;',
+    '      -c|--comment|--comment=*) event=COMMENT; return;;',
+    '      -R|--repo) pending=1; takerepo=1; return;;',
+    '      --repo=*) repo=${1#--repo=}; return;;',
+    '      --hostname|-b|--body|-F|--body-file) pending=1; return;;',
+    '      -*) return;;',
+    '    esac',
+    '  fi',
+    '  n=$((n + 1)); case $n in 1) word1=$1;; 2) word2=$1;; 3) word3=$1;; esac',
+    '}',
+    'each command_word "$@"',
     'refuse() { printf \'gh: %s\\n\' "$1" >&2; exit 1; }',
     'target=',
     'if [ "$word1 $word2" = "pr review" ] && [ -n "$event" ]; then',
@@ -232,40 +251,45 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     '  url=${head% *}; path=${url#https://*/}; repopath=${path%/pull/*}; number=${path##*/pull/}; sha=${head##* }; target=1',
     'elif [ "$word1" = api ]; then',
     // `gh api` takes the endpoint as its first non-flag word and posts when it has fields or an input, unless a method is named.
-    '  event=; commit=; method=; sends=; input=; endpoint=; pending=; seen=',
-    '  field() { case "${1%%=*}" in event) event=$(printf \'%s\' "${1#*=}" | tr \'[:lower:]\' \'[:upper:]\');; commit_id) commit=${1#*=};; esac; }',
-    '  for arg in "$@"; do',
+    '  event=; commit=; nocommit=1; method=; sends=; input=; endpoint=; pending=; ended=; seen=',
+    '  field() { case "${1%%=*}" in event) event=$(printf \'%s\' "${1#*=}" | tr \'[:lower:]\' \'[:upper:]\');; commit_id) commit=${1#*=}; nocommit=;; esac; }',
+    '  api_word() {',
     '    if [ -n "$pending" ]; then',
-    '      case $pending in field) field "$arg";; method) method=$arg;; input) input=$arg;; esac',
-    '      pending=; continue',
+    '      case $pending in field) field "$1";; method) method=$1;; input) input=$1;; esac',
+    '      pending=; return',
     '    fi',
-    '    case "$arg" in',
-    '      -f|-F|--field|--raw-field) pending=field; sends=1;;',
-    '      --field=*|--raw-field=*) field "${arg#*=}"; sends=1;;',
-    '      -f?*|-F?*) field "${arg#-?}"; sends=1;;',
-    '      -X|--method) pending=method;;',
-    '      --method=*) method=${arg#--method=};;',
-    '      -X?*) method=${arg#-X};;',
-    '      --input) pending=input; sends=1;;',
-    '      --input=*) input=${arg#--input=}; sends=1;;',
-    '      -H|--header|-q|--jq|-t|--template|-p|--preview|--cache|--hostname|-R|--repo) pending=skip;;',
-    '      -*) ;;',
-    '      *) if [ -z "$seen" ]; then seen=1; elif [ -z "$endpoint" ]; then endpoint=$arg; fi;;',
-    '    esac',
-    '  done',
+    '    if [ -z "$ended" ]; then',
+    '      case "$1" in',
+    '        -f|-F|--field|--raw-field) pending=field; sends=1; return;;',
+    '        --field=*|--raw-field=*) field "${1#*=}"; sends=1; return;;',
+    '        -X|--method) pending=method; return;;',
+    '        --method=*) method=${1#--method=}; return;;',
+    '        --input) pending=input; sends=1; return;;',
+    '        --input=*) input=${1#--input=}; sends=1; return;;',
+    '        -H|--header|-q|--jq|-t|--template|-p|--preview|--cache|--hostname|-R|--repo) pending=skip; return;;',
+    '        -*) return;;',
+    '      esac',
+    '    fi',
+    '    if [ -z "$seen" ]; then seen=1; elif [ -z "$endpoint" ]; then endpoint=$1; fi',
+    '  }',
+    '  each api_word "$@"',
     '  method=$(printf \'%s\' "${method:-${sends:+POST}}" | tr \'[:lower:]\' \'[:upper:]\')',
     `  found=$(printf '%s' "\${endpoint%%\\?*}" | sed -n 's#^/\\{0,1\\}repos/\\([^/][^/]*/[^/][^/]*\\)/pulls/\\([0-9][0-9]*\\)/reviews/\\{0,1\\}$#\\1 \\2#p')`,
     '  if [ "$method" = POST ] && [ -n "$found" ]; then',
     '    repopath=${found% *}; number=${found##* }',
     '    if [ -n "$input" ]; then',
     "      [ \"$input\" = - ] && refuse 'a review posted from standard input is not checked, so it was not sent; pass the JSON with --input <file>.'",
-    `      read=$(jq -r '[(.event // "" | ascii_upcase), (.commit_id // "")] | join(" ")' < "$input") ||`,
+    // A present commit_id is prefixed with `=`, so an empty one stays apart from a missing one.
+    `      read=$(jq -r '[(.event // "" | ascii_upcase), (if has("commit_id") then "=" + (.commit_id | tostring) else "" end)] | join(" ")' < "$input") ||`,
     "        refuse 'could not read the event and commit_id of the --input file, so the review was not sent.'",
     '      event=${read% *}; commit=${read#* }',
+    '      case $commit in =*) commit=${commit#=}; nocommit=;; esac',
     '    fi',
     '    if [ -n "$event" ]; then',
-    `      sha=\${commit:-$(${cli} api "repos/$repopath/pulls/$number" --jq .head.sha)} ||`,
+    '      if [ -z "$nocommit" ]; then sha=$commit',
+    `      else sha=$(${cli} api "repos/$repopath/pulls/$number" --jq .head.sha) ||`,
     "        refuse 'could not read the pull request, so the review was not sent.'",
+    '      fi',
     "      case $sha in ''|*[!0-9a-fA-F]*) refuse \"commit_id $sha is not a commit SHA, so the review was not sent.\";; esac",
     '      target=1',
     '    fi',
