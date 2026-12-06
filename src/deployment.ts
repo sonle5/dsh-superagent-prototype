@@ -21,6 +21,8 @@ export const Config = s.object({
     .description('Control mode only: cloud gateway address Fleet offers for sign-in until a sign-in saves one in gateway.json. http(s), without a query or fragment; empty leaves the field blank.'),
   modelProxySyncMinutes: s.number().min(LIMITS.modelProxySyncMinutes.min).max(LIMITS.modelProxySyncMinutes.max).step(1).default(5)
     .description('Gateway mode only: minutes between gateway-side syncs that add model proxy upstreams and Anthropic account providers to every person\'s deployments; 0 disables the sync.'),
+  agentTokenRefreshMinutes: s.number().min(LIMITS.agentTokenRefreshMinutes.min).max(LIMITS.agentTokenRefreshMinutes.max).step(1).default(10)
+    .description('Gateway mode only: minutes between checks that renew expiring agent GitHub tokens; a token is renewed once it expires within three intervals. 0 disables renewal.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
   admissionContextMaxPages: s.number().min(LIMITS.admissionContextMaxPages.min).max(LIMITS.admissionContextMaxPages.max).step(1).default(10)
