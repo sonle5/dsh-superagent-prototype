@@ -1,11 +1,12 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, NO_PUSH, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, markReview, reviewTickets, runAsWorker, unmarkReview, verifyDirectory,
+  withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -69,13 +70,40 @@ describe('worker shims', () => {
     await expect(exec(join(bin, 'lark-cli'), ['im', '+chat-list'])).rejects.toMatchObject({ code: 1, stderr: 'lark-cli is unavailable: this installation has no Feishu bot.\n' })
     await expect(exec(join(bin, 'personal-gh'), [])).rejects.toMatchObject({ code: 1, stderr: 'personal-gh is blocked in this installation; use gh, which acts as agent-bot.\n' })
   })
-  it('keep `gh` and `lark-cli` working, and shim no `git`, when the blocked commands name the commands workers need', async () => {
+  it('keep `gh`, `git` and `lark-cli` working when the blocked commands name the commands workers need', async () => {
     const gh = program(join(dir, 'gh-agent'), 'echo gh "$@"'), lark = program(join(dir, 'lark-bot'), 'echo lark "$@"')
     const base = testDeployment()
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...base.github, cli: gh }, feishu: { ...base.feishu!, cli: lark } }), ['gh', 'git', 'lark-cli'], [])
     const bin = workerBin(dir)
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
-    expect(readdirSync(bin)).not.toContain('git')
+    program(join(dir, 'real', 'git'), 'echo git "$@"')
+    expect((await exec(join(bin, 'git'), ['status'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') } })).stdout).toBe('git status\n')
+  })
+  it('refuse `git push` in a review ticket\'s directory and below it, and run every other git command', async () => {
+    program(join(dir, 'real', 'git'), 'echo "git $* in $(pwd -P)"')
+    await writeEnvironment(testDeployment({ stateDir: dir, feishu: undefined }), [], [])
+    const bin = workerBin(dir)
+    const review = join(realpathSync(dir), 'tickets', 'review'), other = join(realpathSync(dir), 'tickets', 'other')
+    mkdirSync(join(review, 'sub'), { recursive: true }); mkdirSync(other)
+    symlinkSync(review, join(dir, 'review-link'))
+    await markReview(dir, 'review', join(dir, 'review-link'))
+    const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
+    const git = (cwd: string, ...args: string[]) => exec('git', args, { cwd, env, timeout: 10_000 })
+    for (const [cwd, args] of [[review, ['push']], [join(review, 'sub'), ['push', 'origin', 'HEAD']], [join(dir, 'review-link'), ['-c', 'a=b', 'push']],
+      [other, ['-C', review, 'push']], [other, ['-C', '..', '-C', 'review/sub', 'push']], [other, ['--git-dir', join(review, '.git'), 'push']],
+      [other, [`--work-tree=${review}`, 'push']]] as const) {
+      await expect(git(cwd, ...args)).rejects.toMatchObject({ code: 1, stderr: `${NO_PUSH}\n` })
+    }
+    expect((await git(review, 'status')).stdout).toBe(`git status in ${review}\n`)
+    expect((await git(review, '-c', 'push.default=current', 'log')).stdout).toBe(`git -c push.default=current log in ${review}\n`)
+    expect((await git(other, 'push')).stdout).toBe(`git push in ${other}\n`)
+    // A sibling whose name starts with the review directory's name is not below it.
+    mkdirSync(`${review}-2`)
+    expect((await git(`${review}-2`, 'push')).stdout).toBe(`git push in ${review}-2\n`)
+    await unmarkReview(dir, 'review')
+    await unmarkReview(dir, 'review')
+    expect(readdirSync(reviewTickets(dir))).toEqual([])
+    expect((await git(review, 'push')).stdout).toBe(`git push in ${review}\n`)
   })
   it('mark the bodies of comments and reviews the worker posts, so the Source does not read them as a person\'s', async () => {
     const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
@@ -286,7 +314,7 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [])
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
     // `github-linked-at` records when the agent's token was saved, which starts its rate-limit budget.
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
@@ -303,7 +331,7 @@ describe('worker shims', () => {
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
     legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
-    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
   })
 })

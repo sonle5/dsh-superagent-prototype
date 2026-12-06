@@ -9,7 +9,7 @@ import { key, latestAssignment, latestReport, liveTicket, runningAssignment, thr
 import type { AssessmentOutcome, Assignment, AssignmentFailure, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket,
   TicketInput, Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
-import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { markReview, runAsWorker, unmarkReview, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects, type ResultSettlement } from '../app/effects.ts'
@@ -550,9 +550,10 @@ export class DshExecutor implements Executor {
    */
   private async removeWorkspace(ticketId: string, notify = true): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
-    const directory = ticket?.execution?.directory
+    const execution = ticket?.execution
+    const directory = execution?.directory
     const root = this.root()
-    if (!ticket || liveTicket(ticket) || !directory) return
+    if (!ticket || liveTicket(ticket) || !execution || !directory) return
     const keep = (work: string): void => {
       if (notify) this.host.store.atomic(() => { this.host.sessions.notify(...unpushedWorkNotice(ticketId, directory, capText(work))) })
     }
@@ -567,6 +568,7 @@ export class DshExecutor implements Executor {
     // one at a time and no worker of it runs meanwhile; a ticket that resumed during the check keeps its workspace.
     if (liveTicket(this.host.store.tickets.get(ticketId) ?? ticket)) return
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', REMOVE_WORKSPACE, 'sh', directory], root, this.host.lifetime)
+    await unmarkReview(this.host.machine.stateDir, execution.name)
     if (!notify) this.host.store.atomic(() => { this.host.sessions.notify(...workspaceRemovedNotice(ticketId, directory)) })
   }
   /**
@@ -709,6 +711,9 @@ export class DshExecutor implements Executor {
     if (!await exists(workspace)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
+    }
+    if (source?.source === 'github' && source.meta.kind === 'review_request' && ticket.execution) {
+      await markReview(this.host.machine.stateDir, ticket.execution.name, workspace)
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)

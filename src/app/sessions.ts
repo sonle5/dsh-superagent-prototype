@@ -8,6 +8,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
+import { NO_PUSH } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { RoleModel } from '../policy.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -87,11 +88,11 @@ const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeout
   + 'as a waiting step holds back new candidates.'
 /** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
 const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
-/** `git push` at a command position, as `SLEEP` places it, with git's global options such as `-C <path>` before `push`. */
-const GIT_PUSH = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/
-/** What a review ticket's worker is told when its command would push: the review is its only deliverable. */
-const NO_PUSH = 'This ticket reviews a pull request; its deliverable is the review, so it pushes no commits. '
-  + 'Submit the changes you want with `gh pr review --request-changes` and leave the commits to the author.'
+/**
+ * `git push` at a command position, as `SLEEP` places it, after any `NAME=value` assignments and with git's global options
+ * such as `-C <path>` before `push`.
+ */
+const GIT_PUSH = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*\/)?git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/
 /**
  * The main Session's guard: it refuses a bash command that runs sleep or asks to hold the step longer than 30 seconds, and a
  * job wait longer than 5 seconds. Under `standard`, as a main Session created before the router preset runs, the shell holds
@@ -479,7 +480,7 @@ export class Sessions {
   /**
    * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
    * ended. A ticket that a GitHub review request started may not run `git push` in bash or pwsh, since its deliverable is the
-   * review; the check matches the command text, so a script that pushes is not caught. A failed or blocked worker keeps its
+   * review; the check matches the command text, and the `git` shim refuses a push that a script runs in the ticket's directory. A failed or blocked worker keeps its
    * tools, so a person may continue it in its Session; only automated input waits (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */

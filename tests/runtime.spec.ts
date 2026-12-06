@@ -1082,12 +1082,12 @@ it('runs setup again while the Feishu bot check failed, and restores the process
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
   // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'personal-gh'])
   expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
@@ -1115,10 +1115,10 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'personal-gh'])
   await save([])
   // The moment the agent's token was saved sits beside the shims, for the token's own rate-limit budget.
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'github-linked-at', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -1850,7 +1850,7 @@ it('refuses git push in a review ticket\'s worker and leaves other tickets\' wor
   const comment = commentTrigger({ id: 4, body: '@agent-bot please review', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/64#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 64, isPr: true }, 'conversation', 'agent-bot')
   const { sessionId } = await acceptedTicket({ ...comment, id: 'review-request-64', meta: { number: 64, isPr: true, prAuthor: 'alice', kind: 'review_request' } })
   const review = guards.get(sessionId)!
-  for (const command of ['git push origin HEAD:feature/x', 'cd repo && git -C ../x push', 'git -c push.default=current push', '/usr/bin/git push -f']) {
+  for (const command of ['git push origin HEAD:feature/x', 'cd repo && git -C ../x push', 'git -c push.default=current push', '/usr/bin/git push -f', 'GIT_SSH_COMMAND=ssh git push', 'FOO=1 BAR= git push origin HEAD', 'cd x && GIT_TRACE=1 git push']) {
     expect(review(bash(command))).toMatch(/^This ticket reviews a pull request/)
     expect(review({ name: 'pwsh', arguments: { command } })).toMatch(/^This ticket reviews a pull request/)
   }
