@@ -954,6 +954,113 @@ it('records tunnel-down through renew when a connect\'s tunnel port never opens,
   expect(result.renew).toContain('Wants=dsh-superagent-person-alice-cluster-mi355x-a.service\n')
 })
 
+// A connected cluster for status, with every cluster call answered by `answer` and the views stubbed.
+const statusFixture = (answer: string[]) => [
+  'import fcntl, json, os, runpy, sys, tempfile',
+  'from pathlib import Path',
+  `module = runpy.run_path(${JSON.stringify(script)})['cluster_status'].__globals__`,
+  'base = Path(tempfile.mkdtemp())',
+  "directory = base / 'clusters' / 'alice' / 'a'",
+  'directory.mkdir(parents=True)',
+  "(directory / 'agent-token').write_text('old-agent-token')",
+  "(directory / 'minter-token').write_text('minter-token-fixture-0123456789')",
+  "(directory / 'cluster.json').write_text(json.dumps({'name': 'a', 'namespace': 'supercompiler', 'port': 8400,",
+  "    'caData': 'Q0E=', 'tlsServerName': '10.0.0.10', 'state': 'tunnel-down'}))",
+  "module['write_cluster_views'] = lambda login, root: [module['cluster_index_entry'](settings)",
+  "                                                     for _directory, settings in module['cluster_entries'](login, root)]",
+  'def lock_is_free():',
+  "    with open(base / 'model-proxies.lock', 'a+') as handle:",
+  '        try:',
+  '            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)',
+  '        except BlockingIOError:',
+  '            return False',
+  '        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)',
+  '        return True',
+  'calls = []',
+  'def cluster_call(settings, method, path, token, body=None):',
+  ...answer.map(line => `    ${line}`),
+  "module['cluster_call'] = cluster_call",
+  "request = {'operation': 'cluster', 'action': 'status', 'login': 'alice', 'name': 'a', 'gatewayUser': 'gateway',",
+  "           'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': str(base)}",
+]
+
+it('probes a cluster for status without holding the lock, then records the result', () => {
+  const output = execFileSync('python3', ['-c', [
+    ...statusFixture([
+      'calls.append([path, lock_is_free()])',
+      "if path.endswith('/token'):",
+      "    return 201, {'status': {'token': 'new-agent-token', 'expirationTimestamp': '2026-12-07T00:00:00Z'}}",
+      'return 200, None',
+    ]),
+    "result = module['cluster_status'](request, False)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "sys.stdout.write(json.dumps({'result': result, 'calls': calls, 'state': recorded['state'],",
+    "    'expiresAt': recorded['expiresAt'], 'token': (directory / 'agent-token').read_text()}))",
+  ].join('\n')], { encoding: 'utf8' })
+  const result = JSON.parse(output) as { result: Record<string, unknown>; calls: [string, boolean][]; state: string; expiresAt: string; token: string }
+  // /readyz with the old token, the TokenRequest, /readyz with the new token: none of them under the lock.
+  expect(result.calls).toEqual([
+    ['/readyz', true],
+    ['/api/v1/namespaces/supercompiler/serviceaccounts/nexus-compiler-agent/token', true],
+    ['/readyz', true],
+  ])
+  expect(result.result).toMatchObject({ name: 'a', state: 'connected', expiresAt: '2026-12-07T00:00:00Z' })
+  expect(result).toMatchObject({ state: 'connected', expiresAt: '2026-12-07T00:00:00Z', token: 'new-agent-token' })
+})
+
+it('drops a status probe whose cluster was removed or reconnected while it ran', () => {
+  const output = execFileSync('python3', ['-c', [
+    ...statusFixture([
+      "if path.endswith('/token'):",
+      '    change(directory)',
+      "    return 201, {'status': {'token': 'new-agent-token', 'expirationTimestamp': '2026-12-07T00:00:00Z'}}",
+      'return 200, None',
+    ]),
+    'import shutil',
+    'results = {}',
+    "change = lambda directory: shutil.rmtree(directory)",
+    'try:',
+    "    module['cluster_status'](request, False)",
+    'except module["OnboardingError"] as error:',
+    "    results['removed'] = [str(error), directory.exists()]",
+    'directory.mkdir(parents=True)',
+    "(directory / 'agent-token').write_text('old-agent-token')",
+    "(directory / 'cluster.json').write_text(json.dumps({'name': 'a', 'namespace': 'supercompiler', 'port': 8400,",
+    "    'caData': 'Q0E=', 'tlsServerName': '10.0.0.10', 'state': 'tunnel-down'}))",
+    'def reconnect(directory):',
+    "    settings = json.loads((directory / 'cluster.json').read_text())",
+    "    (directory / 'cluster.json').write_text(json.dumps({**settings, 'port': 8401}))",
+    'views = []',
+    "write_views = module['write_cluster_views']",
+    "module['write_cluster_views'] = lambda login, root: views.append(login) or write_views(login, root)",
+    'change = reconnect',
+    "result = module['cluster_status'](request, False)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "results['reconnected'] = [result['state'], recorded['port'], recorded['state'], (directory / 'agent-token').read_text(),",
+    '    len(views)]',
+    'def renew(directory):',
+    "    settings = json.loads((directory / 'cluster.json').read_text())",
+    "    (directory / 'agent-token').write_text('renewed-agent-token')",
+    "    (directory / 'cluster.json').write_text(json.dumps({**settings, 'state': 'connected',",
+    "        'issuedAt': '2026-12-06T12:00:00Z', 'expiresAt': '2026-12-07T12:00:00Z'}))",
+    'change = renew',
+    "result = module['cluster_status'](request, False)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "results['renewed'] = [result['state'], result['expiresAt'], recorded['issuedAt'], recorded['expiresAt'],",
+    "    (directory / 'agent-token').read_text(), len(views)]",
+    'sys.stdout.write(json.dumps(results))',
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual({
+    // No token is written into a removed cluster's directory.
+    removed: ['cluster is not connected', false],
+    // The reconnect's settings stand; the probe of the old connection is not recorded over them, and the views are
+    // written so the answer matches them.
+    reconnected: ['tunnel-down', 8401, 'tunnel-down', 'old-agent-token', 1],
+    // A renew that ran meanwhile keeps its token and times; the probe's older token does not replace them.
+    renewed: ['connected', '2026-12-07T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-07T12:00:00Z', 'renewed-agent-token', 2],
+  })
+})
+
 it('defaults the TLS server name to the API host', () => {
   const output = execFileSync('python3', ['-c', [
     'import json, runpy, sys',
