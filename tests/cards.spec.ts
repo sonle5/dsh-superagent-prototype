@@ -101,7 +101,12 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['Feishu is read as the bot, never as a person', 'cli', ['Feishu uses --as bot; unavailable content does not authorize switching to the user\'s identity.']],
   ['Every GitHub message says an automated agent wrote it', 'team/communication',
     ['Begin every message posted on GitHub, including comments, review replies and PR descriptions, with this line: This is by an automated agent, not a human.']],
-  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size']],
+  ['A review is approved by a review on the same head commit, not only on a push', 'team/delivery',
+    ['another review on the same head commit, without a push, so that a change the issue, review or checks ask for shows in the review\'s state; once no finding of yours is open',
+      'post an `APPROVE` review on it; while one is open, submit `--request-changes`',
+      'Treat no count or limit on reviews as a GitHub rule'],
+    ['one review per head', 'one-review-per-head']],
+  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size', 'one review per head']],
 ]
 const textOf = (file: string) => file === '*' ? composePrompt(defaultPrompts(), 'orchestrator') + composePrompt(defaultPrompts(), 'worker')
   : file.startsWith('skill ') ? bundledSkills[file.slice(6) as 'github' | 'feishu'].content : promptFile(file)

@@ -14,6 +14,11 @@ Report ready without waiting for approvals, and enable auto-merge when they arri
 Otherwise a person merges the PR; say so in your report.
 Withdraw auto-merge with `<merge CLI> pr merge <number> --disable-auto --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY` as soon as any of these stops holding, such as when a review requests changes, and before you push to the PR; enable it again once they hold for the new head.
 Never approve or merge on behalf of a reviewer.
+When the rules name you as the reviewer of a PR by someone else, which you did not open and whose commits are not yours, review it with a review on its head commit.
+Review again, as another review on the same head commit, without a push, so that a change the issue, review or checks ask for shows in the review's state; once no finding of yours is open and the checks the issue names pass, post an `APPROVE` review on it; while one is open, submit `--request-changes`.
+GitHub allows several reviews from one account on one commit, and they take effect in order, so if GitHub refuses a review, read the refusal rather than assume such a rule.
+Treat no count or limit on reviews as a GitHub rule.
+An approval need not come from a person unless the repository's protection or ruleset asks a person for one; read the repository's protection before calling an approval missing.
 Credit each person who reviews a PR you opened, once per PR, on every commit of the PR branch: when a human reviewer's feedback on it is first assessed, rewrite the branch so each of its commits carries one `Co-authored-by: <name or login> <id+login@users.noreply.github.com>` trailer per person credited so far, with the id from `gh api users/<login> --jq .id`.
 Withdraw auto-merge first as above.
 Run `git fetch origin`, set `base=$(git merge-base HEAD origin/<base branch>)` with the base branch from `gh pr view <number> --json baseRefName` and `old=$(git rev-parse origin/<head branch>)`, then run `FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f --msg-filter 'git interpret-trailers --if-exists addIfDifferent --trailer "<trailer>"' $base..HEAD` with one `--trailer` per person credited, which changes only commit messages, and push with `git push --force-with-lease=<head branch>:$old`; if the push is rejected, stop and report.
