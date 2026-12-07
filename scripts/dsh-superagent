@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -40,8 +41,24 @@ def tmux_socket(profile):
     return 'dsh-superagent-' + hashlib.sha256(profile.encode()).hexdigest()[:16]
 
 
+def terminal_shell_patch():
+    """Return a terminal-controller patch that gives terminals bash when this account's shell refuses logins, else ''.
+
+    Service accounts have `nologin` or `false` as their login shell; DSH rejects such a default shell for terminals.
+    """
+    shell = os.environ.get('SHELL') or pwd.getpwuid(os.getuid()).pw_shell
+    if Path(shell).name not in ('nologin', 'false'):
+        return ''
+    return ('- id: terminal-controller\n'
+            '  config:\n'
+            '    shell:\n'
+            '      path: "/bin/bash"\n'
+            '      name: bash\n'
+            '      args: ["-i"]\n')
+
+
 def private_state_overlay(profile):
-    """Write the profile-local Session and workspace roots used by this service."""
+    """Write the profile-local Session and workspace roots, and a terminal shell for service accounts."""
     home = Path(os.environ.get('DSH_HOME') or Path.home() / '.dsh').expanduser().absolute()
     root = home / 'profiles' / profile / 'runtime'
     path = control(profile) / 'dsh-home.yml'
@@ -53,7 +70,8 @@ def private_state_overlay(profile):
         f'    root: {json.dumps(str(root / "sessions"))}\n'
         '- id: storage-json\n'
         '  config:\n'
-        f'    root: {json.dumps(str(root / "storages"))}\n')
+        f'    root: {json.dumps(str(root / "storages"))}\n'
+        + terminal_shell_patch())
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)
     return path
