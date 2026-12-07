@@ -1816,6 +1816,7 @@ def cluster_status(request, dry):
     directory = cluster_root(login, base) / name
     with model_proxy_lock(base):
         settings = read_json_file(directory / "cluster.json")
+        agent_token = read_secret(directory / "agent-token")
     if settings is None:
         raise OnboardingError("cluster is not connected")
     # The probe makes up to three calls through the tunnel; holding the lock across them would stall every connect,
@@ -1826,15 +1827,16 @@ def cluster_status(request, dry):
         recorded = read_json_file(directory / "cluster.json")
         if recorded is None:
             raise OnboardingError("cluster is not connected")
-        # A connect or renew may have changed the cluster meanwhile; a probe of the old connection is not recorded.
-        if cluster_connection(recorded) != cluster_connection(settings):
-            return cluster_index_entry(recorded)
-        # A CA found on first contact is kept, as is a renew's token and times unless this probe minted a newer one.
-        recorded.update({"state": state, "caData": recorded.get("caData") or probed.get("caData")})
-        if token:
-            write(directory / "agent-token", token)
-            recorded.update({key: probed[key] for key in ("issuedAt", "expiresAt")})
-        write(directory / "cluster.json", json.dumps(recorded))
+        # A connect or renew may have changed the cluster or its token meanwhile and recorded its own state; a probe
+        # of the old connection or token is not recorded over it.
+        if (cluster_connection(recorded) == cluster_connection(settings)
+                and read_secret(directory / "agent-token") == agent_token):
+            # A CA found on first contact is kept.
+            recorded.update({"state": state, "caData": recorded.get("caData") or probed.get("caData")})
+            if token:
+                write(directory / "agent-token", token)
+                recorded.update({key: probed[key] for key in ("issuedAt", "expiresAt")})
+            write(directory / "cluster.json", json.dumps(recorded))
         entries = write_cluster_views(login, base)
     return next(item for item in entries if item["name"] == name)
 

@@ -956,17 +956,34 @@ it('drops a status probe whose cluster was removed or reconnected while it ran',
     'def reconnect(directory):',
     "    settings = json.loads((directory / 'cluster.json').read_text())",
     "    (directory / 'cluster.json').write_text(json.dumps({**settings, 'port': 8401}))",
+    'views = []',
+    "write_views = module['write_cluster_views']",
+    "module['write_cluster_views'] = lambda login, root: views.append(login) or write_views(login, root)",
     'change = reconnect',
     "result = module['cluster_status'](request, False)",
     "recorded = json.loads((directory / 'cluster.json').read_text())",
-    "results['reconnected'] = [result['state'], recorded['port'], recorded['state'], (directory / 'agent-token').read_text()]",
+    "results['reconnected'] = [result['state'], recorded['port'], recorded['state'], (directory / 'agent-token').read_text(),",
+    '    len(views)]',
+    'def renew(directory):',
+    "    settings = json.loads((directory / 'cluster.json').read_text())",
+    "    (directory / 'agent-token').write_text('renewed-agent-token')",
+    "    (directory / 'cluster.json').write_text(json.dumps({**settings, 'state': 'connected',",
+    "        'issuedAt': '2026-12-06T12:00:00Z', 'expiresAt': '2026-12-07T12:00:00Z'}))",
+    'change = renew',
+    "result = module['cluster_status'](request, False)",
+    "recorded = json.loads((directory / 'cluster.json').read_text())",
+    "results['renewed'] = [result['state'], result['expiresAt'], recorded['issuedAt'], recorded['expiresAt'],",
+    "    (directory / 'agent-token').read_text(), len(views)]",
     'sys.stdout.write(json.dumps(results))',
   ].join('\n')], { encoding: 'utf8' })
   expect(JSON.parse(output)).toEqual({
     // No token is written into a removed cluster's directory.
     removed: ['cluster is not connected', false],
-    // The reconnect's settings stand; the probe of the old connection is not recorded over them.
-    reconnected: ['tunnel-down', 8401, 'tunnel-down', 'old-agent-token'],
+    // The reconnect's settings stand; the probe of the old connection is not recorded over them, and the views are
+    // written so the answer matches them.
+    reconnected: ['tunnel-down', 8401, 'tunnel-down', 'old-agent-token', 1],
+    // A renew that ran meanwhile keeps its token and times; the probe's older token does not replace them.
+    renewed: ['connected', '2026-12-07T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-07T12:00:00Z', 'renewed-agent-token', 2],
   })
 })
 
