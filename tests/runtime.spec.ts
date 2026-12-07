@@ -435,6 +435,32 @@ it('publishes no fallback result when a worker drops its ticket', async () => {
   expect(replies).toHaveLength(0)
 })
 
+it('discards a fallback result that Replies refuses because its ticket ended with a closed PR', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const main = agents.get(runtime.masterId)!
+  main.status = 'running'
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed' })
+  const closed = { number: 42, state: 'closed', merged: false, closed_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/pull/42',
+    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
+  await observePull(runtime.context(githubKind), closed)
+  const ended = runtime.store.tickets.get(ticket.id)!
+  expect(ended.ended).toMatchObject({ outcome: 'closed' })
+  const report = latestAssignment(ended)!.report!
+  expect(() => runtime.engine.reply({ purpose: 'result', ticketId: ticket.id, text: 'Done.' })).toThrow(UserError)
+  // The relay of the ready report queued the fallback.
+  await runtime.idle()
+  expect(runtime.effects.pending('result-fallback')).toBe(true)
+  // The orchestrator ends each turn, including the one the closed PR's notice starts, without replying.
+  await vi.waitFor(() => {
+    main.inbox.nextStep.length = 0
+    main.status = 'idle'
+    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent: main, status: 'idle' } as never)
+    expect(runtime.effects.pending('result-fallback')).toBe(false)
+  }, { timeout: 5000 })
+  expect(runtime.store.replyStatus(resultReplyId(ticket.id, report))).toBeUndefined()
+})
+
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
   const { sessionId, ticket } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
@@ -1301,6 +1327,21 @@ it('keeps an ended ticket\'s workspace that holds only an untracked file without
   await vi.waitFor(() => expect(removals()).toEqual([expect.objectContaining({ argv: expect.arrayContaining([kept]) })]))
   await vi.waitFor(() => expect(injected()).toContain('workspace_removed'))
   expect(runtime.health.worker?.state).not.toBe('error')
+})
+
+it('reports a check of unpushed work that fails with no output as what it was doing, not as the script it ran', async () => {
+  const { ticket } = await acceptedTicket()
+  const directory = runtime.store.tickets.get(ticket.id)!.execution!.directory
+  // A killed check prints nothing: its stderr is empty and its exit status says nothing about why it stopped.
+  answers[`sh -c ${UNPUSHED_WORK} sh ${directory}`] = new Error('')
+  runtime.engine.stopTicket(ticket.id)
+  await runtime.idle()
+  await vi.waitFor(() => expect(runtime.health.worker).toMatchObject({ state: 'error' }))
+  const detail = runtime.health.worker?.detail ?? ''
+  expect(detail).toContain(`the check of ${directory} for work no remote has`)
+  // The guard's own source is not the failure: none of it reaches the entry.
+  expect(detail).not.toContain('ls-remote')
+  expect(detail).not.toContain('find "$1"')
 })
 
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {

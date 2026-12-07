@@ -372,6 +372,16 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
         .end(JSON.stringify({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' }))
       return
     }
+    if (request.url === '/gateway/api/deployment/widgets' && request.method === 'DELETE'
+      && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ id: 'widgets', removed: true, archive: '/var/lib/dsh-superagent/archive/widgets-1' }))
+      return
+    }
+    if (request.url === '/gateway/api/deployment/missing' && request.method === 'DELETE') {
+      response.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'Deployment not found: missing' }))
+      return
+    }
     response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
   })
   await new Promise<void>((resolve, reject) => {
@@ -429,6 +439,10 @@ it('signs the Fleet controller in to a gateway and stores only the gateway sessi
     { 'x-dsh-superagent-native': nativeToken(state)! }))
     .toEqual({ status: 200, body: { saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' } })
   expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('agent-github-token-1234')
+  expect(await call('DELETE', 'gateway/deployment/widgets'))
+    .toEqual({ status: 200, body: { id: 'widgets', removed: true, archive: '/var/lib/dsh-superagent/archive/widgets-1' } })
+  expect(await call('DELETE', 'gateway/deployment/missing'))
+    .toEqual({ status: 404, body: { error: 'Deployment removal failed: Deployment not found: missing' } })
 })
 
 it('signs a fresh controller in to the gateway address it is given and writes gateway.json itself', async () => {

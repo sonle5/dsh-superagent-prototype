@@ -457,6 +457,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       url: 'http://127.0.0.1:3082', stateDir: '/tmp/fixture-deployment', workspace: '/tmp/fixture-workspace',
     },
   }) },
+  'DELETE gateway/deployment/:id': { answer: ({ params }) => {
+    if (!server.fleet.deployments.some(deployment => deployment.id === params.id)) {
+      return refuse(404, `Deployment not found: ${params.id}`)
+    }
+    server.fleet.deployments = server.fleet.deployments.filter(deployment => deployment.id !== params.id)
+    return { id: params.id, removed: true, archive: `/srv/dsh-superagent/archive/${params.id}` }
+  } },
   'POST gateway/deployment/:id/credentials': { body: true, answer: () => ({
     saved: true, revision: 1, restarting: true, agentLogin: 'fixture-agent',
   }) },

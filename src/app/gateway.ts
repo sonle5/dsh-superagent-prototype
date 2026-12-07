@@ -96,10 +96,14 @@ const DeviceCode = z.object({
   expires_in: z.number().int().positive(),
   interval: z.number().int().positive().default(5),
 })
-const DeviceToken = z.union([
-  z.object({ access_token: z.string().min(1) }),
-  z.object({ error: z.string() }),
-])
+// An OAuth app with expiring user tokens also returns a rotating refresh token and both lifetimes in seconds.
+const DeviceTokenGrant = z.object({
+  access_token: z.string().min(1),
+  refresh_token: z.string().min(1).optional(),
+  expires_in: z.number().positive().optional(),
+  refresh_token_expires_in: z.number().positive().optional(),
+})
+const DeviceToken = z.union([DeviceTokenGrant, z.object({ error: z.string() })])
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/) })
 const OnboardingDeployment = Deployment.extend({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase deployment id'),
@@ -108,6 +112,16 @@ const OnboardingDeployment = Deployment.extend({
 const RepositoryPermissions = z.object({ permissions: z.object({ push: z.boolean() }).optional() })
 const RepositoryInvitations = z.array(z.object({ id: z.number().int(), repository: z.object({ full_name: z.string() }) }))
 const AgentToken = z.string().regex(/^[A-Za-z0-9_-]{20,255}$/, 'GitHub token')
+/** Refresh state of one person's agent account; `expiresAt` and `refreshExpiresAt` are epoch milliseconds. */
+const AgentTokenEntry = z.object({
+  login: z.string(),
+  deploymentId: z.string(),
+  agentLogin: z.string(),
+  refreshToken: z.string().min(1),
+  expiresAt: z.number(),
+  refreshExpiresAt: z.number().optional(),
+})
+type AgentTokenEntry = z.infer<typeof AgentTokenEntry>
 const OnboardingCredentials = z.object({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'lowercase deployment id'),
   cli: z.string().refine(isAbsolute, 'Absolute path'),
@@ -180,6 +194,11 @@ const LifecycleResult = z.object({
 const DeploymentStatus = z.object({
   id: z.string().min(1),
   state: z.string().min(1),
+})
+const RemoveResult = z.object({
+  id: z.string().min(1),
+  removed: z.literal(true),
+  archive: z.string().min(1),
 })
 const DeploymentLogs = z.object({
   id: z.string().min(1),
@@ -286,6 +305,53 @@ function saveRegistry(stateDir: string, registry: RegistryConfig): void {
   const temporary = `${path}.${process.pid}.tmp`
   writeFileSync(temporary, `${JSON.stringify(registry)}\n`, { encoding: 'utf8', mode: 0o600 })
   renameSync(temporary, path)
+}
+
+function loadAgentTokens(stateDir: string): AgentTokenEntry[] {
+  const path = join(stateDir, 'agent-tokens.json')
+  if (!existsSync(path)) return []
+  try { return z.array(AgentTokenEntry).parse(JSON.parse(readFileSync(path, 'utf8')) as unknown) }
+  catch { throw new GatewayError(503, 'The gateway agent token store is invalid') }
+}
+
+function saveAgentTokens(stateDir: string, entries: AgentTokenEntry[]): void {
+  const path = join(stateDir, 'agent-tokens.json')
+  const temporary = `${path}.${process.pid}.tmp`
+  writeFileSync(temporary, `${JSON.stringify(entries)}\n`, { encoding: 'utf8', mode: 0o600 })
+  renameSync(temporary, path)
+}
+
+/**
+ * Replace the refresh state of a person's agent account. A grant without a refresh token, such as a pasted PAT or a token of an
+ * OAuth app that opted out of token expiration, only removes the old state.
+ * @param stateDir Gateway state directory that holds `agent-tokens.json`.
+ * @param login Person who owns the deployment.
+ * @param deploymentId Deployment the grant was saved into.
+ * @param agentLogin Agent account the grant signs in to.
+ * @param grant Token response from GitHub, or `undefined` for a token without refresh state.
+ * @param supersedes Refresh token the caller read before contacting GitHub. When given, the store changes only while the saved
+ * entry still holds that refresh token, so a renewal that finishes after a reconnect leaves the reconnect's grant in place.
+ * @returns `false` when `supersedes` no longer matches the saved entry and nothing was changed; otherwise `true`.
+ */
+function storeAgentToken(
+  stateDir: string, login: string, deploymentId: string, agentLogin: string, grant: z.infer<typeof DeviceTokenGrant> | undefined,
+  supersedes?: string,
+): boolean {
+  const entries = loadAgentTokens(stateDir)
+  const owns = (entry: AgentTokenEntry): boolean =>
+    entry.login === login && entry.agentLogin.toLowerCase() === agentLogin.toLowerCase()
+  if (supersedes !== undefined && entries.find(owns)?.refreshToken !== supersedes) return false
+  const kept = entries.filter(entry => !owns(entry))
+  if (grant?.refresh_token === undefined || grant.expires_in === undefined) {
+    if (kept.length !== entries.length) saveAgentTokens(stateDir, kept)
+    return true
+  }
+  const now = Date.now()
+  saveAgentTokens(stateDir, [...kept, {
+    login, deploymentId, agentLogin, refreshToken: grant.refresh_token, expiresAt: now + grant.expires_in * 1000,
+    ...grant.refresh_token_expires_in === undefined ? {} : { refreshExpiresAt: now + grant.refresh_token_expires_in * 1000 },
+  }])
+  return true
 }
 
 function personDeployments(registry: RegistryConfig, login: string): DeploymentConfig[] {
@@ -556,6 +622,39 @@ async function saveAgentCredentials(
     }),
   }))
   return { saved: saved.saved, revision: saved.revision, restarting: saved.restarting || await checkSetup(deployment), agentLogin }
+}
+
+/**
+ * Exchange an agent account's refresh token for a new token and write it into every deployment of that account, as a reconnect
+ * does. GitHub rotates the refresh token on each exchange, so the new refresh state is saved before the token is used.
+ * @param fetcher GitHub HTTP client.
+ * @param stateDir Gateway state directory that holds the registry and `agent-tokens.json`.
+ * @param entry Refresh state to renew.
+ * @throws GatewayError when GitHub refuses the refresh token, the deployment is gone, or saving the credentials fails. A refused
+ * refresh token or a missing deployment also removes the refresh state, since only a reconnect can replace it. When a reconnect
+ * replaced `entry` while GitHub was answering, the reconnect's refresh state and token stay and the renewal changes nothing.
+ */
+async function renewAgentToken(fetcher: FetchLike, stateDir: string, entry: AgentTokenEntry): Promise<void> {
+  const registry = loadRegistry(stateDir)
+  const token = await githubJson(fetcher, GITHUB_TOKEN_URL, DeviceToken, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    body: JSON.stringify({ client_id: registry.githubClientId, grant_type: 'refresh_token', refresh_token: entry.refreshToken }),
+  })
+  if ('error' in token) {
+    if (token.error === 'bad_refresh_token') {
+      storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined, entry.refreshToken)
+    }
+    throw new GatewayError(502, `GitHub refused the refresh token of ${entry.agentLogin}: ${token.error}`)
+  }
+  const githubToken = AgentToken.parse(token.access_token)
+  if (!storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, token, entry.refreshToken)) return
+  const deployment = findDeployment(registry, entry.login, entry.deploymentId)
+  if (deployment === undefined) {
+    storeAgentToken(stateDir, entry.login, entry.deploymentId, entry.agentLogin, undefined, token.refresh_token)
+    throw new GatewayError(404, `Deployment not found: ${entry.deploymentId}`)
+  }
+  await saveAgentCredentials(fetcher, registry, stateDir, entry.login, deployment, githubToken, false)
 }
 
 /**
@@ -872,7 +971,6 @@ function proxyNativeMux(
   return { handler, close: () => server.close() }
 }
 
-/** Register the gateway API on DSH's configured public Web server. */
 /**
  * Mount the gateway routes.
  *
@@ -880,9 +978,13 @@ function proxyNativeMux(
  * @param stateDir - Gateway state directory holding `gateway.json` and session secrets.
  * @param fetcher - GitHub HTTP client.
  * @param proxySyncMs - Interval of the gateway-side proxy-provider sync; 0 disables it.
+ * @param tokenRefreshMs - Interval of the agent-token renewal check; a token is renewed once it expires within three intervals.
+ * 0 disables renewal.
  * @returns The disposer of every route and timer.
  */
-export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLike = fetch, proxySyncMs = 0): () => void {
+export function registerGateway(
+  ctx: Context, stateDir: string, fetcher: FetchLike = fetch, proxySyncMs = 0, tokenRefreshMs = 0,
+): () => void {
   const deploymentPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/(.+)$/
   const proxyDeploymentPath = /^\/gateway\/api\/model-proxy\/deployment\/([a-z0-9][a-z0-9-]*)\/key$/
   const proxyDeploymentFinalizePath = /^\/gateway\/api\/model-proxy\/deployment\/([a-z0-9][a-z0-9-]*)\/key\/finalize$/
@@ -897,8 +999,9 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const clustersPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters$/
   const clusterPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/clusters\/([a-z0-9-]{1,32})(?:\/(status|renew))?$/
   const nativePath = /^\/gateway\/native\/([a-z0-9][a-z0-9-]*)\/api(?:\/.*)?$/
+  const removePath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)$/
   type NativeRoute = { dispose: () => void; close: () => void }
-  const nativeRoutes: NativeRoute[] = []
+  const nativeRoutes = new Map<string, NativeRoute>()
   const registerNativeRoute = (deployment: DeploymentConfig): void => {
     const route = proxyNativeMux(ctx, stateDir, deployment)
     // DSH upgrade routes require DSH authentication by default; the handler authenticates the gateway session itself.
@@ -907,7 +1010,13 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
       auth: () => 'anonymous',
       handler: route.handler,
     }
-    nativeRoutes.push({ dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
+    nativeRoutes.set(deployment.id, { dispose: ctx.webServer.registerUpgrade(upgrade), close: route.close })
+  }
+  const disposeNativeRoute = (id: string): void => {
+    const route = nativeRoutes.get(id)
+    nativeRoutes.delete(id)
+    route?.dispose()
+    route?.close()
   }
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()
@@ -1165,6 +1274,48 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
         } finally { onboardingBusy = false }
         return
       }
+      const remove = removePath.exec(url.pathname)
+      if (remove && req.method === 'DELETE') {
+        const target = findDeployment(registry, login, remove[1]!)
+        if (!target) throw new GatewayError(404, `Deployment not found: ${remove[1]}`)
+        const person = registry.people.find(item => item.login === login)
+        if (!generatedDeployment(registry, target) || person === undefined || !person.deployments.includes(target)) {
+          throw new GatewayError(501, `Removal is not configured for ${target.id}`)
+        }
+        if (onboardingBusy) throw new GatewayError(409, 'Another onboarding operation is already running')
+        if (lifecycleBusy.has(target.id)) {
+          throw new GatewayError(409, `Another lifecycle action is already running for ${target.id}`)
+        }
+        onboardingBusy = true
+        lifecycleBusy.add(target.id)
+        try {
+          auditLifecycle(stateDir, { phase: 'attempt', login, deployment: target.id, action: 'remove' })
+          let result: z.infer<typeof RemoveResult>
+          try {
+            result = RemoveResult.parse(await runOnboarding(registry.onboarding, {
+              operation: 'deployment-remove', login, id: target.id, ...registry.onboarding,
+            }, LIFECYCLE_HELPER_TIMEOUT_MS))
+            if (result.id !== target.id) throw new GatewayError(502, 'Removal helper returned a different deployment')
+          } catch (error) {
+            auditLifecycle(stateDir, {
+              phase: 'result', login, deployment: target.id, action: 'remove', outcome: 'failed',
+              error: redactSensitive(error instanceof Error ? error.message : String(error)),
+            })
+            throw error
+          }
+          person.deployments = person.deployments.filter(deployment => deployment.id !== target.id)
+          saveRegistry(stateDir, registry)
+          disposeNativeRoute(target.id)
+          auditLifecycle(stateDir, {
+            phase: 'result', login, deployment: target.id, action: 'remove', outcome: 'succeeded', archive: result.archive,
+          })
+          json(res, 200, { id: target.id, removed: true, archive: result.archive })
+        } finally {
+          lifecycleBusy.delete(target.id)
+          onboardingBusy = false
+        }
+        return
+      }
       const lifecycle = lifecyclePath.exec(url.pathname)
       if (lifecycle && req.method === 'POST') {
         const target = findDeployment(registry, login, lifecycle[1]!)
@@ -1242,7 +1393,9 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
         const deployment = findDeployment(registry, login, credentials[1]!)
         if (!deployment) throw new GatewayError(404, `Deployment not found: ${credentials[1]}`)
         const request = z.object({ githubToken: AgentToken }).parse(await jsonBody(req))
-        json(res, 200, await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, request.githubToken, false))
+        const saved = await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, request.githubToken, false)
+        storeAgentToken(stateDir, login, deployment.id, saved.agentLogin, undefined)
+        json(res, 200, saved)
         return
       }
       // Clusters belong to the person; the deployment in the path scopes the route like the credentials route.
@@ -1302,7 +1455,9 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
           return
         }
         const githubToken = AgentToken.parse(token.access_token)
-        json(res, 200, await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, githubToken, true))
+        const saved = await saveAgentCredentials(fetcher, registry, stateDir, login, deployment, githubToken, true)
+        storeAgentToken(stateDir, login, deployment.id, saved.agentLogin, token)
+        json(res, 200, saved)
         return
       }
       if (url.pathname === `${PREFIX}/fleet` && req.method === 'GET') {
@@ -1364,13 +1519,35 @@ export function registerGateway(ctx: Context, stateDir: string, fetcher: FetchLi
   const syncTimer = proxySyncMs > 0 ? setInterval(() => { void syncProxies() }, proxySyncMs) : undefined
   syncTimer?.unref()
   if (syncTimer !== undefined) void syncProxies()
+  let refreshing = false
+  const refreshAgentTokens = async (): Promise<void> => {
+    if (refreshing) return
+    refreshing = true
+    try {
+      for (const entry of loadAgentTokens(stateDir)) {
+        if (entry.expiresAt - Date.now() > tokenRefreshMs * 3) continue
+        try {
+          await renewAgentToken(fetcher, stateDir, entry)
+          ctx.logger.info('renewed the GitHub token of agent %s', entry.agentLogin)
+        } catch (error) {
+          ctx.logger.warn('agent token renewal failed for %s: %s', entry.agentLogin,
+            redactSensitive(error instanceof Error ? error.message : String(error)))
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('agent token renewal failed: %s', redactSensitive(error instanceof Error ? error.message : String(error)))
+    } finally {
+      refreshing = false
+    }
+  }
+  const refreshTimer = tokenRefreshMs > 0 ? setInterval(() => { void refreshAgentTokens() }, tokenRefreshMs) : undefined
+  refreshTimer?.unref()
+  if (refreshTimer !== undefined) void refreshAgentTokens()
   return () => {
     clearInterval(syncTimer)
+    clearInterval(refreshTimer)
     pendingClaude.clear()
-    for (const route of nativeRoutes.reverse()) {
-      route.dispose()
-      route.close()
-    }
+    for (const id of [...nativeRoutes.keys()].reverse()) disposeNativeRoute(id)
     disposeHttp()
   }
 }

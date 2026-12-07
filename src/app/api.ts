@@ -92,6 +92,8 @@ export interface Api {
       workspace: string
     }
   } }
+  /** `archive` is the server directory that keeps the removed deployment's state. */
+  'DELETE gateway/deployment/:id': { response: { id: string; removed: true; archive: string } }
   'POST gateway/deployment/:id/credentials': { body: { githubToken: string }; response: {
     saved: boolean
     revision: number
@@ -200,6 +202,7 @@ export const FLEET_ROUTES = [
   'POST gateway/session',
   'POST gateway/person',
   'POST gateway/deployment',
+  'DELETE gateway/deployment/:id',
   'POST gateway/deployment/:id/credentials',
   'POST gateway/deployment/:id/agent-device',
   'POST gateway/deployment/:id/agent-session',

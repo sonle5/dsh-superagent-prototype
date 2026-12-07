@@ -17,7 +17,20 @@ it('shows every peer deployment with equal lifecycle and management controls', a
   expect([...all('.dt-fleet-grid .dt-fleet-card')[0]!.querySelectorAll('button')].map(button => button.textContent)).toEqual([zh.fleetStop,
     zh.fleetRestart, zh.fleetManage])
   expect([...all('.dt-fleet-grid .dt-fleet-card')[1]!.querySelectorAll('button')].map(button => button.textContent)).toEqual([zh.fleetStart,
-    zh.fleetManage])
+    zh.fleetManage, zh.fleetRemove])
+})
+
+it('removes a gateway deployment only after confirmation and drops its card', async () => {
+  await mount()
+  await click(tab(zh['tab.fleet']))
+  await click(zh.fleetRemove)
+  expect(text()).toContain(zh.fleetRemoveMessage.replace('{name}', 'onenexus-team/sglang'))
+  expect(server.requests).not.toContainEqual(expect.objectContaining({ method: 'DELETE', path: 'gateway/deployment/sglang' }))
+  await click(find(zh.confirm))
+  expect(server.requests).toContainEqual(expect.objectContaining({ method: 'DELETE', path: 'gateway/deployment/sglang' }))
+  expect(all('.dt-fleet-grid .dt-card-title').map(title => title.textContent)).toEqual(['onenexus-team/inference-support-loop'])
+  expect(document.querySelector('.dt-toast')?.textContent).toBe(zh.fleetRemoved.replace('{name}', 'onenexus-team/sglang')
+    .replace('{archive}', '/srv/dsh-superagent/archive/sglang'))
 })
 
 it('does not report the selected deployment poll as a global error on the Fleet control page', async () => {
@@ -195,7 +208,8 @@ it('migrates a stale desktop selection to the first registered deployment withou
 it('opens the selected deployment from its Fleet card', async () => {
   await mount()
   await click(tab(zh['tab.fleet']))
-  await click(all('.dt-fleet-grid .dt-fleet-card')[1]!.querySelector('button:last-child')!)
+  const card = all('.dt-fleet-grid .dt-fleet-card')[1]!
+  await click([...card.querySelectorAll('button')].find(button => button.textContent === zh.fleetManage)!)
   expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
   expect(field<HTMLSelectElement>(zh.deploymentContext).value).toBe('sglang')
   expect(server.requests.some(request => request.path === 'deployment/sglang/state')).toBe(true)

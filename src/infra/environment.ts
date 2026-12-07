@@ -5,8 +5,8 @@
  */
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
-import { delimiter, join, resolve } from 'node:path'
-import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { delimiter, basename, join, resolve } from 'node:path'
+import type { SubprocessOutcome, SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
@@ -199,7 +199,8 @@ const markWrites = [
  * `--request-changes` or `--comment` (or `-a`, `-r`, `-c`), or by posting to `repos/<owner>/<repo>/pulls/<number>/reviews`
  * through `gh api` with an `event` field or an `--input` file whose `event` is set. They read with the agent's CLI and refuse:
  * - an approval when the agent account authored or committed the reviewed commit, or when a check run or commit status on
- *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval. A login
+ *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval, and so is
+ *   a check run that concluded `action_required`, GitHub's word for waiting on a person, which this approval is. A login
  *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
  * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
  *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
@@ -386,8 +387,12 @@ function guardPush(stateDir: string): string {
   ].join('\n')
 }
 
-/** jq filter naming each head-commit check run that has not completed with a passing conclusion. */
-const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped") | not)) | .name'
+/**
+ * jq filter naming each head-commit check run that failed or still runs. A run concluding `action_required` is left out: that
+ * is GitHub's conclusion for a run waiting on a person, and a reviewer's approval is that person's action, so a check that
+ * waits for the review must not block the review it waits for. Branch protection still requires it before a merge.
+ */
+const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conclusion | IN("success", "neutral", "skipped", "action_required") | not)) | .name'
 /** jq filter naming each head-commit status context that is not `success`. */
 const OPEN_STATUSES = '.statuses[] | select(.state != "success") | .context'
 
@@ -459,6 +464,11 @@ export async function writeEnvironment(
     '[credential]', '\thelper =',
     '[credential "https://github.com"]', `\thelper = ${gitQuote(credentialHelper(github.cli))}`,
     '[url "https://github.com/"]', '\tinsteadOf = git@github.com:', '\tinsteadOf = ssh://git@github.com/',
+    // Bound each stalled transfer: git aborts one that moves under 1 byte/s for 60 s, so a remote that goes silent fails its
+    // own `ls-remote` in about a minute instead of consuming the whole deadline its caller set (the unpushed-work check
+    // allows two minutes for all of a workspace's repositories together). It is scoped to GitHub's address because git
+    // prefers a URL-scoped key to a plain `[http]` one, so a repository's own `[http]` section cannot replace it.
+    '[http "https://github.com/"]', '\tlowSpeedLimit = 1', '\tlowSpeedTime = 60',
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
@@ -482,21 +492,51 @@ export function applyEnvironment(variables: Record<string, string | undefined>, 
   return () => { apply(previous) }
 }
 
+/** What `runAsWorker` may be told about the command it runs. */
+export interface WorkerCommand {
+  /** Environment entries for the child, merged onto the runtime's own. */
+  env?: Record<string, string>
+  /**
+   * A sentence naming what the command is for, such as `checking /srv/work/t1 for work no remote has`. It is reported when
+   * the command fails with nothing on stderr, where the program alone (`sh`, for a script) says nothing.
+   */
+  label?: string
+  /** The deadline the caller put in `signal`, in milliseconds, so a timeout is reported with the limit it hit. */
+  timeoutMs?: number
+}
+
+/**
+ * How a command that did not exit by itself ended, as a sentence: the reason the caller's signal carries, which
+ * `AbortSignal.timeout` and `AbortSignal.any` preserve (a `TimeoutError` for a deadline, the caller's own reason otherwise),
+ * and the signal that stopped the process. A killed command is never reported as its own arguments.
+ */
+function ending(outcome: SubprocessOutcome, signal: AbortSignal, timeoutMs?: number): string {
+  if (outcome.exitCode !== null) return `exited with ${outcome.exitCode}`
+  if (signal.aborted) {
+    const reason = signal.reason instanceof Error ? signal.reason : undefined
+    if (reason?.name === 'TimeoutError') return `hit its time limit${timeoutMs ? ` of ${Math.round(timeoutMs / 1000)} s` : ''}`
+    // A plain `abort()` and a stop of the host carry no reason worth showing.
+    if (reason && reason.name !== 'AbortError') return `was stopped: ${reason.message}`
+  }
+  return outcome.signal ? `was stopped by ${outcome.signal}` : 'was stopped before it finished'
+}
+
 /** Spawns a command through the DSH subprocess runtime, which strips credential-shaped environment variables. */
-export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: Record<string, string>): Promise<string> {
-  const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
-  const { exitCode } = await handle.done
+export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, command: WorkerCommand = {}): Promise<string> {
+  const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...command.env ? { env: command.env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
+  const outcome = await handle.done
   const read = (reader: SubprocessOutputReader | undefined): string => reader?.readFrom(0).text ?? ''
-  if (exitCode === 0) return read(handle.collected.stdout)
-  const ended = exitCode === null ? 'was stopped before it finished' : `exited with ${exitCode}`
-  throw new CliError(read(handle.collected.stderr).trim() || `${argv.join(' ')} ${ended}`, undefined, exitCode ?? undefined)
+  if (outcome.exitCode === 0) return read(handle.collected.stdout)
+  const message = read(handle.collected.stderr).trim() || `${command.label ?? basename(argv[0] ?? 'command')} ${ending(outcome, signal, command.timeoutMs)}`
+  throw new CliError(message, undefined, outcome.exitCode ?? undefined, outcome.signal ?? undefined)
 }
 
 /** Verifies that worker git invocations resolve the deployment's GitHub credential helper. */
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { github, stateDir } = deployment
   // `-z` separates fields with NUL and never quotes paths.
-  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
+  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir,
+    AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
 }
 

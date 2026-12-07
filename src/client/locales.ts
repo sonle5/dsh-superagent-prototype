@@ -243,6 +243,11 @@ const TEXT = {
   fleetStop: ['停止', 'Stop'],
   fleetRestart: ['重启', 'Restart'],
   fleetManage: ['管理', 'Manage'],
+  fleetRemove: ['移除', 'Remove'],
+  fleetRemoveTitle: ['移除部署', 'Remove deployment'],
+  fleetRemoveMessage: ['移除 {name}？它的服务会停止，模型代理密钥会被吊销，状态会在服务器上归档。',
+    'Remove {name}? Its services stop, its model proxy keys are revoked, and its state is archived on the server.'],
+  fleetRemoved: ['已移除 {name}，状态归档在 {archive}', 'Removed {name}; its state is archived at {archive}'],
   fleetRegistry: ['部署登记文件：{path}', 'Fleet registry: {path}'],
   fleetRegistryMissing: ['还没有部署登记文件：{path}。', 'No fleet registry exists at {path}.'],
   'fleetAction.start': ['已启动', 'Started'],
@@ -977,6 +982,7 @@ const TEXT = {
   'healthCode.feishuCliUnset': ['来源已打开，还没有设置机器人的 lark-cli', HEALTH_TEXT.feishuCliUnset],
   'healthCode.feishuBotMissing': ['等待飞书机器人', HEALTH_TEXT.feishuBotMissing],
   'healthCode.pollFailures': ['连续 {count} 次轮询失败，最近一次：{error}', HEALTH_TEXT.pollFailures],
+  'healthCode.githubUnauthorized': ['GitHub 拒绝了智能体 token（HTTP 401）；在设置 → 访问中重新连接智能体账号', HEALTH_TEXT.githubUnauthorized],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

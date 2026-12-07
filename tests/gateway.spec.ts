@@ -33,9 +33,12 @@ Promise<{ server: Server; url: string }> {
 /** `repositories`, when set, limits push access to those `owner/name` repositories, as a fine-grained PAT does. */
 type AgentAccount = { login: string; push: boolean; invitation?: string; repositories?: string[] }
 
-/** Fake GitHub; `deviceTokens` maps a device code to its token response, and accepting an invitation grants push. */
+/**
+ * Fake GitHub; `deviceTokens` maps a device code to its token response, `refreshTokens` maps a refresh token to its token
+ * response, and accepting an invitation grants push.
+ */
 function gatewayFetch(member = true, login = 'member', agents: Record<string, AgentAccount> = {},
-  pushable: string[] = [], deviceTokens: Record<string, object> = {}) {
+  pushable: string[] = [], deviceTokens: Record<string, object> = {}, refreshTokens: Record<string, object> = {}) {
   const orgUrl = `https://api.github.com/orgs/example-org/members/${login}`
   return vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
     const agent = agents[String((init?.headers as Record<string, string> | undefined)?.authorization).replace(/^Bearer /, '')]
@@ -57,8 +60,9 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
     }
     if (url === DEVICE_URL) return Response.json({ device_code: 'device-code', user_code: 'USER-1', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 5 })
     if (url === TOKEN_URL) {
-      const deviceCode = (JSON.parse(String(init?.body)) as { device_code: string }).device_code
-      return Response.json(deviceTokens[deviceCode] ?? { access_token: 'github-token' })
+      const body = JSON.parse(String(init?.body)) as { device_code?: string; grant_type: string; refresh_token?: string }
+      if (body.grant_type === 'refresh_token') return Response.json(refreshTokens[body.refresh_token!] ?? { error: 'bad_refresh_token' })
+      return Response.json(deviceTokens[body.device_code!] ?? { access_token: 'github-token' })
     }
     if (url === USER_URL) return Response.json({ login })
     if (url === orgUrl) return new Response(null, { status: member ? 204 : 404 })
@@ -66,7 +70,7 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
   })
 }
 
-async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0) {
+async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0, tokenRefreshMs = 0) {
   let handler: ((request: IncomingMessage, response: ServerResponse) => Promise<void>) | undefined
   const upgrades = new Map<string, UpgradeHandler>()
   registerGateway({
@@ -83,7 +87,7 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
       },
     },
     logger: { info: () => undefined, warn: () => undefined },
-  } as never, stateDir, fetcher as never, proxySyncMs)
+  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs)
   const { server, url } = await listen((request, response) => {
     if (handler === undefined) throw new Error('Gateway route is not installed')
     void handler(request, response)
@@ -159,6 +163,9 @@ elif request['operation'] == 'lifecycle':
     }))
 elif request['operation'] == 'status':
     print(json.dumps({'id': request['id'], 'state': 'inactive'}))
+elif request['operation'] == 'deployment-remove':
+    print(json.dumps({'id': request['id'], 'removed': True,
+                      'archive': '/var/lib/dsh-superagent/people/member/deployments/.removed/' + request['id']}))
 elif request['operation'] == 'logs':
     print(json.dumps({
         'id': request['id'], 'state': 'inactive',
@@ -650,6 +657,32 @@ it('onboards a person and deployment without exposing another person’s registr
     { cookie: otherCookie! })).toMatchObject({ status: 404, body: { error: 'Deployment not found: widgets' } })
   expect(await gateway.call('GET', '/gateway/api/deployment/widgets/logs?lines=81', undefined, { cookie: cookie! }))
     .toMatchObject({ status: 400 })
+
+  expect(await otherGateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: otherCookie! }))
+    .toMatchObject({ status: 404, body: { error: 'Deployment not found: widgets' } })
+  expect(await gateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: cookie! })).toMatchObject({
+    status: 200,
+    body: { id: 'widgets', removed: true, archive: '/var/lib/dsh-superagent/people/member/deployments/.removed/widgets' },
+  })
+  expect(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')).people).toEqual([{ login: 'member', deployments: [] }])
+  expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie: cookie! }))
+    .toMatchObject({ status: 200, body: { login: 'member', person: true, deployments: [] } })
+  expect(await gateway.call('DELETE', '/gateway/api/deployment/widgets', undefined, { cookie: cookie! }))
+    .toMatchObject({ status: 404 })
+  expect(readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).at(-1))
+    .toMatchObject({ operation: 'deployment-remove', login: 'member', id: 'widgets' })
+  expect(readFileSync(auditPath, 'utf8').trim().split('\n').slice(-2).map(line => JSON.parse(line))).toEqual([
+    expect.objectContaining({ phase: 'attempt', deployment: 'widgets', action: 'remove' }),
+    expect.objectContaining({ phase: 'result', deployment: 'widgets', action: 'remove', outcome: 'succeeded' }),
+  ])
+  const removedSocket = new WebSocket(`${gateway.url.replace('http:', 'ws:')}/gateway/native/widgets/remote.mux`, {
+    headers: { 'x-dsh-superagent-native': gatewayToken },
+  })
+  cleanup.push(() => removedSocket.terminate())
+  await expect(new Promise<void>((resolve, reject) => {
+    removedSocket.once('open', resolve)
+    removedSocket.once('error', reject)
+  })).rejects.toThrow()
 })
 
 it('lets each person deploy on a shared repository with a separate agent account that can push', async () => {
@@ -804,6 +837,143 @@ it('connects an agent account through a repo-scoped device flow, accepting its i
   expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie })).toMatchObject({
     status: 200, body: { deployments: [{ id: 'widgets', agentLogin: 'widgets-agent' }] },
   })
+})
+
+it('renews an expiring agent token with its stored refresh token and forgets refresh state a PAT or GitHub replaces', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-agent-refresh-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const body = request.method === 'GET' && request.url === '/orchestrator/api/settings'
+        ? { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] }
+        : { saved: true, revision: 2, restarting: true }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20), people: [],
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent' },
+  }))
+  const agents: Record<string, AgentAccount> = {
+    'first-agent-token-00000000': { login: 'widgets-agent', push: true },
+    'renewed-agent-token-000000': { login: 'widgets-agent', push: true },
+    'pasted-agent-token-0000000': { login: 'widgets-agent', push: true },
+  }
+  const fetcher = gatewayFetch(true, 'member', agents, [], {
+    first: { access_token: 'first-agent-token-00000000', expires_in: 28800, refresh_token: 'ghr_first-refresh', refresh_token_expires_in: 15811200 },
+  }, {
+    'ghr_first-refresh': { access_token: 'renewed-agent-token-000000', expires_in: 28800, refresh_token: 'ghr_second-refresh', refresh_token_expires_in: 15811200 },
+  })
+  const minute = 60_000
+  const gateway = await serveGateway(state, fetcher, 0, 10 * minute)
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+  const poll = (deviceCode: string) => gateway.call('POST', '/gateway/api/deployment/widgets/agent-session', { device_code: deviceCode }, { cookie })
+  const linked = await poll('first')
+  expect(linked).toMatchObject({ status: 200, body: { agentLogin: 'widgets-agent' } })
+  expect(JSON.stringify(linked.body)).not.toContain('ghr_first-refresh')
+  expect(JSON.stringify(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')))).not.toContain('ghr_first-refresh')
+  const tokensPath = join(state, 'agent-tokens.json')
+  expect(statSync(tokensPath).mode & 0o777).toBe(0o600)
+  const stored = () => JSON.parse(readFileSync(tokensPath, 'utf8')) as { refreshToken: string; expiresAt: number }[]
+  expect(stored()).toEqual([{ login: 'member', deploymentId: 'widgets', agentLogin: 'widgets-agent',
+    refreshToken: 'ghr_first-refresh', expiresAt: Date.now() + 28800 * 1000, refreshExpiresAt: Date.now() + 15811200 * 1000 }])
+  const credentialTokens = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials').map(request => request.githubToken)
+  const refreshRequests = () => fetcher.mock.calls.filter(([url, init]) => url === TOKEN_URL && String(init?.body).includes('refresh_token'))
+
+  // A token that expires later than three check intervals from now stays.
+  await vi.advanceTimersByTimeAsync(10 * minute)
+  expect(refreshRequests()).toHaveLength(0)
+  await vi.advanceTimersByTimeAsync(28800 * 1000 - 40 * minute)
+  await vi.waitFor(() => { expect(credentialTokens().at(-1)).toBe('renewed-agent-token-000000') })
+  expect(JSON.parse(String(refreshRequests()[0]![1]?.body))).toEqual({
+    client_id: 'a'.repeat(20), grant_type: 'refresh_token', refresh_token: 'ghr_first-refresh',
+  })
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_second-refresh' }])
+  expect(stored()[0]!.expiresAt).toBeGreaterThan(Date.now() + 28000 * 1000)
+
+  // GitHub refuses the rotated refresh token here, so only a reconnect can replace it.
+  await vi.advanceTimersByTimeAsync(28800 * 1000)
+  await vi.waitFor(() => { expect(stored()).toEqual([]) })
+  expect(refreshRequests()).toHaveLength(2)
+
+  expect(await poll('first')).toMatchObject({ status: 200 })
+  expect(stored()).toHaveLength(1)
+  expect(await gateway.call('POST', '/gateway/api/deployment/widgets/credentials', { githubToken: 'pasted-agent-token-0000000' }, { cookie }))
+    .toMatchObject({ status: 200, body: { agentLogin: 'widgets-agent' } })
+  expect(stored()).toEqual([])
+})
+
+it('keeps the grant of a reconnect that lands while a renewal is waiting for GitHub', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+  cleanup.push(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-agent-refresh-race-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  nativeToken(join(state, 'gateway-tokens'))
+  const target = await listen((request, response) => {
+    request.resume()
+    request.on('end', () => {
+      const body = request.method === 'GET' && request.url === '/orchestrator/api/settings'
+        ? { sources: [{ id: 'github', revision: 1, value: { enabled: true, config: {} } }] }
+        : { saved: true, revision: 2, restarting: true }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20), people: [],
+    onboarding: { command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent' },
+  }))
+  const agent = { login: 'widgets-agent', push: true }
+  const grant = (name: string) => ({ access_token: `${name}-agent-token-000000000`, expires_in: 600, refresh_token: `ghr_${name}-refresh` })
+  const github = gatewayFetch(true, 'member', {
+    'first-agent-token-000000000': agent, 'second-agent-token-000000000': agent,
+    'third-agent-token-000000000': agent, 'rotated-agent-token-000000000': agent,
+  }, [], { first: grant('first'), second: grant('second'), third: grant('third') }, { 'ghr_second-refresh': grant('rotated') })
+  // Each refresh exchange waits until the test releases it, as a slow GitHub answer would.
+  const pending: (() => void)[] = []
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === TOKEN_URL && String(init?.body).includes('refresh_token')) await new Promise<void>(release => { pending.push(release) })
+    return github(url, init)
+  })
+  const minute = 60_000
+  const gateway = await serveGateway(state, fetcher, 0, 10 * minute)
+  await gateway.call('POST', '/gateway/api/device')
+  const cookie = (await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })).setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/deployment', { id: 'widgets', repository: 'example-org/widgets' }, { cookie })
+  const poll = (deviceCode: string) => gateway.call('POST', '/gateway/api/deployment/widgets/agent-session', { device_code: deviceCode }, { cookie })
+  const stored = () => JSON.parse(readFileSync(join(state, 'agent-tokens.json'), 'utf8')) as { refreshToken: string }[]
+  const credentialTokens = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as { operation: string; githubToken?: string })
+    .filter(request => request.operation === 'credentials').map(request => request.githubToken)
+  const race = async (reconnect: string) => {
+    await vi.advanceTimersByTimeAsync(10 * minute)
+    await vi.waitFor(() => { expect(pending).toHaveLength(1) })
+    expect(await poll(reconnect)).toMatchObject({ status: 200 })
+    pending.shift()!()
+    await vi.waitFor(() => { expect(github.mock.calls.filter(([url]) => url === TOKEN_URL)).toHaveLength(reconnect === 'second' ? 3 : 5) })
+    await vi.advanceTimersByTimeAsync(0)
+  }
+
+  expect(await poll('first')).toMatchObject({ status: 200 })
+  // GitHub refuses the refresh token the renewal read, after a reconnect stored a new one.
+  await race('second')
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_second-refresh' }])
+  expect(credentialTokens().at(-1)).toBe('second-agent-token-000000000')
+  // GitHub renews the token the renewal read, after a reconnect stored a new one.
+  await race('third')
+  expect(stored()).toMatchObject([{ refreshToken: 'ghr_third-refresh' }])
+  expect(credentialTokens().at(-1)).toBe('third-agent-token-000000000')
 })
 
 it('restarts a deployment that waits for setup when a reconnected agent token leaves its settings unchanged', async () => {

@@ -120,6 +120,7 @@ Across deployments, resolve and verify that state directories, workspaces and ef
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `gatewayUrl` | no | Control mode only. Cloud gateway address that **Settings → Fleet** offers for sign-in until a sign-in saves one in `gateway.json`. Use http(s) without a query or fragment. Empty, the default, leaves the field blank |
 | `modelProxySyncMinutes` | no | Gateway mode only. Minutes between syncs, default 5, that add connected model proxy upstreams and one provider per Anthropic account to every person's deployments without a Desktop client; 0 disables it |
+| `agentTokenRefreshMinutes` | no | Gateway mode only. Minutes between checks, default 10, that renew expiring agent GitHub tokens from their stored refresh tokens; a token is renewed once it expires within three intervals. 0 disables renewal |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
 

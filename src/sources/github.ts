@@ -70,7 +70,7 @@ export const githubKind: SourceKind<GithubConfig> = {
       hint: { zh: '批准这么久后 PR 仍未在合并时，在 PR 上说明一次原因；每个提交最多一次。', en: 'When a pull request was approved this long ago and is not merging, the reason is posted on it once per commit.' } },
     { key: 'reviewGates', type: 'rows', advanced: true, label: { zh: '等待审查的检查', en: 'Checks that wait on a review' },
       columns: [{ key: 'name', type: 'text', label: { zh: '提交状态或检查名', en: 'Commit status or check name' } }],
-      hint: { zh: '每行一个提交状态或检查名，例如 weighted approval。它们等待的审查要由 CI 完成的报告唤醒，所以只剩它们未完成时，PR 的 CI 就算完成。', en: 'One commit status or check name per line, such as weighted approval. The review they wait on is woken by the finished-CI report, so a pull request\'s CI counts as finished when only these are still pending.' } },
+      hint: { zh: '每行一个提交状态或检查名，例如 weighted approval。它们等待的审查要由 CI 完成的报告唤醒，所以只剩它们未完成时，PR 的 CI 就算完成。也请把这套策略发布的检查名一并列出，例如 weighted approval decision：它是另一个名字，漏了会因为自己的门禁拒绝智能体的批准。', en: 'One commit status or check name per line, such as weighted approval. The review they wait on is woken by the finished-CI report, so a pull request\'s CI counts as finished when only these are still pending. List every name the policy publishes too, such as weighted approval decision: it is a separate name, and an approval is refused on one left out.' } },
     { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' }, hint: { zh: '单次网络中断会在下一次轮询时自动重试，不必报告。', en: 'A single network interruption is retried on the next poll and need not be reported.' } },
     { key: 'notifications', type: 'switch', advanced: true, label: { zh: '读取账号通知', en: 'Read the account notification inbox' },
       hint: { zh: '回流账号的通知会带来较早的提及和订阅事件。细粒度令牌不支持此接口；关闭时请同时打开仓库级 Issue、PR 和评论轮询。', en: 'The account notification inbox supplies earlier mention and subscription events. Fine-grained tokens do not support this endpoint; when it is off, enable repository Issue, pull request and comment polling.' } },
@@ -155,8 +155,9 @@ export function apply(ctx: Context): void {
     return async () => { controller.abort(); await running }
   })
 }
-/** Returns an error health once `failures` consecutive polls fail, or undefined so a single network interruption stays quiet. */
+/** Returns an error health at once for an HTTP 401, which needs the agent account reconnected, or once `failures` consecutive polls fail; otherwise undefined so a single network interruption stays quiet. */
 export function pollFailure(failures: number, threshold: number, error: unknown): Health | undefined {
+  if (error instanceof CliError && error.code === 401) return health('error', 'githubUnauthorized')
   return failures >= threshold ? health('error', 'pollFailures', { count: String(failures), error: String(error) }) : undefined
 }
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {

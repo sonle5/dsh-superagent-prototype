@@ -193,7 +193,7 @@ describe('worker shims', () => {
       [[green, { name: 'build', status: 'completed', conclusion: 'failure' }], [], 'build'],
       [[green, { name: 'e2e', status: 'in_progress', conclusion: null }], [], 'e2e'],
       [[green], [{ context: 'ci/lint', state: 'pending' }], 'ci/lint'],
-      [[green, { name: 'lint', status: 'completed', conclusion: 'action_required' }], [], 'lint'],
+      [[green, { name: 'lint', status: 'completed', conclusion: 'cancelled' }], [], 'lint'],
     ]
     for (const [runs, statuses, name] of refusals) {
       await setup(runs, statuses)
@@ -201,9 +201,21 @@ describe('worker shims', () => {
       // Requesting changes stays possible while checks are red, since that is how the reviewer reports them.
       expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Fix it'])).stdout).toContain('pr|review|7|--request-changes|')
     }
+    // `action_required` is GitHub's conclusion for a run waiting on a person, not a failure, so it never blocks a review even
+    // under a name no gate lists: the reviewer's approval is the person it waits for. A failed run under the same name does.
+    await setup([green, { name: 'approve me', status: 'completed', conclusion: 'action_required' }], [])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    await setup([green, { name: 'approve me', status: 'completed', conclusion: 'failure' }], [])
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('approve me') })
     // The review gates wait for this approval, so their own pending state must not block it.
     await setup([green, { name: 'skip', status: 'completed', conclusion: 'skipped' }, { name: 'weighted approval decision', status: 'in_progress', conclusion: null }],
       [{ context: 'weighted approval', state: 'pending' }, { context: 'ci/lint', state: 'success' }])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    // A gate that publishes both a status and a check run: the status is pending and the run concluded `action_required`,
+    // GitHub's word for waiting on a person. Naming only the status in the gates must not refuse the approval on the run,
+    // which is the deadlock a reviewer hits after requesting changes on its own pull request (#256).
+    await setup([green, { name: 'weighted approval decision', status: 'completed', conclusion: 'action_required' }],
+      [{ context: 'weighted approval', state: 'pending' }])
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
     await setup([], [], `case "$*" in *check-runs*) exit 1;; esac\n${headOf('alice', 'web-flow')}`)
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
@@ -352,6 +364,13 @@ describe('agent git configuration', () => {
     expect(await git('-C', 'repo', 'remote', 'get-url', '--push', 'origin')).toBe('https://github.com/acme/widgets.git')
     expect(await git('config', '--show-origin', '--get-all', 'credential.https://github.com.helper')).toBe(`file:${workerGitConfig(dir)}\t${credentialHelper('/opt/agent tools/gh')}`)
     expect(await git('config', '--get-all', 'credential.helper')).toBe('')
+    // A stalled transfer ends on its own: one remote cannot use up the whole deadline of a check over every remote.
+    expect(await git('config', 'http.https://github.com/.lowSpeedLimit')).toBe('1')
+    expect(await git('config', 'http.https://github.com/.lowSpeedTime')).toBe('60')
+    // A repository's own plain `[http]` section does not replace the bound for GitHub remotes.
+    writeFileSync(join(dir, 'repo', '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n[http]\n\tlowSpeedLimit = 0\n\tlowSpeedTime = 5\n')
+    expect(await git('-C', 'repo', 'config', '--get-urlmatch', 'http.lowSpeedLimit', 'https://github.com/acme/widgets.git')).toBe('1')
+    expect(await git('-C', 'repo', 'config', '--get-urlmatch', 'http.lowSpeedTime', 'https://github.com/acme/widgets.git')).toBe('60')
     await expect(git('config', 'commit.gpgsign')).rejects.toThrow()
     await expect(git('config', 'core.abbrev')).rejects.toThrow()
     await git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'as the agent')
@@ -401,6 +420,32 @@ const subprocess = (config: string): SubprocessRuntime => ({
     return { done, collected: { stdout: reader('stdout'), stderr: reader('stderr') } }
   },
 }) as unknown as SubprocessRuntime
+describe('a worker command that was killed', () => {
+  /** A SubprocessRuntime that ends its child with SIGTERM when the caller's signal aborts, as DSH's escalation does. */
+  const killing = (): SubprocessRuntime => ({
+    spawn: ({ argv, cwd, signal }: { argv: readonly string[]; cwd: string; signal?: AbortSignal }) => {
+      const child = spawn(argv[0]!, argv.slice(1), { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+      signal?.addEventListener('abort', () => { child.kill('SIGTERM') }, { once: true })
+      const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolve => { child.on('close', (code, ended) => resolve({ exitCode: code, signal: ended })) })
+      return { done, collected: { stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) }, stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) } } }
+    },
+  }) as unknown as SubprocessRuntime
+  const killed = (signal: AbortSignal, command?: { label?: string; timeoutMs?: number }): Promise<unknown> =>
+    runAsWorker(killing(), ['sh', '-c', 'exec sleep 30'], dir, signal, command).catch((error: unknown) => error)
+  it('names the deadline it hit rather than printing the script it ran', async () => {
+    const error = await killed(AbortSignal.timeout(50), { label: 'the check of /srv/work/t1 for work no remote has', timeoutMs: 120_000 })
+    expect(error).toBeInstanceOf(CliError)
+    expect(error).toMatchObject({ message: 'the check of /srv/work/t1 for work no remote has hit its time limit of 120 s', signal: 'SIGTERM' })
+    expect((error as Error).message).not.toContain('sleep 30')
+  })
+  it('names the signal that stopped it when the host went down, which carries no reason of its own', async () => {
+    const controller = new AbortController()
+    const run = killed(controller.signal)
+    setTimeout(() => controller.abort(), 50)
+    expect(await run).toMatchObject({ message: 'sh was stopped by SIGTERM' })
+  })
+})
+
 describe('ticket directory check', () => {
   const signal = new AbortController().signal
   const env = () => gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' })

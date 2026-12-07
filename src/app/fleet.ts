@@ -142,6 +142,7 @@ const GatewayClusterConnected = z.object({
 })
 const GatewayClusterRenewed = z.object({ clusters: z.array(GatewayCluster), renewed: z.array(z.string()) })
 const GatewayClusterRemoved = z.object({ name: z.string().min(1), removed: z.literal(true), authorizedKey: z.string().nullable() })
+const GatewayDeploymentRemoved = z.object({ id: z.string().min(1), removed: z.literal(true), archive: z.string().min(1) })
 /** The Access → Clusters connect form; the minter token only passes through to the gateway. */
 export interface ClusterConnectForm {
   name: string
@@ -872,6 +873,28 @@ export class Fleet {
       })
     } catch (error) {
       throw new FleetControlError(502, `Gateway onboarding failed: ${reason(error)}`)
+    }
+  }
+
+  /**
+   * Remove a gateway deployment: the gateway stops its units, revokes its model-proxy keys, and archives its state on the server.
+   * @param id Gateway deployment id.
+   * @returns The server path of the archive that holds the deployment's state.
+   */
+  async removeGatewayDeployment(id: string): Promise<z.infer<typeof GatewayDeploymentRemoved>> {
+    const session = this.authenticatedGatewaySession()
+    try {
+      const result = await requestJson(gatewayApi(session.url, `deployment/${id}`), GatewayDeploymentRemoved, {
+        method: 'DELETE',
+        headers: { accept: 'application/json', 'x-orchestrator-request': '1', 'x-dsh-superagent-native': session.token },
+        signal: AbortSignal.timeout(360_000),
+      })
+      if (result.id !== id) throw new FleetControlError(502, 'Gateway removed a different deployment')
+      return result
+    } catch (error) {
+      if (error instanceof FleetControlError) throw error
+      const status = error instanceof JsonRequestError && (error.status === 404 || error.status === 409) ? error.status : 502
+      throw new FleetControlError(status, `Deployment removal failed: ${redactSensitive(reason(error))}`)
     }
   }
 
