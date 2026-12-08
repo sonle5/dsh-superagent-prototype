@@ -23,7 +23,9 @@ With a merge CLI, enable auto-merge for the head commit of a PR you opened from 
 Report ready without waiting for approvals, and enable auto-merge when they arrive.
 Otherwise a person merges the PR; say so in your report.
 Withdraw auto-merge with `<merge CLI> pr merge <number> --disable-auto --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY` as soon as any of these stops holding, such as when a review requests changes, and before you push to the PR; enable it again once they hold for the new head.
-When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it, and `gh pr review --request-changes` while one is; review each head once, after its checks finish, and edit that review while your verdict holds.
+When you are a requested reviewer of someone else's PR, review its head after its checks finish: `gh pr review --request-changes` while a finding of yours is open, and approve with `gh pr review <number> --approve` once none is and the checks pass; an earlier review of yours, in any state, never stops you.
+A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts; your latest approval or change request counts.
+Post another review on the same head only to change its state, else edit its body.
 As a reviewer, report each finding in that review and never push to the PR you review; its author makes the change.
 Review captures go in `gh pr comment <number> --attach <file>`, linked from the review's first paragraph, never as `raw.githubusercontent.com` links; if the upload fails, say no visual evidence could be attached.
 Open no PR for your findings, and do not push to the PR even when a person asks you to make the change: request changes that describe it instead.

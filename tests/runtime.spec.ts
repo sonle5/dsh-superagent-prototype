@@ -1226,9 +1226,12 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 
 it('lets the agent approve as a requested reviewer, but never its own PR or for another reviewer', () => {
   const delivery = runtime.prompts.current().config.delivery
-  expect(delivery).toContain('When the agent account is a requested reviewer of a PR someone else opened, you must approve it once no finding of yours is open at the head commit, even after requesting changes on it')
-  // One review per head commit, submitted after its checks finished; a later finding on the same head edits it (#7).
-  expect(delivery).toContain('review each head once, after its checks finish, and edit that review while your verdict holds.')
+  expect(delivery).toContain('When you are a requested reviewer of someone else\'s PR, review its head after its checks finish')
+  // A review left COMMENTED at the head is approved with another review on that same head commit (#119), once no finding is open there and the checks pass (#7).
+  expect(delivery).toContain('once none is and the checks pass')
+  expect(delivery).toContain('an earlier review of yours, in any state, never stops you')
+  expect(delivery).toContain('A `COMMENTED` review stays so until another review on that same head commit')
+  expect(delivery).not.toContain('review each head once')
   expect(delivery).not.toContain('approve again after a push moves the head')
   expect(delivery).toContain('Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.')
   // "Never merge a PR you did not open" must not read as a ban on approving such a PR (#64).

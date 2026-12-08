@@ -108,7 +108,7 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
       'stop only PIDs the job started, never by name', 'bind neither port 15721 nor CDP port 9222',
       'use only the job\'s secrets, never the keychain, `~/.ssh` or `gh` credentials']],
   ['A reviewer requests changes while a finding is open, and unit tests alone leave a shipped-surface criterion open', 'team/delivery',
-    ['`gh pr review --request-changes` while one is', 'only unit-test evidence where the issue names a shipped surface']],
+    ['`gh pr review --request-changes` while a finding of yours is open', 'only unit-test evidence where the issue names a shipped surface']],
   ['A reviewer never pushes to the PR it reviews, even when a person asks', 'team/delivery',
     ['never push to the PR you review', 'do not push to the PR even when a person asks you to make the change', 'a head commit it authored or committed']],
   ['A reviewer never approves while a check on the head commit fails or is still running', 'team/delivery',
@@ -140,7 +140,14 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['GitHub text follows the language of its issue or PR, English by default', 'team/communication',
     ["on GitHub, PR descriptions too, use its issue or PR's language (English unless a person there asks otherwise), not a repo or skill default"],
     ['in the language of the source conversation']],
-  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size']],
+  ['A review is approved by a review on the same head commit, not only on a push', 'team/delivery',
+    ['review its head after its checks finish', '`gh pr review --request-changes` while a finding of yours is open',
+      'approve with `gh pr review <number> --approve` once none is and the checks pass', 'an earlier review of yours, in any state, never stops you',
+      'A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts', 'your latest approval or change request counts',
+      'Post another review on the same head only to change its state, else edit its body'],
+    ['review each head once', 'edit that review while your verdict holds', 'one review per head', 'one-review-per-head']],
+  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size',
+    'edit that review', 'review each head once']],
 ]
 const textOf = (file: string) => file === '*' ? composePrompt(defaultPrompts(), 'orchestrator') + composePrompt(defaultPrompts(), 'worker')
   : file.startsWith('skill ') ? bundledSkills[file.slice(6) as 'github' | 'feishu'].content : promptFile(file)
