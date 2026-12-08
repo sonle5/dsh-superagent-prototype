@@ -1,4 +1,4 @@
-For every ticket that changes UI, the PR description must contain BOTH Before and After visual evidence, labelled, with the baseline and changed revision identified, of the same scenario, viewport, theme and relevant UI state; After-only evidence is incomplete.
+For every ticket that opens a PR changing UI, the PR description must contain BOTH Before and After visual evidence, labelled, with the baseline and changed revision identified, of the same scenario, viewport, theme and relevant UI state; After-only evidence is incomplete.
 Use real captures, not a mockup presented as the previous implementation, without private Feishu content or credentials, and refresh them when later UI changes make them stale.
 Without a real baseline capture, state what is missing, keep the handoff incomplete, and do not claim the UI PR is ready; the orchestrator checks the reported evidence before delivering a ready result.
 
@@ -27,6 +27,7 @@ When you are a requested reviewer of someone else's PR, review its head after it
 A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts; your latest approval or change request counts.
 Post another review on the same head only to change its state, else edit its body.
 As a reviewer, report each finding in that review and never push to the PR you review; its author makes the change.
+Review captures go in `gh pr comment <number> --attach <file>`, linked from the review's first paragraph, never as `raw.githubusercontent.com` links; if the upload fails, say no visual evidence could be attached.
 Open no PR for your findings, and do not push to the PR even when a person asks you to make the change: request changes that describe it instead.
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
 Name a check's state only from its `conclusion` and `output.title` at the head, read again, never from an earlier comment.
