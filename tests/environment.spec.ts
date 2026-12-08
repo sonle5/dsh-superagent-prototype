@@ -340,10 +340,11 @@ describe('worker shims', () => {
     expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
   })
   it('refuse a body that links a raw.githubusercontent.com file missing at its ref, and post one whose linked files exist', async () => {
-    // The fake CLI has `shots/after.png` on the ref `feature/ui`, and nothing else.
+    // The fake CLI has `shots/after.png` on the ref `feature/ui` and `after.png` at the root of `main`, and nothing else.
     const gh = program(join(dir, 'gh-agent'), `case "$*" in
   "api repos/o/r/contents/ui/shots/after.png?ref=feature --silent") exit 1;;
   "api repos/o/r/contents/shots/after.png?ref=feature/ui --silent") ;;
+  "api repos/o/r/contents/after.png?ref=main --silent") ;;
   "api repos/o/r/contents/"*) echo 'Not Found' >&2; exit 1;;
   *) for arg; do printf "%s|" "$arg"; done;;
 esac`)
@@ -359,6 +360,8 @@ esac`)
     const run = async (...args: string[]) => (await exec(shim, args)).stdout.split('|').slice(0, -1)
     const live = 'After: ![After](https://raw.githubusercontent.com/o/r/feature/ui/shots/after.png).'
     expect(await run('pr', 'comment', '7', '--body', live)).toEqual(['pr', 'comment', '7', '--body', `${live}\n\n${WORKER_MARKER}`])
+    const root = 'After: ![After](https://raw.githubusercontent.com/o/r/main/after.png).'
+    expect(await run('pr', 'comment', '7', '--body', root)).toEqual(['pr', 'comment', '7', '--body', `${root}\n\n${WORKER_MARKER}`])
     expect(await run('pr', 'comment', '7', '--body', 'No visual evidence could be attached.')).toEqual(
       ['pr', 'comment', '7', '--body', `No visual evidence could be attached.\n\n${WORKER_MARKER}`])
     // Uploaded captures replace the dead links; a comment of only attachments is marked like one with a body.
