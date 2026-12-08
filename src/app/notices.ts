@@ -160,7 +160,7 @@ export function briefFailure(text: string): string {
 }
 /** A fallback result derived from the worker report when the orchestrator omits its final reply; a failure is shortened by `briefFailure`. */
 export function fallbackResultText(result: Pick<ResultSettlement, 'state' | 'summary'>, source?: string): string {
-  const lead = result.state === 'ready' ? 'Completed.'
+  const lead = result.state === 'ready' ? 'Ready.'
     : result.state === 'blocked' ? 'Needs attention:'
       : result.state === 'failed' ? 'Could not complete:' : 'Work stopped:'
   return `${lead} ${boundedResultText(result, source, lead)}`
