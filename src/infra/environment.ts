@@ -117,12 +117,16 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  * - the comment of `gh issue close`, `gh issue reopen`, `gh pr close` and `gh pr reopen`, given by `-c`, `--comment` or `--comment=`;
  * - a `body=` or `comments[][body]=` field of `gh api`, given by `-f`, `--raw-field`, `-F` or `--field`, separate or attached
  *   (`-F body=@file` is read here).
- * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, gets
- * the marker as its body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
- * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text. The subcommand is found past the
- * global `-R`/`--repo`/`--hostname` flags, so `gh -R o/r pr comment` is marked too.
+ * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, and a
+ * `gh pr comment` or `gh issue comment` with only `--attach` files, get the marker as their body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text. A body that links a
+ * `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` file the agent's CLI cannot read at that ref, such as an image on a
+ * branch that was never pushed, stops the command too; a ref containing `/` is matched by trying each split of the path.
+ * The subcommand is found past the global `-R`/`--repo`/`--hostname` flags, so `gh -R o/r pr comment` is marked too.
+ * @param cli - The agent's CLI, which reads the linked files.
+ * @returns The shell lines.
  */
-const markWrites = [
+const markWrites = (cli: string): string => [
   `mark=${shellQuote(WORKER_MARKER)}`,
   `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
   // gh posts `--body @file` as the text `@file`; a body that is only `@` and a path names a file the worker meant to post.
@@ -131,6 +135,20 @@ const markWrites = [
   '  case "$1" in *[[:space:]]*) ;; @/*|@.*|@~*|@*.md|@*.txt)',
   `    printf 'gh: the body is only the file name %s; pass the file with --body-file, or with -F body=%s in gh api.\\n' "\${1#@}" "$1" >&2; exit 1;;`,
   '  esac',
+  '  links "$1" || exit 1',
+  '}',
+  // A raw link names `<owner>/<repo>/<ref>/<path>`, and a ref may contain `/`, so each split is tried until one reads.
+  // Trailing punctuation that Markdown prose leaves after a URL is dropped first.
+  'links() {',
+  "  printf '%s\\n' \"$1\" | grep -oE 'https://raw\\.githubusercontent\\.com/[^][()<>\"`[:space:]]+' | while IFS= read -r url; do",
+  '    url=${url%[.,;:]}; rest=${url#https://raw.githubusercontent.com/}; rest=${rest%%[?#]*}',
+  '    owner=${rest%%/*}; rest=${rest#*/}; repo=${rest%%/*}; rest=${rest#*/}; ref=; found=',
+  '    while case "$rest" in */*) true;; *) false;; esac; do',
+  '      ref=${ref:+$ref/}${rest%%/*}; rest=${rest#*/}',
+  `      if ${shellQuote(cli)} api "repos/$owner/$repo/contents/$rest?ref=$ref" --silent >/dev/null 2>&1; then found=1; break; fi`,
+  '    done',
+  `    [ -n "$found" ] || { printf 'gh: the body links %s, which does not exist on GitHub; upload the image with gh pr comment <number> --attach <file> instead of linking it.\\n' "$url" >&2; exit 1; }`,
+  '  done',
   '}',
   // `field <field|raw> <name=value>` prints the argument with a body field's value marked; `-F` reads a value of `@file`.
   'field() {',
@@ -159,7 +177,7 @@ const markWrites = [
   '  *) mode=;;',
   'esac',
   'if [ -n "$mode" ]; then',
-  '  n=$#; pending=; seen=',
+  '  n=$#; pending=; seen=; attach=',
   '  while [ "$n" -gt 0 ]; do',
   '    arg=$1; shift; n=$((n - 1))',
   '    if [ -n "$pending" ]; then',
@@ -180,6 +198,7 @@ const markWrites = [
   '        close:-c?*) check "\${arg#-c}"; arg="-c$(marked "\${arg#-c}")";;',
   `        review:--body-file=*|comment:--body-file=*) text=$(cat -- "\${arg#--body-file=}") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text"); seen=1;;`,
   `        review:-F?*|comment:-F?*) text=$(cat -- "\${arg#-F}") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text"); seen=1;;`,
+  '        comment:--attach|comment:--attach=*) attach=1;;',
   '        api:-F|api:--field) pending=field;;',
   '        api:-f|api:--raw-field) pending=raw;;',
   `        api:--field=*) arg="--field=$(field field "\${arg#--field=}")" || exit 1;;`,
@@ -190,7 +209,7 @@ const markWrites = [
   '    fi',
   '    set -- "$@" "$arg"',
   '  done',
-  '  if [ "$mode" = review ] && [ -z "$seen" ]; then set -- "$@" --body "$mark"; fi',
+  '  if [ -z "$seen" ] && { [ "$mode" = review ] || [ -n "$attach" ]; }; then set -- "$@" --body "$mark"; fi',
   'fi',
 ].join('\n')
 
@@ -441,7 +460,7 @@ export async function writeEnvironment(
   // A worker's `gh` is not wrapped for its rate-limit headers: the deployment keeps the token's budget from its own calls,
   // and a wrapper around the real CLI is fragile against wrappers (`PATH=…/worker-bin:$PATH exec gh "$@"` recursed).
   // The review checks run after the shim directory is stripped, so their lookups reach the agent's CLI without passing through this shim.
-  await shim('gh', `${withoutShims}\n${guardReviews(github, reviewGates)}\n${markWrites}\nexec ${shellQuote(github.cli)} "$@"`)
+  await shim('gh', `${withoutShims}\n${guardReviews(github, reviewGates)}\n${markWrites(github.cli)}\nexec ${shellQuote(github.cli)} "$@"`)
   // The `git` shim runs the real git by its path with PATH unchanged, so hooks and aliases still reach the other shims.
   await shim('git', [
     'saved=$PATH', strip,

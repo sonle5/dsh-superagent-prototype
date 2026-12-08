@@ -322,6 +322,34 @@ describe('worker shims', () => {
     expect(await run('pr', 'comment', '7', '--body', '@sonle5')).toEqual(['pr', 'comment', '7', '--body', `@sonle5\n\n${WORKER_MARKER}`])
     expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
   })
+  it('refuse a body that links a raw.githubusercontent.com file missing at its ref, and post one whose linked files exist', async () => {
+    // The fake CLI has `shots/after.png` on the ref `feature/ui`, and nothing else.
+    const gh = program(join(dir, 'gh-agent'), `case "$*" in
+  "api repos/o/r/contents/ui/shots/after.png?ref=feature --silent") exit 1;;
+  "api repos/o/r/contents/shots/after.png?ref=feature/ui --silent") ;;
+  "api repos/o/r/contents/"*) echo 'Not Found' >&2; exit 1;;
+  *) for arg; do printf "%s|" "$arg"; done;;
+esac`)
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
+    const shim = join(workerBin(dir), 'gh')
+    const dead = '![Before](https://raw.githubusercontent.com/o/r/review-evidence/pr-112/base.png)'
+    writeFileSync(join(dir, 'review.md'), `Findings\n\n${dead}\n`)
+    for (const args of [['pr', 'review', '7', '--request-changes', '--body-file', join(dir, 'review.md')], ['pr', 'comment', '7', '--body', `See ${dead}.`],
+      ['api', 'repos/o/r/issues/comments/1', '-X', 'PATCH', '-f', `body=${dead}`]]) {
+      await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '',
+        stderr: expect.stringContaining('links https://raw.githubusercontent.com/o/r/review-evidence/pr-112/base.png, which does not exist') })
+    }
+    const run = async (...args: string[]) => (await exec(shim, args)).stdout.split('|').slice(0, -1)
+    const live = 'After: ![After](https://raw.githubusercontent.com/o/r/feature/ui/shots/after.png).'
+    expect(await run('pr', 'comment', '7', '--body', live)).toEqual(['pr', 'comment', '7', '--body', `${live}\n\n${WORKER_MARKER}`])
+    expect(await run('pr', 'comment', '7', '--body', 'No visual evidence could be attached.')).toEqual(
+      ['pr', 'comment', '7', '--body', `No visual evidence could be attached.\n\n${WORKER_MARKER}`])
+    // Uploaded captures replace the dead links; a comment of only attachments is marked like one with a body.
+    expect(await run('pr', 'comment', '7', '--attach', '/tmp/before.png#Before', '--attach=/tmp/after.png')).toEqual(
+      ['pr', 'comment', '7', '--attach', '/tmp/before.png#Before', '--attach=/tmp/after.png', '--body', WORKER_MARKER])
+    expect(await run('pr', 'comment', '7', '--attach', '/tmp/after.png', '-b', 'Captures')).toEqual(
+      ['pr', 'comment', '7', '--attach', '/tmp/after.png', '-b', `Captures\n\n${WORKER_MARKER}`])
+  })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [])
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
