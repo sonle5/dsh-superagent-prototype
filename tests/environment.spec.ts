@@ -293,6 +293,11 @@ describe('worker shims', () => {
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'build failed'])).stdout).toContain('pr|review|7|--request-changes|')
     // Editing the body of the review is not a new review.
     expect((await exec(shim, ['api', '-X', 'PUT', 'repos/o/r/pulls/7/reviews/42', '-f', 'body=build failed'])).stdout).toContain('reviews/42|-f|body=build failed')
+    // A review left COMMENTED at the head is approved with another review of that same commit (#119); a comment still is not.
+    await setup([review(43, 'COMMENTED')])
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    expect((await exec(shim, ['api', 'repos/o/r/pulls/7/reviews', '-f', 'event=APPROVE'])).stdout).toContain('event=APPROVE')
+    await expect(exec(shim, ['pr', 'review', '7', '--comment', '-b', 'Note'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('already reviewed commit abc123 of this pull request (review 43, COMMENTED)') })
     // Reviews of another commit or by another account, and dismissed reviews, do not count.
     await setup([review(40, 'APPROVED', 'agent-bot', 'old999'), review(41, 'APPROVED', 'alice'), review(42, 'dismissed')])
     expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
