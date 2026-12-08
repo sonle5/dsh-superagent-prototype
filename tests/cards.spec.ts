@@ -136,7 +136,12 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['GitHub text follows the language of its issue or PR, English by default', 'team/communication',
     ["on GitHub, PR descriptions too, use its issue or PR's language (English unless a person there asks otherwise), not a repo or skill default"],
     ['in the language of the source conversation']],
-  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size']],
+  ['A review is approved by a review on the same head commit, not only on a push', 'team/delivery',
+    ['no finding of yours is open at the head commit and its checks pass', 'another review on the same head commit, without a push',
+      'GitHub allows them and applies them in order'],
+    ['edit that review', 'review each head once', 'one review per head', 'one-review-per-head']],
+  ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size',
+    'edit that review', 'review each head once']],
 ]
 const textOf = (file: string) => file === '*' ? composePrompt(defaultPrompts(), 'orchestrator') + composePrompt(defaultPrompts(), 'worker')
   : file.startsWith('skill ') ? bundledSkills[file.slice(6) as 'github' | 'feishu'].content : promptFile(file)
