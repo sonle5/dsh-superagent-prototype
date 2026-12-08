@@ -63,6 +63,8 @@ it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const call = serve({
     store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
+    // The route resolves the Ticket before it reaches the Executor, so a missing one is a 404 here, not a recovery.
+    executor: { recoverWorkspace: () => { throw new Error('The route must resolve its Ticket first') } },
     sources: { instances: () => [{ id: 'github' }] },
     settings: { save: async (...args: unknown[]) => {
       saves.push(args)
@@ -82,6 +84,7 @@ it('answers each kind of failure with its own status', async () => {
   expect(await call('PUT', 'settings/source:feishu', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
   expect(saves).toHaveLength(4)
   expect(await call('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(await call('POST', 'tickets/t9/workspace')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   expect(await call('GET', 'nothing/here')).toEqual({ status: 404, body: { error: 'Unknown operation' } })
   expect(await call('POST', 'executor/pause', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
 })

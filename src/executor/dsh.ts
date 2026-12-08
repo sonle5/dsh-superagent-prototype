@@ -4,8 +4,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
+import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, UserError, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, AssignmentFailure, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket,
   TicketInput, Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -164,6 +165,24 @@ function providerRetry(agent: Agent, turn: number | undefined, step: number | un
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
+/** The work in a ticket's workspace, synchronously detectable by the management panel: where it is, and whether it is still there. */
+export interface WorkspaceState {
+  /** The workspace directory the ticket records. */
+  directory: string
+  /** True when the workspace directory no longer exists, which leaves a worker Session running in it unable to work. */
+  missing: boolean
+  /**
+   * True when the workspace directory is not directly under the current execution root, such as after `executor.directory` or the
+   * state directory moved and the old tree was copied or left behind; its worker still works in the old directory until it is moved.
+   */
+  outsideRoot: boolean
+}
+/** What recovering a ticket's workspace did: where `rerooted` left it and whether it had to be prepared again. */
+export interface WorkspaceRecovery { directory: string; prepared: boolean }
+/** The part of DSH's `workingDirectory` service the Executor uses to move a loaded worker Session to its prepared workspace. */
+interface WorkingDirectory {
+  set(agent: Agent, path: string, signal?: AbortSignal): Promise<string>
+}
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
@@ -606,17 +625,83 @@ export class DshExecutor implements Executor {
   /** The current execution root, which `executor.directory` sets. */
   private root(): string { return executionRoot(this.host.store.settings(), this.host.machine.stateDir) }
   /**
+   * Where a ticket's workspace is, whether it is missing, and whether it is outside the current execution root, for the ticket
+   * page's recovery action, read synchronously from the filesystem so the view stays pure; a ticket with no execution reports nothing.
+   */
+  workspaceState(ticket: Ticket): WorkspaceState | undefined {
+    const directory = ticket.execution?.directory
+    if (!directory) return undefined
+    return { directory, missing: !(statSync(directory, { throwIfNoEntry: false })?.isDirectory() ?? false),
+      outsideRoot: dirname(directory) !== this.root() }
+  }
+  /**
+   * Re-points a live ticket's workspace to the current execution root after its execution root or state directory moved, whether
+   * the old directory is gone or still on disk, and prepares the directory when it does not exist there. The old directory, if
+   * any, stays on disk untouched. A loaded worker Session whose recorded cwd is the old directory or vanished is moved to the
+   * workspace through DSH's `workingDirectory` service, so the next turn runs there instead of in the old tree or failing on a raw
+   * missing-directory error.
+   * @throws UserError `workspaceAbsent` when the ticket has no execution, `workspaceBusy` when its worker is mid-turn, and
+   * `workspacePrepareFailed` or `workspaceSessionStale` when the directory cannot be prepared or the Session cannot be moved.
+   */
+  async recoverWorkspace(ticketId: string): Promise<WorkspaceRecovery> {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || !ticket.execution) throw new UserError('workspaceAbsent')
+    // Moving a Session's directory under a running turn would race the turn's own cwd reads: only a quiet worker is moved.
+    if (this.running(ticket)) throw new UserError('workspaceBusy')
+    await this.stopped(ticketId)
+    const old = ticket.execution.directory
+    const stored = this.repointed(ticket)
+    const workspace = stored.execution?.directory ?? ''
+    const prepared = !await exists(workspace)
+    if (prepared) {
+      await this.prepareDirectory(stored).catch((error: unknown) => {
+        throw new UserError('workspacePrepareFailed', { directory: workspace, error: error instanceof Error ? error.message : String(error) })
+      })
+    }
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    if (!agent) return { directory: workspace, prepared }
+    const cwd = agent.session.header.cwd
+    if (cwd && cwd !== workspace && (cwd === old || !await exists(cwd))) await this.moveSession(agent, workspace)
+    return { directory: workspace, prepared }
+  }
+  /** Returns `ticket` with its workspace directly under the current execution root, stored when that changed the directory. */
+  private repointed(ticket: Ticket): Ticket {
+    const execution = ticket.execution, root = this.root()
+    if (!execution || dirname(execution.directory) === root) return ticket
+    const stored = this.host.store.tickets.get(ticket.id) ?? ticket
+    const moved = { ...stored, execution: { ...execution, directory: join(root, execution.name) } }
+    this.host.store.tickets.save(moved)
+    return { ...ticket, execution: moved.execution }
+  }
+  /**
+   * Moves a loaded worker Session to `workspace`, after the directory exists, through DSH's `workingDirectory` service, whose
+   * change is durable and injects a notice the next turn reads; refuses with `workspaceSessionStale` when the deployment has no
+   * such service, since DSH offers no other way to change a Session's directory.
+   */
+  private async moveSession(agent: Agent, workspace: string): Promise<void> {
+    const service = this.host.context.get('workingDirectory') as WorkingDirectory | undefined
+    try {
+      if (typeof service?.set === 'function') {
+        await service.set(agent, workspace, this.host.lifetime)
+        return
+      }
+    } catch (error) {
+      throw new UserError('workspaceSessionStale', { cwd: agent.session.header.cwd ?? '', workspace,
+        error: error instanceof Error ? error.message : String(error) })
+    }
+    // DSH commits a Session's directory durably through its `workingDirectory` service and has no other setter for it.
+    throw new UserError('workspaceSessionStale', { cwd: agent.session.header.cwd ?? '', workspace,
+      error: 'this deployment has no workingDirectory service' })
+  }
+  /**
    * Returns `ticket` with its workspace in the current execution root, stored, when its workspace directory no longer exists
    * outside that root, such as after `executor.directory` or the state directory moved; otherwise returns `ticket` unchanged,
    * so an existing directory outside the root, such as one from before the root existed, stays the ticket's workspace.
    */
   private async rerooted(ticket: Ticket): Promise<Ticket> {
-    const execution = ticket.execution, root = this.root()
-    if (!execution || dirname(execution.directory) === root || await exists(execution.directory)) return ticket
-    const stored = this.host.store.tickets.get(ticket.id) ?? ticket
-    const moved = { ...stored, execution: { ...execution, directory: join(root, execution.name) } }
-    this.host.store.tickets.save(moved)
-    return { ...ticket, execution: moved.execution }
+    const execution = ticket.execution
+    if (!execution || await exists(execution.directory)) return ticket
+    return this.repointed(ticket)
   }
   /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
