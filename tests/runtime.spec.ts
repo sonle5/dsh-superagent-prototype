@@ -1227,8 +1227,9 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 it('lets the agent approve as a requested reviewer, but never its own PR or for another reviewer', () => {
   const delivery = runtime.prompts.current().config.delivery
   expect(delivery).toContain('When you are a requested reviewer of someone else\'s PR, review its head after its checks finish')
-  // A review left COMMENTED at the head is approved with another review on that same head commit (#119), after changes were requested there (#7).
-  expect(delivery).toContain('An earlier review of yours, in any state, never stops you approving')
+  // A review left COMMENTED at the head is approved with another review on that same head commit (#119), once no finding is open there and the checks pass (#7).
+  expect(delivery).toContain('once none is and the checks pass')
+  expect(delivery).toContain('an earlier review of yours, in any state, never stops you')
   expect(delivery).toContain('A `COMMENTED` review stays so until another review on that same head commit')
   expect(delivery).not.toContain('review each head once')
   expect(delivery).not.toContain('approve again after a push moves the head')
