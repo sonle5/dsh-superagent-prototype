@@ -129,6 +129,18 @@ describe('worker shims', () => {
       ['api', 'repos/o/r/pulls/7/reviews', `--field=body=${marked('Summary')}`, '-f', 'comments[][path]=a.ts', `--raw-field=comments[][body]=${marked('Inline')}`, `-fbody=${marked('x')}`])
     await expect(exec(join(workerBin(dir), 'gh'), ['issue', 'comment', '7', '--body-file', join(dir, 'missing.md')])).rejects.toMatchObject({ code: 1 })
     await expect(exec(join(workerBin(dir), 'gh'), ['api', 'x', `--field=body=@${join(dir, 'missing.md')}`])).rejects.toMatchObject({ code: 1 })
+    // `gh api --input` sends a JSON file as is; the shim passes a copy with its bodies marked.
+    const input = program(join(dir, 'gh-input'), 'for a; do case $a in --input=*) f=${a#--input=};; esac; [ "$p" = 1 ] && f=$a; p=; [ "$a" = --input ] && p=1; done; cat "$f"')
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: input }, feishu: undefined }), [], [])
+    const sent = async (...args: string[]) => JSON.parse((await exec(join(workerBin(dir), 'gh'), args)).stdout) as object
+    writeFileSync(join(dir, 'review.json'), JSON.stringify({ body: 'All six items fixed', comments: [{ path: 'a.ts', body: 'Inline' }] }))
+    expect(await sent('api', 'repos/o/r/pulls/7/reviews', '--method', 'POST', '--input', join(dir, 'review.json'))).toEqual(
+      { body: marked('All six items fixed'), comments: [{ path: 'a.ts', body: marked('Inline') }] })
+    writeFileSync(join(dir, 'comment.json'), JSON.stringify({ body: 'Done' }))
+    expect(await sent('api', 'repos/o/r/issues/7/comments', `--input=${join(dir, 'comment.json')}`)).toEqual({ body: marked('Done') })
+    writeFileSync(join(dir, 'label.json'), JSON.stringify({ labels: ['bug'] }))
+    expect(await sent('api', 'repos/o/r/issues/7/labels', '--input', join(dir, 'label.json'))).toEqual({ labels: ['bug'] })
+    await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     expect(await run('pr', 'view', '7', '--body', 'x')).toEqual(['pr', 'view', '7', '--body', 'x'])
     expect(await run('api', 'graphql', '-f', 'query=x', '-f', 'title=body=y')).toEqual(['api', 'graphql', '-f', 'query=x', '-f', 'title=body=y'])
     // `gh` accepts `-R`/`--repo` before and between the subcommand words; a repo that reads like a subcommand is skipped as a value.

@@ -377,7 +377,7 @@ it('publishes one concise fallback result when the orchestrator ends without rep
   const replies = () => vi.mocked(Commands.prototype.lark).mock.calls
     .map(([args]) => args).filter(args => args[1] === '+messages-reply')
   expect(replies()).toHaveLength(1)
-  expect(replies()[0]).toEqual(expect.arrayContaining(['--markdown', expect.stringMatching(/^Completed\. Implemented the guard/)]))
+  expect(replies()[0]).toEqual(expect.arrayContaining(['--markdown', expect.stringMatching(/^Ready\. Implemented the guard/)]))
 
   runtime.effects.enqueue('result-fallback', 'repeat', {
     ticketId: ticket.id, reportAt: report.at, state: report.state as 'ready', summary: report.summary,
