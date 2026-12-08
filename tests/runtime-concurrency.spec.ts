@@ -1144,7 +1144,7 @@ describe('the Executor\'s parts', () => {
     const longest = Array.from({ length: IM_WORDS + 20 }, () => 'evidence').join(' ')
     expect(wordCount(fallbackResultText({ state: 'failed', summary: longest }, 'feishu'))).toBeLessThanOrEqual(IM_WORDS)
     const markdown = `## Verification\n\n- ${longest}\n\nFINAL_SENTINEL`
-    expect(fallbackResultText({ state: 'ready', summary: markdown }, 'github')).toBe(`Completed. ${markdown}`)
+    expect(fallbackResultText({ state: 'ready', summary: markdown }, 'github')).toBe(`Ready. ${markdown}`)
     // A turn that went quiet has no lead, and its own words are bounded on Feishu, which refuses a longer reply outright;
     // a settlement it refuses is retried without end, so this bound is what keeps a quiet turn's report from failing.
     const quiet = Array.from({ length: IM_WORDS + 20 }, () => 'evidence').join(' ')

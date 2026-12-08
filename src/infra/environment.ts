@@ -116,7 +116,9 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  *   `--body-file` or `--body-file=` (read here and passed as `--body`);
  * - the comment of `gh issue close`, `gh issue reopen`, `gh pr close` and `gh pr reopen`, given by `-c`, `--comment` or `--comment=`;
  * - a `body=` or `comments[][body]=` field of `gh api`, given by `-f`, `--raw-field`, `-F` or `--field`, separate or attached
- *   (`-F body=@file` is read here).
+ *   (`-F body=@file` is read here);
+ * - the `body` and `comments[].body` of a JSON object that `gh api --input` sends from a file or standard input, passed to
+ *   `gh` as a marked copy; input that is not JSON passes unchanged.
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, and a
  * `gh pr comment` or `gh issue comment` with only `--attach` files, get the marker as their body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
  * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text. A body that links a
@@ -159,6 +161,17 @@ const markWrites = (cli: string): string => [
   '  value=$(marked "$value") || return 1',
   `  printf '%s=%s' "$name" "$value"`,
   '}',
+  // `markinput <file|->` copies a `gh api --input` file, or standard input, with its `body` and `comments[].body` marked, and
+  // opens the copy as descriptor 3, removed so it outlives no command; input that is not JSON is copied unchanged.
+  'markinput() {',
+  '  raw=$(mktemp) && out=$(mktemp) || exit 1',
+  '  cat -- "$1" > "$raw" || { rm -f -- "$raw" "$out"; exit 1; }',
+  `  jq --arg mark "$mark" 'def m: if type == "string" and length > 0 then . + "\\n\\n" + $mark else $mark end;`,
+  `    if type == "object" then (if has("body") then .body |= m else . end)`,
+  `      | (if (.comments | type) == "array" then .comments |= map(if type == "object" and has("body") then .body |= m else . end) else . end)`,
+  `    else . end' < "$raw" > "$out" 2>/dev/null || cp -- "$raw" "$out"`,
+  '  exec 3< "$out"; rm -f -- "$raw" "$out"',
+  '}',
   // The subcommand is the first two non-flag words; `gh` accepts its global flags before and between them, and the
   // value of `-R`/`--repo`/`--hostname` is skipped so a repo named `pr` cannot pose as the subcommand.
   'skip=; sub1=; sub2=',
@@ -185,6 +198,7 @@ const markWrites = (cli: string): string => [
   '        body:*) check "$arg"; arg=$(marked "$arg");;',
   '        file:*) text=$(cat -- "$arg") || exit 1; set -- "$@" --body; check "$text"; arg=$(marked "$text");;',
   '        field:*|raw:*) arg=$(field "$pending" "$arg") || exit 1;;',
+  '        input:*) markinput "$arg"; arg=/dev/fd/3;;',
   '      esac',
   '      pending=',
   '    else',
@@ -201,6 +215,8 @@ const markWrites = (cli: string): string => [
   '        comment:--attach|comment:--attach=*) attach=1;;',
   '        api:-F|api:--field) pending=field;;',
   '        api:-f|api:--raw-field) pending=raw;;',
+  '        api:--input) pending=input;;',
+  '        api:--input=*) markinput "\${arg#--input=}"; arg=--input=/dev/fd/3;;',
   `        api:--field=*) arg="--field=$(field field "\${arg#--field=}")" || exit 1;;`,
   `        api:--raw-field=*) arg="--raw-field=$(field raw "\${arg#--raw-field=}")" || exit 1;;`,
   `        api:-F?*) arg="-F$(field field "\${arg#-F}")" || exit 1;;`,

@@ -184,9 +184,10 @@ cooldown of an outage (none within a day before it, and no successful call since
 restart, the Assignment starts again and a provider still cooling down is recognized and held afresh, while the silent-worker look starts its timer
 over. The report that ends a run whose waits ran out counts the waits: `attempt` is the number allowed, and `maxAttempts` the same.
 The deployment does not re-route the turn to another provider on its own; a person changes the Eval or Executor model on the Settings page, or the
-deployment's default model, to end an outage sooner. A conversation that follows a pull request is told `Completed. Canonical result and
-verification details: …` only by a run that reported itself `ready`, by a Ticket that ended, or by one that left no report; any other report is
-named (`Did not complete.`, `Blocked.`, `Not completed yet: <report>.`).
+deployment's default model, to end an outage sooner. A conversation that follows a pull request is told `Ready; a person takes it from here. Canonical
+result and verification details: …` by a run that reported `ready`, went quiet (`waiting`) or left no report while its Ticket is open, sharing one
+notice per head, and `Completed.` with the same pointer only once the Ticket ended; any other report is named (`Did not complete.`, `Blocked.`,
+`Not completed yet: <report>.`).
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 

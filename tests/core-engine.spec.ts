@@ -1139,7 +1139,7 @@ describe('replies', () => {
     expect(h.outbox).toContainEqual({
       id: key('result-followup', 'github:25', '', 'ready'),
       channel: { source: 'github', thread: 'github:25', address: { number: '25', url: 'https://github.com/acme/widgets/pull/25' } },
-      text: 'Completed. Canonical result and verification details: https://github.com/acme/widgets/issues/23',
+      text: 'Ready; a person takes it from here. Canonical result and verification details: https://github.com/acme/widgets/issues/23',
       kind: 'notice',
       ticketId,
     })
@@ -1175,6 +1175,10 @@ describe('replies', () => {
       h.engine.report(ticketId, { state: 'ready', summary })
       h.engine.reply({ purpose: 'result', ticketId, text: summary })
     }
+    expect(notices()).toEqual([key('result-followup', 'github:25', 'aaa', 'ready')])
+    // A turn that then goes quiet at the same head leaves the PR waiting on a person as before, so it adds no second status.
+    h.engine.report(ticketId, { state: 'waiting', summary: 'No action needed' })
+    h.engine.reply({ purpose: 'result', ticketId, text: 'No action needed' })
     expect(notices()).toEqual([key('result-followup', 'github:25', 'aaa', 'ready')])
     setHead('bbb')
     h.engine.report(ticketId, { state: 'ready', summary: 'Rebased' })
@@ -1216,8 +1220,10 @@ describe('replies', () => {
     expect(notice.length).toBeLessThanOrEqual(1)
     return notice[0]?.text
   }
-  it('tells a followed pull request that a ready run completed, pointing at the canonical result', () => {
-    expect(followedNotice({ state: 'ready', summary: 'Done' })).toBe('Completed. Canonical result and verification details: https://github.com/acme/widgets/issues/23')
+  it('tells a followed pull request that a ready or quiet run waits on a person, never that it completed, pointing at the canonical result', () => {
+    for (const state of ['ready', 'waiting'] as const) {
+      expect(followedNotice({ state, summary: 'Done' })).toBe('Ready; a person takes it from here. Canonical result and verification details: https://github.com/acme/widgets/issues/23')
+    }
   })
   it('names every other report instead of calling the run completed, whatever its failure', () => {
     // A run that ended on a provider cooldown, any other failure, one that needs a person, and one still going.
