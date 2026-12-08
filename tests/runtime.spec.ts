@@ -1380,28 +1380,44 @@ it('fails the launch of a ticket whose worker Session still runs in a workspace 
 it('reports a ticket workspace that went missing, and recreates it under the current root', async () => {
   const { ticket } = await acceptedTicket()
   const executor = runtime.executor as unknown as {
-    workspaceState(ticket: Ticket): { directory: string; missing: boolean } | undefined
+    workspaceState(ticket: Ticket): { directory: string; missing: boolean; outsideRoot: boolean } | undefined
     recoverWorkspace(ticketId: string): Promise<{ directory: string; prepared: boolean }>
   }
   const workspace = ticket.execution!.directory
-  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false })
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false, outsideRoot: false })
   rmSync(workspace, { recursive: true, force: true })
-  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: true })
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: true, outsideRoot: false })
   agents.get(`worker-${ticket.id}`)!.status = 'idle'
   expect(await executor.recoverWorkspace(ticket.id)).toEqual({ directory: workspace, prepared: true })
   expect(existsSync(workspace)).toBe(true)
-  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false })
+  expect(executor.workspaceState(ticket)).toEqual({ directory: workspace, missing: false, outsideRoot: false })
 })
 
-it('reports a workspace left outside the current root as present, since its worker still works in it', async () => {
-  const { ticket } = await acceptedTicket()
-  const workspace = ticket.execution!.directory, moved = join(directory, 'moved')
+it('reports a workspace the execution root moved away from while it is still on disk, and re-points it and its Session', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const context = (runtime.executor as unknown as { host: { context: Context } }).host.context
+  const set = vi.fn(async (agent: { session: { header: { cwd?: string } } }, path: string) => { agent.session.header.cwd = path; return path })
+  context.reflect.provide('workingDirectory', { set })
+  const executor = runtime.executor as unknown as {
+    workspaceState(ticket: Ticket): { directory: string; missing: boolean; outsideRoot: boolean } | undefined
+    recoverWorkspace(ticketId: string): Promise<{ directory: string; prepared: boolean }>
+  }
+  // The root moved by copy: the old directory is still there, and the worker Session still records it.
+  const old = ticket.execution!.directory, moved = join(directory, 'moved')
+  writeFileSync(join(old, 'left-behind'), 'x')
   mkdirSync(moved, { recursive: true })
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: moved } })
-  const state = (runtime.executor as unknown as { workspaceState(ticket: Ticket): { missing: boolean } | undefined })
-    .workspaceState(runtime.store.tickets.get(ticket.id)!)
-  expect(state).toEqual({ directory: workspace, missing: false })
+  const agent = agents.get(sessionId)!
+  Object.assign((agent as unknown as { session: { header: object } }).session.header, { cwd: old })
+  agent.status = 'idle'
+  expect(executor.workspaceState(runtime.store.tickets.get(ticket.id)!)).toEqual({ directory: old, missing: false, outsideRoot: true })
+  const workspace = join(moved, ticket.execution!.name)
+  expect(await executor.recoverWorkspace(ticket.id)).toEqual({ directory: workspace, prepared: true })
+  expect(runtime.store.tickets.get(ticket.id)!.execution!.directory).toBe(workspace)
   expect(existsSync(workspace)).toBe(true)
+  expect(set).toHaveBeenCalledWith(expect.objectContaining({ id: sessionId }), workspace, expect.anything())
+  expect(existsSync(join(old, 'left-behind'))).toBe(true)
+  expect(executor.workspaceState(runtime.store.tickets.get(ticket.id)!)).toEqual({ directory: workspace, missing: false, outsideRoot: false })
 })
 
 it('moves a loaded worker Session to its recreated workspace through DSH\'s workingDirectory service', async () => {

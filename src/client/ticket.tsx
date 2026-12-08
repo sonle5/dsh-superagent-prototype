@@ -127,9 +127,9 @@ export function TicketPage({ id }: { id: string }) {
   })()
   const channel = data.channels[0]
   const workspace = data.workspace
-  // A ticket whose recorded directory went with a moved execution root: its worker Session cannot read or write there, and DSH
-  // only shows a raw missing-directory error. The page names the directory and offers the one recovery it can do itself.
-  const lostWorkspace = workspace?.missing && !data.ended
+  // A ticket whose recorded directory went with a moved execution root, or stayed behind outside it: its worker Session cannot work
+  // there or works in the old tree, and DSH only shows a raw error. The page names the directory and offers the one recovery it can do.
+  const lostWorkspace = workspace && (workspace.missing || workspace.outsideRoot) && !data.ended
   const open = (sessionId: string | undefined) => {
     if (deployment && sessionId) openSession(nativeSessionId(deployment.id, sessionId))
   }
@@ -149,7 +149,7 @@ export function TicketPage({ id }: { id: string }) {
       {lostWorkspace && <ConfirmButton variant="outline" icon="refresh" label={t('recreateWorkspace')}
         title={t('recreateWorkspaceTitle')} message={t('recreateWorkspaceConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/workspace', { id }).then(result => {
-          if (result.prepared) notify(t('workspaceRecreated', { directory: result.directory }))
+          notify(t(result.prepared ? 'workspaceRecreated' : 'workspaceMoved', { directory: result.directory }))
         }))} />}
     </PageHead>
     {error && <LoadState error={error} loading={false} />}
@@ -161,8 +161,9 @@ export function TicketPage({ id }: { id: string }) {
     </div>
     {ended && <Hint>{ended}</Hint>}
     {lostWorkspace && <div className="dt-banner dt-danger">
-      <span className="dt-banner-label">{t('workspaceMissing')}</span><span className="dt-mono">{workspace.directory}</span>
-      <div className="dt-banner-actions"><Hint>{t('workspaceMissingHint')}</Hint></div>
+      <span className="dt-banner-label">{t(workspace.missing ? 'workspaceMissing' : 'workspaceOutsideRoot')}</span><span
+        className="dt-mono">{workspace.directory}</span>
+      <div className="dt-banner-actions"><Hint>{t(workspace.missing ? 'workspaceMissingHint' : 'workspaceOutsideRootHint')}</Hint></div>
     </div>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />

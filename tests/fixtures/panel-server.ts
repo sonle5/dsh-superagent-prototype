@@ -233,7 +233,7 @@ export const acceptDecision = (): NonNullable<TicketPageView['decision']> => ({ 
   triggerIds: ['e1'], thread: 'feishu:oc_1:om_root', rules: [], preview: '@bot 修一下', ticketTitle: undefined })
 const ticketDetail = (): TicketPageView => ({
   ...ticketSummary(), paused: false, decision: acceptDecision(), threads: [threadSummary()],
-  workspace: { directory: '/w/t1', missing: false },
+  workspace: { directory: '/w/t1', missing: false, outsideRoot: false },
   mandate: { strength: 'explicit', policyVersion: 'abcdef1234567890', basis: { via: 'addressed', sender: 'Alice', addressed: 'mention' },
     actor: actor('feishu', MEMBER), scope: '修复登录页回归' },
   basis: { facts: [{ name: 'sender', value: 'Alice' }, { name: 'addressed', value: 'mention' }], legacy: false },
@@ -644,8 +644,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const detail = server.ticketDetails[params.id]
     if (!detail?.workspace) return refuse(404, 'Ticket not found')
     const prepared = detail.workspace.missing
-    server.ticketDetails[params.id] = { ...detail, workspace: { ...detail.workspace, missing: false } }
-    return { directory: detail.workspace.directory, prepared }
+    const directory = detail.workspace.outsideRoot ? `/w/${params.id}` : detail.workspace.directory
+    server.ticketDetails[params.id] = { ...detail, workspace: { directory, missing: false, outsideRoot: false } }
+    return { directory, prepared }
   } },
   'POST limits/resume': { answer: () => {
     const resumed = server.holds.length
