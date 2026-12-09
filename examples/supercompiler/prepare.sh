@@ -38,7 +38,7 @@ C=$(g -c 'del(.at,.lock)' | kubectl exec -i --context "$CTX" -n "$NS" nexus-comp
 mkdir -p "$1" && cd "$1" || exit 1
 if [ -e zero.log ]; then echo "$1: turn 0 started" >&2; else cat >inputs.json && echo "$3" >start_commit || exit 1
 setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1" \
- --inputs "$1/inputs.json" --budget-gpu-hours "$2" --commit "$3" ${4:+--lock "$4"} >zero.log 2>&1 </dev/null & fi; cat start_commit
+ --inputs "$1/inputs.json" --budget-gpu-hours "$2" --commit "$3" ${4:+--lock "$4"} >zero.log 2>&1 </dev/null & echo $! >pid; fi; cat start_commit
 ' sh "$ROOT" "$B" "$HC" ${LOCK:+"$LOCK"}) || fail "turn 0 failed on $CL"
 printf %s "$C" | grep -Eqx '[0-9a-f]{40}' || fail "pod start commit: $C"
 [ -n "$P" ] || G update-ref "$REF" "$C"

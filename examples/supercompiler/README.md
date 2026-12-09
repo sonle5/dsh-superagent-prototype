@@ -32,7 +32,7 @@ Without a Cluster, prepare takes the first `connected` entry whose `chips` list 
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
-prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `nexus-compiler/session-inputs/v1`: the issue's repository, number and body sha256, the launch, the traffic, the hardware, the budget and the engine commit or null) and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <start commit> [--lock L]`. Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and inputs.json and does not start a second turn 0. `.compiler-bench.json` also records `engine_commit`.
+prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `nexus-compiler/session-inputs/v1`: the issue's repository, number and body sha256, the launch, the traffic, the hardware, the budget and the engine commit or null) and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <start commit> [--lock L]`. Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log` and its pid to `<root>/pid`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and inputs.json and does not start a second turn 0. `.compiler-bench.json` also records `engine_commit`.
 
 ## Applying it on `dsh-superagent-cloud`
 

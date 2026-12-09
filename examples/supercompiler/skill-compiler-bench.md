@@ -16,7 +16,7 @@ pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 
 Turn 0 first takes its lock (sonle5/nexus-compiler#525): the session root's `lock.json` when it has one, else the issue's lock (`--lock`) once every input it records is this session's, else the lock CPU pass, run in turn 0 itself; it never overwrites a lock already in the session root. `pod cat "$ROOT/session/lock_source.json"` says which (`how`: `found`, `reused` or `built`), with the lock's `sha256` and `commits`: the nexus-compiler commit that measured the lock beside the session's. Turn 0 then builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
 
-Wait for it with a watcher subagent, never a background job in your own shell: your shell's jobs are killed 30 minutes after your turn ends (a prototype limit), and a subagent runs on. Start one with `subagent`, telling it to read zero.log every few minutes and to message you once the log ends in that JSON line or an `error:` message, then end your turn.
+Wait for it with a watcher subagent, never a background job in your own shell: your shell's jobs are killed 30 minutes after your turn ends (a prototype limit), and a subagent runs on. Start one with `subagent`, telling it to read zero.log every few minutes and to message you once the log ends in that JSON line or an `error:` message, then end your turn. A process that is killed (out of memory, a pod restart) writes neither, and the pod has no `pgrep`, so tell the watcher also to run `pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"` before each read, and to message you when it prints `gone` while turn 0 is neither done nor failed. That is a fault outside the commit (below), with the log's last lines in place of the `error:` message.
 
 Turn 0 failed when zero.log ends in an `error:` message, whether or not turn0.json exists (compiler-bench prints its expected failures as one `error:` message, not a traceback). The message can run over several lines: the lines after `error:` are part of it and carry the pod log tail or the parser output (sonle5/nexus-compiler#497), so read from the `error:` line to the end of the file (`pod sed -n '/^error:/,$p' "$ROOT/zero.log"`). Recover it yourself; every case below is yours, not a person's, except a launch refused at startup:
 
@@ -46,14 +46,14 @@ The restated launch is a JSON array of strings: it starts with `"python3","-m","
 The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, and `FIX` your fix (`START_COMMIT` itself for `--retry` or a plain rerun). A rerun never passes `--lock`: the first turn 0 already put the lock it took in the session root, which every rerun finds. With a restatement, add `--launch "$LAUNCH_JSON" --launch-source "$SOURCE"`, where `SOURCE` is `refusal` or the comment link of a person's launch; once a launch is restated, every later rerun of this command passes both too. The short-window rerun below takes neither: it reads the launch turn 0 recorded. It runs detached in the pod like the first turn 0, keeps the failed log as `zero.<time>.log` and writes a new zero.log; wait for it the same way:
 
 ```sh
-pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT" --budget-gpu-hours "$BUDGET" --commit "$FIX" --start-commit "$START_COMMIT" --inputs "$ROOT/inputs.json" [--launch "$LAUNCH_JSON" --launch-source "$SOURCE"] [--retry] [--hours H]
 ```
 
 For a failed short-window baseline only:
 
 ```sh
-pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT" --budget-gpu-hours "$BUDGET"
 ```
 
@@ -122,7 +122,7 @@ When the budget is spent, submit refuses with "the GPU-hour budget is spent: X o
 Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message.
 
 ```sh
-pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT"
 ```
 
