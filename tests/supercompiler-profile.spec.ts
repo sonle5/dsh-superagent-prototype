@@ -246,6 +246,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
   for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
+  // #127 L22: a turn's cost is its own; the session's spend, idle included, is read from cost.json, and the final comment's from S2.
+  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s (`zero_short`, `zero_failed`)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
+  expect(skill).not.toContain('`cost` is what the session has spent')
   // #127 L17: nothing runs the engine change's own tests yet (sonle5/nexus-compiler#599 C), so each is reported as not run.
   for (const rule of ['The engine change\'s own tests can\'t run yet', 'Name each one as not run, on the engine pull request and in your final comment', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
