@@ -234,6 +234,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('promotion')
   // #127 (sonle5/sglang#26): settle a setup, run forwards on its warm engine, revisit and stack; a hint, not a gate.
   for (const step of ['## Order of turns', 'Nothing enforces an order', 'Run forward candidates on that setup\'s warm engine', 'stack the setup changes already banked', 'submit the stacked triple of your banked wins']) expect(skill).toContain(step)
+  // #127 L10, L12, L13: a turn on every free slice; final detached into final.log, never through cb; a watcher subagent, not a shell job, waits.
+  for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'compiler-bench final "$@" >final.log 2>&1 </dev/null', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('cb final')
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')

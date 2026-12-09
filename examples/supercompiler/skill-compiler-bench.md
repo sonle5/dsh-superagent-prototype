@@ -16,6 +16,8 @@ pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 
 Turn 0 first takes its lock (sonle5/nexus-compiler#525): the session root's `lock.json` when it has one, else the issue's lock (`--lock`) once every input it records is this session's, else the lock CPU pass, run in turn 0 itself; it never overwrites a lock already in the session root. `pod cat "$ROOT/session/lock_source.json"` says which (`how`: `found`, `reused` or `built`), with the lock's `sha256` and `commits`: the nexus-compiler commit that measured the lock beside the session's. Turn 0 then builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
 
+Wait for it with a watcher subagent, never a background job in your own shell: your shell's jobs are killed 30 minutes after your turn ends (a prototype limit), and a subagent runs on. Start one with `subagent`, telling it to read zero.log every few minutes and to message you once the log ends in that JSON line or an `error:` message, then end your turn.
+
 Turn 0 failed when zero.log ends in an `error:` message, whether or not turn0.json exists (compiler-bench prints its expected failures as one `error:` message, not a traceback). The message can run over several lines: the lines after `error:` are part of it and carry the pod log tail or the parser output (sonle5/nexus-compiler#497), so read from the `error:` line to the end of the file (`pod sed -n '/^error:/,$p' "$ROOT/zero.log"`). Recover it yourself; every case below is yours, not a person's, except a launch refused at startup:
 
 - `turn 0's build of <commit> failed`: if the cause is outside the commit (the builder restarted, a registry error), rerun with `--retry`. If the commit itself does not build, fix it on `agent/$DSH_SUPERAGENT_NAME`, push, and rerun with `--commit` the fix and `--start-commit` the start commit. The baseline is then the fix's, recorded in lock.json as `baseline_commit` next to `start_commit`.
@@ -102,6 +104,8 @@ Each subagent:
 
 The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same engine take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many digests run at once: the booked GPUs divided by the launch's slice (a promoted turn with a tuned depth takes a second slice of the same size for its slow tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
 
+Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one digest leave the other slices idle, so give each free slice a turn on another digest.
+
 Keep one launch per digest: a submit whose launch differs from the warm engine's on that digest restarts it, so two subagents alternating launches on one digest pay a cold boot every turn. A different launch goes on a digest of its own, or one subagent owns that digest.
 
 Two submit errors mean retry later, not a failure; submit the same triple again once a running submit's JSON is back:
@@ -109,11 +113,18 @@ Two submit errors mean retry later, not a failure; submit the same triple again 
 - `the launch needs <n> GPUs and the booking's other engines are mid-submit: submit again once they end`
 - `the booking is booked again (R20) once the <n> running submit(s) end: submit again then`
 
-A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and you post the comment. A subagent runs `cb build` for its own commits itself and tells the others the image when it is done. Only you run `cb final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
+A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and you post the comment. A subagent runs `cb build` for its own commits itself and tells the others the image when it is done. Only you run `final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
 
 ## Budget and the end
 
-When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `cb final --root "$ROOT"`. To stop before the budget is spent (no idea left, a blocker, or a person asks), run `cb final --root "$ROOT" --ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
+When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `final` (below). To stop before the budget is spent (no idea left, a blocker, or a person asks), run it with `--ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
+
+Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599). Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message.
+
+```sh
+pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & }' sh "$ROOT" \
+  --root "$ROOT" [--ended "<one-line reason>"] [--hand-fix "<text>"] [--previous <path>]
+```
 
 `final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
 
