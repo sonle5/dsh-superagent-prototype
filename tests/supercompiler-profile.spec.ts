@@ -232,6 +232,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
   for (const refusal of ['--hours is needed', 'rerun zero with --inputs', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
   expect(skill).toContain('promotion')
+  // #127 (sonle5/sglang#26): settle a setup, run forwards on its warm engine, revisit and stack; a hint, not a gate.
+  for (const step of ['## Order of turns', 'Nothing enforces an order', 'Run forward candidates on that setup\'s warm engine', 'stack the setup changes already banked', 'submit the stacked triple of your banked wins']) expect(skill).toContain(step)
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')

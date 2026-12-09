@@ -75,9 +75,20 @@ A submit whose `error` this skill does not explain (for example `not READY withi
 
 The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `commit`, `launch`, `candidate`, `gpus`, `conformance`, `quality`, `correctness`, `window` (the fast tier's `period_ms`, `decode_pass_ms` and `periods`), `controls` (its `verdict` against the session's nulls), `promotion`, `baseline`, `kernel_report`, `score` (`total_tok_s_per_gpu`, `vs_baseline_in_noise`, `client_exit`, `errors`, `run_root`, `wall_seconds`), `queue` (depth, tiers, seconds queued ahead, job times), `banked`, `not_banked`, `not_produced` (each field the turn did not produce, and why), `cost`, `error` and `outcome`.
 
-A candidate is judged in two steps. The fast tier scores it at the lock's depth against the session's nulls: `controls.verdict` must be separable and faster (`contrast_ms` below 0), or `promotion.promoted` is false and `promotion.reason` says why. A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it. Only a promoted candidate runs the slow tier, the launch at full depth with the scored client, which sets `score`; `promotion.promoted` stays true only if that run passes. A turn counts only when `banked` is true, which needs both; `not_banked` and `error` say why not. `score.vs_baseline_in_noise` is how far the slow-tier score is from turn 0's baseline, in its noise: read it to rank banked turns, not as the gain test. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
+A candidate is judged in two steps. The fast tier scores it at the lock's depth against the session's nulls: `controls.verdict` must be separable and faster (`contrast_ms` below 0), or `promotion.promoted` is false and `promotion.reason` says why. A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it, so only its slow-tier run scores it (see "Order of turns"). Only a promoted candidate runs the slow tier, the launch at full depth with the scored client, which sets `score`; `promotion.promoted` stays true only if that run passes. A turn counts only when `banked` is true, which needs both; `not_banked` and `error` say why not. `score.vs_baseline_in_noise` is how far the slow-tier score is from turn 0's baseline, in its noise: read it to rank banked turns, not as the gain test. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
 
 After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
+
+## Order of turns
+
+Nothing enforces an order, but this one gets the most out of the budget. A forward on a warm engine is a hot reload scored on the fast tier, the cheapest measurement the session has. A setup turn (a launch change or a build) pays a cold boot and is scored only by the slow tier.
+
+1. Settle a setup: submit launch and build turns until one is banked as best.
+2. Run forward candidates on that setup's warm engine (its digest and launch) until they stop gaining. Don't put forwards on the start setup once a better one is banked.
+3. Revisit the setup with what the forwards showed. First stack the setup changes already banked into one triple, for example a build on top of a launch change. Then make the next engine or launch change aimed at what limited the forwards, and go back to step 2 on the new best.
+4. Before `final`, submit the stacked triple of your banked wins (setup changes and the best forward), so the final, which runs the best banked triple, can pick their combination rather than a single turn's result.
+
+With several subagents, run the steps side by side: one stays on step 2 on the best setup while another works on step 3.
 
 ## Parallel agents
 
