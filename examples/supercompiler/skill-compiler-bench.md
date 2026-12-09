@@ -119,11 +119,11 @@ A subagent's shell runs a long command in the background, and its jobs are kille
 
 When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `final` (below). To stop before the budget is spent (no idea left, a blocker, or a person asks), run it with `--ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
 
-Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599). Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message.
+Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message.
 
 ```sh
 pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & }' sh "$ROOT" \
-  --root "$ROOT" [--ended "<one-line reason>"] [--hand-fix "<text>"] [--previous <path>]
+  --root "$ROOT"
 ```
 
 `final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
