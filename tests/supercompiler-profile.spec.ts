@@ -237,6 +237,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #127 L10, L12, L13: a turn on every free slice; final detached into final.log, never through cb; a watcher subagent, not a shell job, waits.
   for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'compiler-bench final "$@" >final.log 2>&1 </dev/null', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
+  // #127 L17: nothing runs the engine change's own tests yet (sonle5/nexus-compiler#599 C), so each is reported as not run.
+  for (const rule of ['The engine change\'s own tests can\'t run yet', 'Name each one as not run, on the engine pull request and in your final comment', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')

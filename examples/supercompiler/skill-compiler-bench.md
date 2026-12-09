@@ -128,6 +128,8 @@ pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler
 
 `final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
 
+The engine change's own tests can't run yet: the worker has no torch, and the fork has no CI. Name each one as not run, on the engine pull request and in your final comment, and never say a test passed that you did not run.
+
 ## Never
 
 Never merge, approve or enable auto-merge on any pull request, on the fork or anywhere else; a person merges after an independent review. Open the engine pull request from `agent/$DSH_SUPERAGENT_NAME` as a draft and mark it ready only after final. Never print tokens or kubeconfig contents.
