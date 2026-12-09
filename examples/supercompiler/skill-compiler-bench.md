@@ -106,7 +106,7 @@ The subagents need not agree on one launch layout. Each warm engine holds its ow
 
 Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one pair leave the other slices idle, so give each free slice a turn on another pair.
 
-A submit with a launch new to its digest boots that pair's engine beside the digest's other engines and never restarts them (sonle5/nexus-compiler#595), so subagents can try different launches on one digest side by side.
+A submit with a launch new to its digest boots that pair's engine beside the digest's other engines rather than restarting them (sonle5/nexus-compiler#595), so subagents can try different launches on one digest side by side.
 
 Two submit errors mean retry later, not a failure; submit the same triple again once a running submit's JSON is back:
 
