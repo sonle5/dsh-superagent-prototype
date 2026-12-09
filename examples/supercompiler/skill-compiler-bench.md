@@ -10,7 +10,7 @@ cb() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m ne
 pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 ```
 
-`.compiler-bench.json` in the Ticket directory names the session root, the issue's GPU-hour budget, and the cluster prepare picked for the issue's "Hardware" chip (its kubeconfig context and namespace), so every turn and `final` stay on that cluster; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
+`.compiler-bench.json` in the Ticket directory names the session root, the issue's GPU-hour budget, and the cluster prepare picked for the issue's "Hardware" chip (its kubeconfig context and namespace), so every turn and `final` stay on that cluster; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command but `test`, which takes none. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
 
 ## Turn 0
 
@@ -128,7 +128,7 @@ pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler
 
 `final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent (its `S2.gpu_hours`) and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
 
-The engine change's own tests can't run yet: the worker has no torch, and the fork has no CI. Name each one as not run, on the engine pull request and in your final comment, and never say a test passed that you did not run.
+Run the engine change's own tests on its digest with `cb test --digest "$DIGEST" <path>...`, pytest's own options after `--`: it runs pytest in that setup image on CPU, books nothing, and prints `exit_code` and `log_tail`, the log's last 20 lines. The paths are relative to `/sgl-workspace/sglang`: `python/` and `rust/` there are your commit's, and `test/` is too when its `compiler_adapter/Containerfile` copies it (`COPY test test`), else the base image's. Tests that need a GPU can't run there. On the engine pull request and in your final comment, give each test's result as `cb test` printed it, name each one that did not run as not run, and never say a test passed that you did not run.
 
 ## Never
 

@@ -253,12 +253,15 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #127 L22: a turn's cost is its own; the session's spend, idle included, is read from cost.json, and the final comment's from S2.
   for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s (`zero_short`, `zero_failed`)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
   expect(skill).not.toContain('`cost` is what the session has spent')
-  // #127 L17: nothing runs the engine change's own tests yet (sonle5/nexus-compiler#599 C), so each is reported as not run.
-  for (const rule of ['The engine change\'s own tests can\'t run yet', 'Name each one as not run, on the engine pull request and in your final comment', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
+  // #127 L17 (sonle5/nexus-compiler#603, #599 C): the change's own tests run through cb test, on CPU and with no --root; test/ is
+  // the commit's only when its Containerfile copies it (#605); a test that cannot run there is reported as not run.
+  for (const rule of ['`cb test --digest "$DIGEST" <path>...`, pytest\'s own options after `--`', 'every compiler-bench command but `test`, which takes none', '`test/` is too when its `compiler_adapter/Containerfile` copies it (`COPY test test`), else the base image\'s', 'Tests that need a GPU can\'t run there', 'name each one that did not run as not run', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('can\'t run yet')
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('nexus_compiler compiler-bench test --help')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {
