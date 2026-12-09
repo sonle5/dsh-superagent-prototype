@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { PromptConfigSchema, defaultPrompts } from '../src/app/prompts.ts'
 import { ExecutorConfigSchema, PolicyConfigSchema } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -11,9 +11,10 @@ import { githubKind } from '../src/sources/github.ts'
 const dir = join(import.meta.dirname, '../examples/supercompiler')
 const json = (name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'))
 const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
+const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare command in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare })
+it('parses every supercompiler settings block and fits the prepare and finish commands in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish })
   expect(executor.blockedCommands).not.toContain('kubectl')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
   expect(policy.rules.map(rule => rule.id)).toEqual(['agentic-compiler'])
@@ -77,7 +78,7 @@ const TRACES = 'https://example.com/agentx/traces.jsonl', TRACES_SHA = 'ab'.repe
 const traffic = `url: ${TRACES}\nsha256: ${TRACES_SHA}`
 /** An issue as the fork's form (sonle5/sglang#21) renders it, with `fields` replacing or adding a heading's value. */
 const issue = (budget: string, fields: Record<string, string> = {}) => Object.entries({ 'Launch command': LAUNCH, Traffic: traffic,
-  Hardware: 'mi355x', Cluster: '_No response_', GPUs: '4', 'GPU-hour budget': budget, 'Token budget': 'input 40M / output 2M', 'Engine commit': '_No response_', ...fields })
+  Hardware: 'mi355x', Cluster: '_No response_', GPUs: '4', 'GPU-hour budget': budget, 'Token budget': 'input 40000000 / output 2000000', 'Engine commit': '_No response_', ...fields })
   .map(([label, value]) => `### ${label}\n\n${value}\n`).join('\n')
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
@@ -98,11 +99,13 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   expect(run.pid).toMatch(/^\d+\n$/)
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
-  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock, token budget or cluster.
+  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock or cluster.
   expect(JSON.parse(run.inputs)).toEqual({ schema: 'nexus-compiler/session-inputs/v1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
-    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5, engine_commit: null })
-  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT,
-    cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null })
+    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5,
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, engine_commit: null })
+  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc',
+    chip: 'mi355x', engine_commit: null })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
   // #525: with no "Lock" field, turn 0 takes the session root's lock or runs the lock CPU pass itself.
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
@@ -279,6 +282,22 @@ it('prepare fails clearly, before any worktree or pod command, when the budget i
   }
 })
 
+it('prepare records the Token budget pair and refuses a missing or malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
+  // sonle5/nexus-compiler#482: the model proxy meters input and output tokens apart, so the budget is one whole number for each.
+  const run = runPrepare(issue('2.5', { 'Token budget': 'input 31337 / output 42' }))
+  expect(run.status).toBe(0)
+  expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
+  expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
+  for (const budget of ['_No response_', 'input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
+    'input 40 / output 2 / total 42', '40 / 2', 'input -1 / output 2', 'input 4e7 / output 2e6', 'input 40 /output 2', 'input 4.5 / output 2']) {
+    const refused = runPrepare(issue('2.5', { 'Token budget': budget }))
+    expect(refused.status).toBe(1)
+    expect(refused.output).toContain('"Token budget" must be input N / output M')
+    expect(refused.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  expect(runPrepare(issue('2.5', { 'Token budget': 'input 1 / output 2\ninput 3 / output 4' })).output).toContain('"Token budget" has too many lines')
+})
+
 it('prepare runs on the issue\'s Cluster or the first connected cluster with its Hardware chip, and refuses any other', { timeout: 30_000 }, () => {
   const hw = (chip: string, name?: string) => issue('2.5', { Hardware: chip, ...name ? { Cluster: name } : {} })
   const ran = (run: ReturnType<typeof runPrepare>) => run.status === 0 ? JSON.parse(run.marker).cluster : run.output
@@ -314,4 +333,123 @@ it('prepare refuses an index entry whose context or namespace is not a plain nam
   const run = runPrepare(issue('2.5'))
   expect(run.marker.trim().split('\n')).toHaveLength(1)
   expect(JSON.parse(run.marker).context).toBe('ric1-rd/sc')
+})
+
+/**
+ * Runs finish.sh once a Ticket ended, with stub `gh`, `kubectl`, `setsid` and `sleep` and the real `perl`, against a local pod
+ * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
+ * writes AGENT_RECORD, `down` how many kubectl calls fail first, `fails` makes the final finish.sh starts end with an
+ * `error:` message and no record, and `comments` the bodies of the issue's comments so far. The waiter outlives the command,
+ * so `log`, `comment` and `waiter` read what it did so far, unless `wait` makes the command wait for it.
+ */
+const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
+const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
+function runFinish({ final = undefined as string | undefined, busy = 0, down = 0, fails = false, marker = true, comments = '', wait = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
+  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
+  mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
+  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
+  if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
+  writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
+  if (busy) writeFileSync(join(root, 'agent'), '')
+  writeFileSync(join(root, 'comments'), comments)
+  const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
+  // A comment appears whole, as on GitHub, so a test that waits for it reads all of it.
+  stub('gh', `if [ "$1" = api ]; then cat "${join(root, 'comments')}"; else cat > "${root}/part" && mv "${root}/part" "${join(root, 'comment')}"; fi`)
+  stub('sleep', '')
+  // The pod runs each script on the local session root and waits for what it started, which a real pod runs on. While `busy`
+  // looks remain, a look sees the agent's final running; the look after them finds the agent's record.
+  stub('kubectl', `d=$(cat "${join(root, 'down')}"); if [ "$d" -gt 0 ]; then echo $((d - 1)) >"${join(root, 'down')}"; echo "Unable to connect to the server" >&2; exit 1; fi
+shift 8; script=$3; shift 5
+case $script in *"echo running"*)
+  n=$(cat "${join(root, 'busy')}"); if [ "$n" -gt 0 ]; then echo $((n - 1)) >"${join(root, 'busy')}"; echo running; exit 0; fi
+  if [ -e "${join(root, 'agent')}" ]; then rm "${join(root, 'agent')}"; printf %s '${AGENT_RECORD}' >"${pod}/session/final.json"; fi;;
+esac
+sh -c "$script; wait" sh "${pod}" "$@"`)
+  // The final finish.sh starts, in the pod's session root: its record, or an error: line in final.log and no record.
+  stub('setsid', fails ? 'echo "error: the final suite failed"' : `printf %s '${RECORD}' >session/final.json`)
+  const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : ''
+  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1',
+    DSH_SUPERAGENT_GITHUB_NUMBER: '7', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' }
+  let ran: { status: number; output: string }
+  try {
+    ran = { status: 0, output: execFileSync('sh', ['-c', wait ? `${finish}\nwait` : finish], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }) }
+  } catch (error) {
+    const failed = error as { status: number; stderr: string }
+    ran = { status: failed.status, output: failed.stderr }
+  }
+  return { ...ran, pod, log: () => read(log), comment: () => read(join(root, 'comment')),
+    waiter: () => read(join(root, '.local', 'state', 'supercompiler', 'tune-1.finish.log')) }
+}
+
+it('finish runs final and posts its record when the Ticket ended with none, from a waiter that outlives the command', { timeout: 30_000 }, async () => {
+  const run = runFinish()
+  expect(run.status).toBe(0)
+  expect(run.output).toContain('finish: #7 has no final record posted (idle); a detached waiter posts it, logging to ')
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  const log = run.log()
+  expect(log).toMatch(/^kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c /m)
+  // Final runs detached in the pod as the agent runs it, with its pid where a watcher looks.
+  expect(log).toContain(`setsid nohup python3 -m nexus_compiler compiler-bench final --root ${run.pod} --ended the Ticket ended with no final record; the deployment's finish command ran final (sonle5/nexus-compiler#482)`)
+  expect(readFileSync(join(run.pod, 'pid'), 'utf8')).toMatch(/^\d+\n$/)
+  expect(log).toContain('gh issue comment 7 -R sonle5/sglang --body-file -')
+  expect(run.comment()).toContain('`/data/sc-run/supercompiler/tune-1/session/final.json`, posted by the deployment\'s finish command')
+  expect(run.comment()).toContain(`\`\`\`json\n${RECORD}\n\`\`\``)
+})
+
+it('finish waits for the agent\'s running final and posts its record, starting no final of its own', { timeout: 30_000 }, async () => {
+  const run = runFinish({ busy: 3 })
+  expect(run.output).toContain('finish: #7 has no final record posted (running)')
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(run.comment()).toContain(`\`\`\`json\n${AGENT_RECORD}\n\`\`\``)
+  expect(run.log()).not.toMatch(/^setsid /m)
+  // The first look is the command's own; the waiter waits a minute after each of the two more that see final running.
+  expect(run.log().match(/^sleep 60$/gm)).toHaveLength(2)
+})
+
+it('finish posts the end of final.log when the final it ran wrote no record, and runs final once', { timeout: 30_000 }, async () => {
+  const run = runFinish({ fails: true })
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(run.comment()).toContain('wrote no record. The end of `/data/sc-run/supercompiler/tune-1/final.log`:')
+  expect(run.comment()).toContain('```\nerror: the final suite failed\n')
+  expect(run.log().match(/^setsid /gm)).toHaveLength(1)
+})
+
+it('finish leaves a pod that does not answer to the waiter, which looks again', { timeout: 30_000 }, async () => {
+  const run = runFinish({ down: 2 })
+  expect(run.status).toBe(0)
+  expect(run.output).toContain('finish: #7 has no final record posted (no answer)')
+  await vi.waitFor(() => expect(run.comment()).toContain(RECORD), { timeout: 20_000 })
+})
+
+it('finish posts a record final wrote when no comment on the issue names it, without running final again', { timeout: 30_000 }, async () => {
+  // The agent ran final, and was cut off before it posted the record; an earlier comment names only final.log.
+  const run = runFinish({ final: RECORD, comments: 'final is running, see `/data/sc-run/supercompiler/tune-1/final.log`\n' })
+  expect(run.output).toContain('finish: #7 has no final record posted (done)')
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(run.comment()).toContain(`\`\`\`json\n${RECORD}\n\`\`\``)
+  expect(run.log()).toContain('gh api --paginate repos/sonle5/sglang/issues/7/comments --jq .[].body')
+  expect(run.log()).not.toMatch(/^setsid /m)
+})
+
+it('finish\'s waiter posts nothing when a comment names the record it finds, after the pod did not answer the first look', { timeout: 30_000 }, () => {
+  const run = runFinish({ final: RECORD, down: 1, comments: 'The final record, `/data/sc-run/supercompiler/tune-1/session/final.json`\n', wait: true })
+  expect(run.output).toContain('finish: #7 has no final record posted (no answer)')
+  expect(run.log()).toContain('gh api --paginate repos/sonle5/sglang/issues/7/comments --jq .[].body')
+  expect(run.log()).not.toMatch(/^(gh issue|setsid) /m)
+  expect(run.comment()).toBe('')
+})
+
+it('finish does nothing when a comment names the record final wrote, or when prepare started no session', { timeout: 30_000 }, () => {
+  const done = runFinish({ final: RECORD, comments: 'The final record, `/data/sc-run/supercompiler/tune-1/session/final.json`: S6 passed\n' })
+  expect(done.status).toBe(0)
+  expect(done.output).toContain('finish: #7 names /data/sc-run/supercompiler/tune-1/session/final.json')
+  expect(done.log()).toContain('gh api --paginate repos/sonle5/sglang/issues/7/comments --jq .[].body')
+  expect(done.log()).not.toMatch(/^(setsid|gh issue|sleep) /m)
+  expect(done.waiter()).toBe('')
+  const none = runFinish({ marker: false })
+  expect(none.status).toBe(0)
+  expect(none.output).toContain('finish: no .compiler-bench.json: prepare started no session')
+  expect(none.log()).toBe('')
 })
