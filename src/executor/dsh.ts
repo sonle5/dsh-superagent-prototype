@@ -31,8 +31,6 @@ export const ticketOfSession = (sessionId: string): string | undefined => sessio
 const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false)
 /** Maximum runtime for a workspace prepare command. */
 const PREPARE_TIMEOUT_MS = 10 * 60_000
-/** Maximum runtime for an ended ticket's finish command; it starts longer work detached. */
-const FINISH_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** How often the workspaces that ended tickets kept are checked again. */
@@ -204,7 +202,7 @@ export interface ExecutorHost {
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
-  /** Execution environment variables for `ticket`, passed to its workspace prepare and finish commands. */
+  /** Execution environment variables for `ticket`, passed to its workspace prepare command. */
   environment(ticket: Ticket): Variable[]
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
@@ -538,8 +536,7 @@ export class DshExecutor implements Executor {
   /**
    * After the ending transaction commits (so a rollback leaves the worker working, and a launch the same transaction queued
    * starts after it): ends the look at its background work, cancels its turn unless its last word was a `ready` or `dropped`
-   * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person. An ended
-   * ticket then runs its finish command, and its workspace goes.
+   * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.transient.delete(`prepare:${assignment.id}`)
@@ -557,27 +554,11 @@ export class DshExecutor implements Executor {
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
       this.stopWork(ticket.id, reason)
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
-      // Once an ended ticket's background work stopped, its finish command runs and its workspace goes, also after a failed
-      // finish command, which the executor's health reports; a resumed ticket's launch prepares a new one.
+      // An ended ticket's workspace goes once its background work stopped; a resumed ticket's launch prepares a new one.
       if (!liveTicket(ticket) && latestAssignment(ticket)?.id === assignment.id) {
-        this.track(ticket.id, (this.stopping.get(ticket.id) ?? Promise.resolve())
-          .then(() => this.finish(ticket.id).finally(() => this.removeWorkspace(ticket.id))))
+        this.track(ticket.id, (this.stopping.get(ticket.id) ?? Promise.resolve()).then(() => this.removeWorkspace(ticket.id)))
       }
     })
-  }
-  /**
-   * Runs the configured `executor.finish` command once for an ended ticket, before its workspace goes: with sh in the execution
-   * root and the ticket's execution environment variables, as the prepare command runs, for at most `FINISH_TIMEOUT_MS`. A
-   * ticket that resumed meanwhile runs none.
-   * @throws CliError with the command's output when it fails.
-   */
-  private async finish(ticketId: string): Promise<void> {
-    const ticket = this.host.store.tickets.get(ticketId)
-    const command = this.host.store.settings().executor.finish.trim()
-    if (!command || !ticket || liveTicket(ticket) || !ticket.execution) return
-    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
-    await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
-      AbortSignal.timeout(FINISH_TIMEOUT_MS)]), { env, label: `the finish command for ${ticket.execution.directory}`, timeoutMs: FINISH_TIMEOUT_MS })
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.

@@ -1,4 +1,4 @@
-/** Execution environment variables exposed to prepare and finish commands and documented in worker Session instructions; never contains credentials. */
+/** Execution environment variables exposed to prepare commands and documented in worker Session instructions; never contains credentials. */
 import { join } from 'node:path'
 import type { Ticket, Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'

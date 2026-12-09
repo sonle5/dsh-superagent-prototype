@@ -4,7 +4,6 @@
   "directory": "/var/lib/dsh-superagent/people/sonle5/deployments/supercompiler/work",
   "prepare": "",
   "prepareRetries": 2,
-  "finish": "",
   "silenceMinutes": 0,
   "blockedCommands": [
     "docker",
