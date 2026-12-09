@@ -216,14 +216,17 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('cb resolve --root "$ROOT" --launch')
   expect(skill).toContain('the booking holds M GPUs (multi-node booking: sonle5/nexus-compiler#507)')
   expect(skill).toContain("`error: the image's SGLang reports no resolved layout")
-  // #522: the published launch resolves in its own env and image; #521: derived or absent values are named.
-  for (const read of ['cb resolve --root "$ROOT" --published', '`world_size_source`, `attn_dp_source`, `kv_bytes_source`']) expect(skill).toContain(read)
+  // #522, #607: --published prints the published launch in its own env and image beside the reproduced one; each layout's sources are quoted, and an image with no launch layout prints SGLang's own ServerArgs, nothing derived.
+  for (const read of ['cb resolve --root "$ROOT" --published', '`published`, the published launch with its own environment in the published image', '`launch`, the launch turn 0 reproduced, in the image it reran in', 'Quote the `sources` of each layout as printed', 'then `published` holds `server_args`', 'never compute it from other fields']) expect(skill).toContain(read)
+  for (const removed of ['`world_size_source`', 'compiler-bench derived it']) expect(skill).not.toContain(removed)
   for (const removed of ['--image <published image>', "resolves both argvs in the lock's launch environment"]) expect(skill).not.toContain(removed)
   // #525: turn 0 takes its own lock and reports a lock another commit measured; the agent decides whether to re-rank.
   for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
+  // #607: turn 0 boots and scores only the baseline and names the cost model's pick beside it, a launch turn to try.
+  for (const read of ['`start` in turn0.json', 'does not boot it (sonle5/nexus-compiler#607)', '`start.differs`', 'submit `start.launch.server_argv` as its `--launch`', '`start.phases.<phase>.scheme` in turn0.json']) expect(skill).toContain(read)
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
-  for (const read of ['never read from the flags', 'Compare every field of the two JSON outputs', 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
+  for (const read of ['never read from the flags', "Compare every field of the published layout and the restatement's", 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
   // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   // sonle5/sglang#25: an engine or adapter fault is the agent's to fix and rerun, never a blocker to wait on.
