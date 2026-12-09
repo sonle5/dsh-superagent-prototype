@@ -40,7 +40,7 @@ type Cluster = { name: string; context: string; namespace: string; chips: string
 const cluster = (name: string, chips: string[], state = 'connected', namespace = 'supercompiler'): Cluster =>
   ({ name, context: namespace === 'supercompiler' ? name : `${name}/${namespace}`, namespace, chips, state, expiresAt: '2026-12-05T00:00:00Z' })
 const CLUSTERS = [cluster('mem1', ['mi350x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
-function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS, commitFound = true } = {}): { status: number; output: string; log: string; marker: string; recorded: string; inputs: string } {
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS, commitFound = true } = {}): { status: number; output: string; log: string; marker: string; recorded: string; inputs: string; pid: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
@@ -65,10 +65,11 @@ function runPrepare(body: string, { pushed = true, fetchError = undefined as str
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin:/sbin`,
       HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1', DSH_SUPERAGENT_GITHUB_NUMBER: '7',
       DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' } })
-    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8'), inputs: existsSync(join(pod, 'inputs.json')) ? readFileSync(join(pod, 'inputs.json'), 'utf8') : '' }
+    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8'), inputs: existsSync(join(pod, 'inputs.json')) ? readFileSync(join(pod, 'inputs.json'), 'utf8') : '',
+      pid: existsSync(join(pod, 'pid')) ? readFileSync(join(pod, 'pid'), 'utf8') : '' }
   } catch (error) {
     const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '', inputs: '' }
+    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '', inputs: '', pid: '' }
   }
 }
 const LAUNCH = 'python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-V4-Flash --tp 4'
@@ -93,6 +94,8 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   for (const removed of ['--start-root', '--task', 'task.json']) expect(run.log).not.toContain(removed)
   // Detached in the pod: prepare returns while turn 0 runs on, and the exec ending does not stop it.
   expect(run.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1"')
+  // #127 L21: turn 0's pid, for the watcher's check that it still runs.
+  expect(run.pid).toMatch(/^\d+\n$/)
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
   // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock, token budget or cluster.
@@ -191,8 +194,9 @@ it('a retried prepare keeps the start commit and inputs turn 0 is building when 
   expect(run.status).toBe(0)
   expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${earlier}`)
   expect(JSON.parse(run.marker).start_commit).toBe(earlier)
-  // No second turn 0: the pod writes no new inputs.json.
+  // No second turn 0: the pod writes no new inputs.json or pid.
   expect(run.inputs).toBe('')
+  expect(run.pid).toBe('')
   const bad = runPrepare(issue('2.5'), { started: '' })
   expect(bad.status).toBe(1)
   expect(bad.output).toContain('pod start commit:')
@@ -237,14 +241,27 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #127 L10, L12, L13: a turn on every free slice; final detached into final.log, never through cb; a watcher subagent, not a shell job, waits.
   for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
-  expect(skill).toMatch(/compiler-bench final "\$@" >final\.log 2>&1 <\/dev\/null & }' sh "\$ROOT" \\\n  --root "\$ROOT"\n```/)
+  expect(skill).toMatch(/compiler-bench final "\$@" >final\.log 2>&1 <\/dev\/null & echo \$! >pid; }' sh "\$ROOT" \\\n  --root "\$ROOT"\n```/)
+  // #127 L21: turn 0 and final, each detached, record their pid in one file, and the watcher reports either one that died writing neither line (no pgrep in the pod).
+  expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
+  for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'If turn 0 itself is killed (out of memory, a pod restart), it writes neither', 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)', 'The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check', 'a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
-  // #127 L17: nothing runs the engine change's own tests yet (sonle5/nexus-compiler#599 C), so each is reported as not run.
-  for (const rule of ['The engine change\'s own tests can\'t run yet', 'Name each one as not run, on the engine pull request and in your final comment', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
+  // #127 L11 (sonle5/nexus-compiler#595, R17): engines are per (setup image, launch command) pair; a forward hot-reloads its pair's
+  // fast engine or restarts to boot it; a setup turn boots one engine; a new launch boots beside its digest's engines.
+  for (const rule of ['Each (setup image, launch command) pair has its own engines', 'a hot reload into the warm fast-tier engine of its pair', 'When the pair has none, the forward is a restart that boots it first', 'boots one engine, the launch at full depth', 'submits to the same pair take turns', 'how many pairs run at once', 'give each free slice a turn on another pair', 'rather than restarting them (sonle5/nexus-compiler#595)']) expect(skill).toContain(rule)
+  for (const removed of ['Keep one launch per digest', 'how many digests run at once', 'pays a cold boot and is scored only by the slow tier', 'a turn on another digest']) expect(skill).not.toContain(removed)
+  // #127 L22: a turn's cost is its own; the session's spend, idle included, is read from cost.json, and the final comment's from S2.
+  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s (`zero_short`, `zero_failed`)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
+  expect(skill).not.toContain('`cost` is what the session has spent')
+  // #127 L17 (sonle5/nexus-compiler#603, #599 C): the change's own tests run through cb test, on CPU and with no --root; test/ is
+  // the commit's only when its Containerfile copies it (#605); a test that cannot run there is reported as not run.
+  for (const rule of ['`cb test --digest "$DIGEST" <path>...`, pytest\'s own options after `--`', 'every compiler-bench command but `test`, which takes none', '`test/` is too when its `compiler_adapter/Containerfile` copies it (`COPY test test`), else the base image\'s', 'Tests that need a GPU can\'t run there', 'name each one that did not run as not run', 'never say a test passed that you did not run']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('can\'t run yet')
   const outside = skill.replace('Keep no task board, shared notes file or other shared record; the messages are the whole coordination.', '')
   expect(outside).not.toMatch(/ask a person|notes\.md|task board/i)
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('nexus_compiler compiler-bench test --help')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {

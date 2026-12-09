@@ -10,13 +10,13 @@ cb() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m ne
 pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 ```
 
-`.compiler-bench.json` in the Ticket directory names the session root, the issue's GPU-hour budget, and the cluster prepare picked for the issue's "Hardware" chip (its kubeconfig context and namespace), so every turn and `final` stay on that cluster; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
+`.compiler-bench.json` in the Ticket directory names the session root, the issue's GPU-hour budget, and the cluster prepare picked for the issue's "Hardware" chip (its kubeconfig context and namespace), so every turn and `final` stay on that cluster; the prepare command wrote it and started turn 0, with `--lock` the issue's "Lock" when the issue names one. Pass `--root "$ROOT"` to every compiler-bench command but `test`, which takes none. Rerun turn 0 yourself only to recover it (the commands below), with the budget and start commit from `.compiler-bench.json`: the budget is recorded once, from the issue, and a rerun with another budget is refused.
 
 ## Turn 0
 
 Turn 0 first takes its lock (sonle5/nexus-compiler#525): the session root's `lock.json` when it has one, else the issue's lock (`--lock`) once every input it records is this session's, else the lock CPU pass, run in turn 0 itself; it never overwrites a lock already in the session root. `pod cat "$ROOT/session/lock_source.json"` says which (`how`: `found`, `reused` or `built`), with the lock's `sha256` and `commits`: the nexus-compiler commit that measured the lock beside the session's. Turn 0 then builds the fork's start commit (`start_commit` in `.compiler-bench.json`), boots that image and measures the baseline and its noise floor on it, so the baseline and every turn run the same engine build. The build and the cold boot take a while. It is done when `pod cat "$ROOT/session/turn0.json"` succeeds and `pod tail -n 5 "$ROOT/zero.log"` ends in a JSON line with the short-window baseline.
 
-Wait for it with a watcher subagent, never a background job in your own shell: your shell's jobs are killed 30 minutes after your turn ends (a prototype limit), and a subagent runs on. Start one with `subagent`, telling it to read zero.log every few minutes and to message you once the log ends in that JSON line or an `error:` message, then end your turn.
+Wait for it with a watcher subagent, never a background job in your own shell: your shell's jobs are killed 30 minutes after your turn ends (a prototype limit), and a subagent runs on. Start one with `subagent`, telling it to read zero.log every few minutes and to message you once the log ends in that JSON line or an `error:` message, then end your turn. If turn 0 itself is killed (out of memory, a pod restart), it writes neither, and the pod has no `pgrep`, so tell the watcher also to run `pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"` before each read, and to message you when it prints `gone` while turn 0 is neither done nor failed. That is a fault outside the commit (below), with the log's last lines in place of the `error:` message.
 
 Turn 0 failed when zero.log ends in an `error:` message, whether or not turn0.json exists (compiler-bench prints its expected failures as one `error:` message, not a traceback). The message can run over several lines: the lines after `error:` are part of it and carry the pod log tail or the parser output (sonle5/nexus-compiler#497), so read from the `error:` line to the end of the file (`pod sed -n '/^error:/,$p' "$ROOT/zero.log"`). Recover it yourself; every case below is yours, not a person's, except a launch refused at startup:
 
@@ -46,14 +46,14 @@ The restated launch is a JSON array of strings: it starts with `"python3","-m","
 The rerun, with `BUDGET` and `START_COMMIT` the `budget_gpu_hours` and `start_commit` of `.compiler-bench.json`, and `FIX` your fix (`START_COMMIT` itself for `--retry` or a plain rerun). A rerun never passes `--lock`: the first turn 0 already put the lock it took in the session root, which every rerun finds. With a restatement, add `--launch "$LAUNCH_JSON" --launch-source "$SOURCE"`, where `SOURCE` is `refusal` or the comment link of a person's launch; once a launch is restated, every later rerun of this command passes both too. The short-window rerun below takes neither: it reads the launch turn 0 recorded. It runs detached in the pod like the first turn 0, keeps the failed log as `zero.<time>.log` and writes a new zero.log; wait for it the same way:
 
 ```sh
-pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT" --budget-gpu-hours "$BUDGET" --commit "$FIX" --start-commit "$START_COMMIT" --inputs "$ROOT/inputs.json" [--launch "$LAUNCH_JSON" --launch-source "$SOURCE"] [--retry] [--hours H]
 ```
 
 For a failed short-window baseline only:
 
 ```sh
-pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench zero "$@" >zero.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT" --budget-gpu-hours "$BUDGET"
 ```
 
@@ -77,13 +77,13 @@ A submit whose `error` this skill does not explain (for example `not READY withi
 
 The JSON line has: `turn`, `kind` (hot_reload, restart or build), `digest`, `commit`, `launch`, `candidate`, `gpus`, `conformance`, `quality`, `correctness`, `window` (the fast tier's `period_ms`, `decode_pass_ms` and `periods`), `controls` (its `verdict` against the session's nulls), `promotion`, `baseline`, `kernel_report`, `score` (`total_tok_s_per_gpu`, `vs_baseline_in_noise`, `client_exit`, `errors`, `run_root`, `wall_seconds`), `queue` (depth, tiers, seconds queued ahead, job times), `banked`, `not_banked`, `not_produced` (each field the turn did not produce, and why), `cost`, `error` and `outcome`.
 
-A candidate is judged in two steps. The fast tier scores it at the lock's depth against the session's nulls: `controls.verdict` must be separable and faster (`contrast_ms` below 0), or `promotion.promoted` is false and `promotion.reason` says why. A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it, so only its slow-tier run scores it (see "Order of turns"). Only a promoted candidate runs the slow tier, the launch at full depth with the scored client, which sets `score`; `promotion.promoted` stays true only if that run passes. A turn counts only when `banked` is true, which needs both; `not_banked` and `error` say why not. `score.vs_baseline_in_noise` is how far the slow-tier score is from turn 0's baseline, in its noise: read it to rank banked turns, not as the gain test. Fix conformance, quality or correctness failures before chasing throughput. `cost` is what the session has spent of its GPU-hour budget.
+A candidate is judged in two steps. The fast tier scores it at the lock's depth against the session's nulls: `controls.verdict` must be separable and faster (`contrast_ms` below 0), or `promotion.promoted` is false and `promotion.reason` says why. A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it, so only its slow-tier run scores it (see "Order of turns"). Only a promoted candidate runs the slow tier, the launch at full depth with the scored client, which sets `score`; `promotion.promoted` stays true only if that run passes. A turn counts only when `banked` is true, which needs both; `not_banked` and `error` say why not. `score.vs_baseline_in_noise` is how far the slow-tier score is from turn 0's baseline, in its noise: read it to rank banked turns, not as the gain test. Fix conformance, quality or correctness failures before chasing throughput. `cost` is this turn's own GPU time, not the session's: its `wall_seconds`, `gpu_hours` and `score_gpu_hours` (the scored run's part of `gpu_hours`). The session's spend against its budget, idle GPUs included, is `idle_gpu_hours` plus every kind's `gpu_hours` but turn 0's (`zero_short`, `zero_failed`) in `pod cat "$ROOT/session/cost.json"`.
 
 After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
 
 ## Order of turns
 
-Nothing enforces an order, but this one gets the most out of the budget. A forward on a warm engine is a hot reload scored on the fast tier, the cheapest measurement the session has. A setup turn (a launch change or a build) pays a cold boot and is scored only by the slow tier.
+Nothing enforces an order, but this one gets the most out of the budget. Each (setup image, launch command) pair has its own engines. A forward is a hot reload into the warm fast-tier engine of its pair, scored on the fast tier: the cheapest measurement the session has. When the pair has none, the forward is a restart that boots it first. A setup turn (a launch change or a build, with no `--forward`) boots one engine, the launch at full depth, and is scored only by the slow tier.
 
 1. Settle a setup: submit launch and build turns until one is banked as best.
 2. Run forward candidates on that setup's warm engine (its digest and launch) until they stop gaining. Don't put forwards on the start setup once a better one is banked.
@@ -102,11 +102,11 @@ Each subagent:
 2. After every turn whose result changes what the others should try (a gain, a dead end, a failure mode, a launch that does not fit), tells them the result in a line or two.
 3. Before each submit, reads `queue` in its latest feedback (depth, seconds queued ahead, job times) and does not add a submit the budget or the queue cannot carry.
 
-The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same engine take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many digests run at once: the booked GPUs divided by the launch's slice (a promoted turn with a tuned depth takes a second slice of the same size for its slow tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
+The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same pair take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many pairs run at once: the booked GPUs divided by the launch's slice (with a tuned depth, a pair that runs forwards holds two slices of that size, one per tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
 
-Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one digest leave the other slices idle, so give each free slice a turn on another digest.
+Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one pair leave the other slices idle, so give each free slice a turn on another pair.
 
-Keep one launch per digest: a submit whose launch differs from the warm engine's on that digest restarts it, so two subagents alternating launches on one digest pay a cold boot every turn. A different launch goes on a digest of its own, or one subagent owns that digest.
+A submit with a launch new to its digest boots that pair's engine beside the digest's other engines rather than restarting them (sonle5/nexus-compiler#595), so subagents can try different launches on one digest side by side.
 
 Two submit errors mean retry later, not a failure; submit the same triple again once a running submit's JSON is back:
 
@@ -119,16 +119,16 @@ A subagent's shell runs a long command in the background, and its jobs are kille
 
 When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `final` (below). To stop before the budget is spent (no idea left, a blocker, or a person asks), run it with `--ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
 
-Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message.
+Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message. The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check, and a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0, with final.log's last lines in place of the `error:` message.
 
 ```sh
-pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & }' sh "$ROOT" \
+pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT"
 ```
 
-`final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
+`final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent (its `S2.gpu_hours`) and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
 
-The engine change's own tests can't run yet: the worker has no torch, and the fork has no CI. Name each one as not run, on the engine pull request and in your final comment, and never say a test passed that you did not run.
+Run the engine change's own tests on its digest with `cb test --digest "$DIGEST" <path>...`, pytest's own options after `--`: it runs pytest in that setup image on CPU, books nothing, and prints `exit_code` and `log_tail`, the log's last 20 lines. The paths are relative to `/sgl-workspace/sglang`: `python/` and `rust/` there are your commit's, and `test/` is too when its `compiler_adapter/Containerfile` copies it (`COPY test test`), else the base image's. Tests that need a GPU can't run there. On the engine pull request and in your final comment, give each test's result as `cb test` printed it, name each one that did not run as not run, and never say a test passed that you did not run.
 
 ## Never
 
