@@ -83,7 +83,7 @@ After each turn, comment on the issue in two or three lines: the turn, the tripl
 
 ## Order of turns
 
-Nothing enforces an order, but this one gets the most out of the budget. A forward on a warm engine is a hot reload scored on the fast tier, the cheapest measurement the session has. A setup turn (a launch change or a build) pays a cold boot and is scored only by the slow tier.
+Nothing enforces an order, but this one gets the most out of the budget. Each (setup image, launch command) pair has its own engines. A forward is a hot reload into the warm fast-tier engine of its pair, scored on the fast tier: the cheapest measurement the session has. When the pair has none, the forward is a restart that boots it first. A setup turn (a launch change or a build, with no `--forward`) boots one engine, the launch at full depth, and is scored only by the slow tier.
 
 1. Settle a setup: submit launch and build turns until one is banked as best.
 2. Run forward candidates on that setup's warm engine (its digest and launch) until they stop gaining. Don't put forwards on the start setup once a better one is banked.
@@ -102,11 +102,11 @@ Each subagent:
 2. After every turn whose result changes what the others should try (a gain, a dead end, a failure mode, a launch that does not fit), tells them the result in a line or two.
 3. Before each submit, reads `queue` in its latest feedback (depth, seconds queued ahead, job times) and does not add a submit the budget or the queue cannot carry.
 
-The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same engine take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many digests run at once: the booked GPUs divided by the launch's slice (a promoted turn with a tuned depth takes a second slice of the same size for its slow tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
+The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same pair take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many pairs run at once: the booked GPUs divided by the launch's slice (with a tuned depth, a pair that runs forwards holds two slices of that size, one per tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
 
-Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one digest leave the other slices idle, so give each free slice a turn on another digest.
+Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one pair leave the other slices idle, so give each free slice a turn on another pair.
 
-Keep one launch per digest: a submit whose launch differs from the warm engine's on that digest restarts it, so two subagents alternating launches on one digest pay a cold boot every turn. A different launch goes on a digest of its own, or one subagent owns that digest.
+A submit with a launch new to its digest boots that pair's engine beside the digest's other engines and never restarts them (sonle5/nexus-compiler#595), so subagents can try different launches on one digest side by side.
 
 Two submit errors mean retry later, not a failure; submit the same triple again once a running submit's JSON is back:
 
