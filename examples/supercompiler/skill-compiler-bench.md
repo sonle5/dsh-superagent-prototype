@@ -83,20 +83,57 @@ A candidate is judged in two steps. The fast tier scores it at the lock's depth 
 
 After each turn, comment on the issue in two or three lines: the turn, the triple (digest, commit, launch change), the score against the baseline, banked or not and why, and the budget spent.
 
+## What a turn costs
+
+Price each idea from this session's own costs before you choose it. Another session's figures don't carry over: the same kind of turn costs differently on another model, chip or launch. Each kind pays for:
+
+- **A forward on a pair with a warm fast-tier engine** (`hot_reload`): two fast-tier jobs on that engine's slice, each a swap, the request window and a restore.
+- **A pair's first forward**: the same, after the pair's fast engine boots at the tuned depth and runs its nulls.
+- **A promotion** (the fast tier finds the forward separably faster): the slow tier's job on the launch at full depth, then turn 0's client, warm-up included, at the short window. If the pair has no warm full-depth engine, one boots first and runs the pair's quality eval.
+- **A setup turn** (no `--forward`): a cold boot at full depth, conformance on a digest's first turn, the pair's quality eval, the slow tier's job, and the scored client with its warm-up.
+- **Idle GPUs**: while any engine is up, every booked GPU that no turn is using is charged.
+- **Waiting**: a boot waits for the scored windows on its node to end, and a window waits for a boot there. The turn's `cost.gate_wait_seconds` is that wait.
+
+The measured prices are in the session:
+- `cost` in each turn's feedback;
+- `pod cat "$ROOT/session/cost.json"`, per kind (`turns`, `wall_seconds`, `gpu_hours`), with `idle_gpu_hours`;
+- `queue.job_times` per tier, in the latest feedback.
+
+A kind with no turns yet has no price. Price it after its first turn, and price again as the figures change.
+
 ## Order of turns
 
 Nothing enforces an order, but this one gets the most out of the budget. Each (setup image, launch command) pair has its own engines. A forward is a hot reload into the warm fast-tier engine of its pair, scored on the fast tier: the cheapest measurement the session has. When the pair has none, the forward is a restart that boots it first. A setup turn (a launch change or a build, with no `--forward`) boots one engine, the launch at full depth, and is scored only by the slow tier.
 
-1. Settle a setup: submit launch and build turns until one is banked as best.
-2. Run forward candidates on that setup's warm engine (its digest and launch) until they stop gaining. Don't put forwards on the start setup once a better one is banked.
+Split the budget: spend at most a third of it on setup turns, and keep at least half for forwards. Count a turn submitted with no `--forward` as a setup turn, at its feedback's `cost.gpu_hours`. Nothing refuses a turn past these shares. They are there because settling the setup first has used up whole budgets before a single forward ran (sonle5/sglang#26 and #36).
+
+1. Settle a setup: submit launch and build turns until one is banked as best, or until setup turns have spent a third of the budget. Then go to step 2 on the best banked setup, which is the start setup if nothing beat it.
+2. Run forward candidates on that setup's warm engine (its digest and launch; see "Writing a forward") until they stop gaining. Don't put forwards on the start setup once a better one is banked.
 3. Revisit the setup with what the forwards showed. First stack the setup changes already banked into one triple, for example a build on top of a launch change. Then make the next engine or launch change aimed at what limited the forwards, and go back to step 2 on the new best.
 4. Before `final`, submit the stacked triple of your banked wins (setup changes and the best forward), so the final, which runs the best banked triple, can pick their combination rather than a single turn's result.
 
 With several subagents, run the steps side by side: one stays on step 2 on the best setup while another works on step 3.
 
+## Writing a forward
+
+A forward is one Python file that defines a function named `forward`. The adapter runs the file in a namespace of its own and binds `forward` to the served model as its method. So it takes the same arguments as the model class's `forward` and returns what that returns. A file with no `forward` function is refused: "forward file must define a forward function".
+
+- **Start from the stock forward**: the model class's `forward` in the fork at the setup's commit, in its model file under `python/sglang/srt/models/`. The file shares no globals with that module, so import every name it uses.
+- **Change what makes the forward slow.** The fast tier's `kernel_report` in the feedback lists each rank's top kernels. The file can call the fork's modules and kernels, as the stock forward does.
+- **Submit it on the best setup's digest and launch**, with the commit that built the digest: `cb submit --root "$ROOT" --digest "$DIGEST" --commit "$COMMIT" --launch "$LAUNCH_JSON" --forward - < candidate.py`.
+- **How it is judged, in order:**
+  1. its outputs against the reference (`correctness`);
+  2. the fast tier's window against the session's nulls (`controls.verdict`);
+  3. the slow tier, if it is promoted.
+
+  Fix a `correctness` failure before anything else.
+- **Why forwards are cheap.** A forward changes neither the launch nor the image. It needs no build, and on a warm pair no boot, so several fit in the price of one setup turn (see "What a turn costs").
+
 ## Parallel agents
 
-Once turn 0 is done, run the session as N identical subagents rather than one line of turns, with N at most 8: a tree holds at most 8 active subagents, and a ninth `subagent` call fails rather than waits. Start each with `subagent`, giving it a `name` (`a1`, `a2`, …) and the same brief. A subagent does not get this skill or your environment, so the brief carries them itself: the `cb` and `pod` definitions above with the literal kubeconfig path, `CTX` and `NS` values in place of the variables, the literal `ROOT` value, the Ticket name in place of `$DSH_SUPERAGENT_NAME`, the submit command, the feedback fields, and the rules below. Each works in its own git worktree of the Ticket checkout on the branch `agent/<ticket>-<name>` and runs turns until the budget is spent or it has no idea left. Tell each one the names of the others and that you are `lead`. They talk only by `send_message` to those names, which reaches a working recipient at its next step and wakes an idle one; to wait for a message, a subagent ends its turn (a message wakes it), and never polls. Keep no task board, shared notes file or other shared record; the messages are the whole coordination.
+Once turn 0 is done, run the session as N identical subagents rather than one line of turns, with N at most 8: a tree holds at most 8 active subagents, and a ninth `subagent` call fails rather than waits. Start each with `subagent`, giving it a `name` (`a1`, `a2`, …) and the same brief. A subagent does not get this skill or your environment, so the brief carries them itself: the `cb` and `pod` definitions above with the literal kubeconfig path, `CTX` and `NS` values in place of the variables, the literal `ROOT` value, the Ticket name in place of `$DSH_SUPERAGENT_NAME`, the submit command, the feedback fields, "What a turn costs", the budget split from "Order of turns", "Writing a forward", the stopping rule from "Budget and the end", and the rules below. Each works in its own git worktree of the Ticket checkout on the branch `agent/<ticket>-<name>`. It runs turns, setup or forward, until the budget is spent or until it has priced every idea it has against the session's costs and declined each one.
+
+Start the subagents once, for the whole session: a subagent is a worker, not one idea. Don't tell a subagent to stop while budget remains and it has work. When its setup idea is done, give it forwards on the best setup. Tell each one the names of the others and that you are `lead`. They talk only by `send_message` to those names, which reaches a working recipient at its next step and wakes an idle one; to wait for a message, a subagent ends its turn (a message wakes it), and never polls. Keep no task board, shared notes file or other shared record; the messages are the whole coordination.
 
 Each subagent:
 
@@ -120,6 +157,12 @@ A subagent's shell runs a long command in the background, and its jobs are kille
 ## Budget and the end
 
 When the budget is spent, submit refuses with "the GPU-hour budget is spent: X of B (R20); run compiler-bench final". Then run `final` (below). To stop before the budget is spent (no idea left, a blocker, or a person asks), run it with `--ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
+
+"No idea left" includes forwards. Stop early only once one of these holds:
+- forwards on the best setup have stopped gaining;
+- you have priced every forward you have against the session's costs and declined each one.
+
+The reason says how much of the budget is left. A single disturbed or failed turn doesn't end an idea: submit it again before calling it a dead end.
 
 Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message. The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check, and a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0, with final.log's last lines in place of the `error:` message.
 
