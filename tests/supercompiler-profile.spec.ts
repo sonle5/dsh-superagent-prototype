@@ -323,13 +323,14 @@ it('prepare refuses an index entry whose context or namespace is not a plain nam
 /**
  * Runs finish.sh once a Ticket ended, with stub `gh`, `kubectl`, `setsid` and `sleep` and the real `perl`, against a local pod
  * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
- * writes AGENT_RECORD, `down` how many kubectl calls fail first, `fails` makes the final finish.sh starts end with an
- * `error:` message and no record, and `comments` the bodies of the issue's comments so far. The waiter outlives the command,
- * so `log`, `comment` and `waiter` read what it did so far, unless `wait` makes the command wait for it.
+ * writes AGENT_RECORD, or with `agentFails` ends with an `error:` message in final.log and no record, `down` how many kubectl
+ * calls fail first, `fails` makes the final finish.sh starts end with an `error:` message and no record, and `comments` the
+ * bodies of the issue's comments so far. The waiter outlives the command, so `log`, `comment` and `waiter` read what it did
+ * so far, unless `wait` makes the command wait for it.
  */
 const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
 const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
-function runFinish({ final = undefined as string | undefined, busy = 0, down = 0, fails = false, marker = true, comments = '', wait = false } = {}) {
+function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
@@ -337,14 +338,15 @@ function runFinish({ final = undefined as string | undefined, busy = 0, down = 0
     start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
-  if (busy) writeFileSync(join(root, 'agent'), '')
+  if (busy && !agentFails) writeFileSync(join(root, 'agent'), '')
+  if (agentFails) writeFileSync(join(pod, 'final.log'), 'error: the agent\'s final failed\n')
   writeFileSync(join(root, 'comments'), comments)
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
   // A comment appears whole, as on GitHub, so a test that waits for it reads all of it.
   stub('gh', `if [ "$1" = api ]; then cat "${join(root, 'comments')}"; else cat > "${root}/part" && mv "${root}/part" "${join(root, 'comment')}"; fi`)
   stub('sleep', '')
   // The pod runs each script on the local session root and waits for what it started, which a real pod runs on. While `busy`
-  // looks remain, a look sees the agent's final running; the look after them finds the agent's record.
+  // looks remain, a look sees the agent's final running; the look after them finds the agent's record, if it wrote one.
   stub('kubectl', `d=$(cat "${join(root, 'down')}"); if [ "$d" -gt 0 ]; then echo $((d - 1)) >"${join(root, 'down')}"; echo "Unable to connect to the server" >&2; exit 1; fi
 shift 8; script=$3; shift 5
 case $script in *"echo running"*)
@@ -391,6 +393,14 @@ it('finish waits for the agent\'s running final and posts its record, starting n
   expect(run.log()).not.toMatch(/^setsid /m)
   // The first look is the command's own; the waiter waits a minute after each of the two more that see final running.
   expect(run.log().match(/^sleep 60$/gm)).toHaveLength(2)
+})
+
+it('finish runs final once the agent\'s running final ended with no record, and posts that record', { timeout: 30_000 }, async () => {
+  const run = runFinish({ busy: 2, agentFails: true })
+  expect(run.output).toContain('finish: #7 has no final record posted (running)')
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(run.comment()).toContain(`\`\`\`json\n${RECORD}\n\`\`\``)
+  expect(run.log().match(/^setsid /gm)).toHaveLength(1)
 })
 
 it('finish posts the end of final.log when the final it ran wrote no record, and runs final once', { timeout: 30_000 }, async () => {
