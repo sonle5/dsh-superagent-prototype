@@ -153,6 +153,27 @@ it('keeps each Session-list row projection block and attributes its title', () =
   })
 })
 
+it('remaps a Session projections reply once, so its subagent ids reach the peer as its own (#137)', () => {
+  const loop = target('loop')
+  const reply = peerSessionProjectionsValue({
+    kind: 'sequenced',
+    asOfSeq: 7,
+    values: { title: 'Worker', subagentCatalog: [{ id: 'child', status: 'running' }] },
+  }, loop)
+  expect(reply).toEqual({
+    kind: 'sequenced',
+    asOfSeq: 7,
+    values: { title: 'onenexus-team/loop · Worker', subagentCatalog: [{ id: nativeSessionId('loop', 'child'), status: 'running' }] },
+  })
+  const child = (reply as { values: { subagentCatalog: Array<{ id: string }> } }).values.subagentCatalog[0]!.id
+  expect(deploymentSession(child)).toEqual({ deployment: 'loop', id: 'child' })
+  expect(peerRequestValue({
+    args: [{ address: { kind: 'subagent', parentSessionId: nativeSessionId('loop', 'session'), childSessionId: child } }],
+  })).toEqual({
+    args: [{ address: { kind: 'subagent', parentSessionId: 'session', childSessionId: 'child' } }],
+  })
+})
+
 it('remaps control baselines and projection titles', () => {
   const loop = target('loop')
   expect(peerSessionControlValue({
