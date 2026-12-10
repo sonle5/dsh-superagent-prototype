@@ -24,6 +24,8 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
 
+When a Ticket ends, the finish command, if one is set, runs once with `sh` in the execution root, after the worker's background work stopped and before its directory is removed. It has ten minutes, so longer work, such as collecting a record the worker did not write, starts detached. A failed finish command sets a `worker` health error, and the directory is removed as usual.
+
 An ended Ticket's directory is removed only when neither it nor a git repository nested in it holds uncommitted changes, untracked files or a commit that no ref of its remotes, as `git ls-remote` lists them, holds. Otherwise the directory stays and the main Session receives an `unpushed_work` notice that names it and lists the work; a kept directory is a notice, not a `worker` health error, which only a failing check or removal sets. A sweep at startup and every 10 minutes checks kept directories again, removes those that hold nothing a remote lacks any more, and sends a `workspace_removed` notice.
 
 Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
@@ -66,7 +68,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare command and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare and finish commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
