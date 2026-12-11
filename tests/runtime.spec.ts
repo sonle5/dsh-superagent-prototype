@@ -1450,7 +1450,7 @@ it('ends a metered ticket\'s key once it ended and runs the finish command with 
 it('keys a ticket whose directory states no token limit with none, and still runs its worker through the meter', async () => {
   // sonle5/nexus-compiler#482, ruling 6: an issue may set no token limit; its ticket is still metered, with a key that has none.
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, model: EXECUTOR_ROUTE,
-    tokenBudget: 'budget.json' } })
+    tokenBudget: 'budget.json', finish: 'post the record' } })
   const { ticket, sessionId } = await acceptedTicket()
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' }))
   writeFileSync(join(ticket.execution!.directory, 'budget.json'), JSON.stringify({ budget_tokens: null }))
@@ -1460,6 +1460,16 @@ it('keys a ticket whose directory states no token limit with none, and still run
   expect(await meterApi('PUT', `meter/${ticket.id}`, { provider: `dsh-ticket-${ticket.id}` })).toEqual({ status: 200, body: { accepted: true } })
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
   expect(selections(sessionId).at(-1)).toEqual({ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' })
+  // At its end the finish command gets the spend the meter reports with the key's null limits, so final records its tokens.
+  runtime.engine.stopTicket(ticket.id)
+  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'end' }] }))
+  const usage = { ticket: ticket.id, state: 'revoked', inputTokens: 98_765_432, outputTokens: 4_321_098, requests: 1234,
+    limit: { inputTokens: null, outputTokens: null }, asOf: AS_OF }
+  expect(await meterApi('PUT', `meter/${ticket.id}`, { usage })).toEqual({ status: 200, body: { accepted: true } })
+  const finishes = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; env?: Record<string, string> })
+    .filter(spec => spec.argv[0] === 'sh' && spec.argv[2] === 'post the record')
+  await vi.waitFor(() => expect(finishes()).toEqual([expect.objectContaining({ env: expect.objectContaining({
+    DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(usage) }) })]))
 })
 
 it('writes a metered ticket\'s spend so far through the spend command when its worker asks, and keeps its key', async () => {
