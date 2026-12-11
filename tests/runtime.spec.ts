@@ -1382,11 +1382,11 @@ it('keys a ticket with the budget its directory states before its worker starts,
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
   expect(selections(sessionId).at(-1)).toEqual({ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' })
   expect(await meterWants()).toEqual({ tickets: [] })
-  // A subagent the worker started on another route reaches the model through the ticket's meter too; one that inherited the
-  // worker's route keeps it.
+  // A subagent the worker started on another route, or on none of its own, reaches the model through the ticket's meter
+  // too; one that inherited the worker's route keeps it.
   const create = controller.create as (options: { sessionId: string }) => Promise<void>
   for (const [id, options] of [['child-1', { provider: 'one-nexus', model: 'glm-5.3' }],
-    ['child-2', { provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }]] as const) {
+    ['child-2', { provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }], ['child-3', {}]] as const) {
     await create({ sessionId: id })
     const child = agents.get(id)! as unknown as { options: object; session: { header: { parentSession?: string } } }
     child.options = options
@@ -1395,11 +1395,15 @@ it('keys a ticket with the budget its directory states before its worker starts,
   }
   expect(selections('child-1')).toEqual([{ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }])
   expect(selections('child-2')).toEqual([])
+  expect(selections('child-3')).toEqual([{ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }])
   // Another model of the Executor's provider, saved in the panel, reaches the worker through its meter as well.
   const executor = runtime.store.settings().executor
   await runtime.settings.save('executor', { ...executor, model: { provider: 'claude-proxy', model: 'claude-sonnet-5-5' } },
     runtime.store.blockRevision('executor'), 'panel')
   expect(selections(sessionId).at(-1)).toEqual({ provider: `dsh-ticket-${ticket.id}`, model: 'claude-sonnet-5-5' })
+  // The save retargets the workers alone, whose Session ids name their ticket; DSH names a subagent's Session with an id of
+  // its own, so a bound subagent stays on the meter.
+  expect(selections('child-1')).toEqual([{ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }])
 })
 
 it('ends a metered ticket\'s key once it ended and runs the finish command with the spend the gateway read, before its workspace goes', async () => {
