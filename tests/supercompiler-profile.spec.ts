@@ -242,6 +242,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain('promotion')
   // #127 (sonle5/sglang#26): settle a setup, run forwards on its warm engine, revisit and stack; a hint, not a gate.
   for (const step of ['## Order of turns', 'Nothing enforces an order', 'Run forward candidates on that setup\'s warm engine', 'stack the setup changes already banked', 'submit the stacked triple of your banked wins']) expect(skill).toContain(step)
+  // #138 (sonle5/sglang#36): price each idea from the session's own costs, split the budget, write forwards, keep subagents for the whole session; recommended, never refused.
+  for (const text of ['## What a turn costs', 'Price each idea from this session\'s own costs', 'spend at most a third of it on setup turns, and keep at least half for forwards', 'Nothing refuses a turn past these shares', '## Writing a forward', 'defines a function named `forward`', '--forward - < candidate.py', 'a subagent is a worker, not one idea', '"No idea left" includes forwards']) expect(skill).toContain(text)
   // #127 L10, L12, L13: a turn on every free slice; final detached into final.log, never through cb; a watcher subagent, not a shell job, waits.
   for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
