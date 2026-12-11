@@ -299,9 +299,12 @@ it('prepare records the Token budget pair, or null for an empty one, and refuses
   expect(run.status).toBe(0)
   expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
   expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
-  // An empty Token budget means no limit (#482, ruling 6): the session is still metered, with a key that has none.
-  for (const budget of ['_No response_', '']) {
-    const open = runPrepare(issue('2.5', { 'Token budget': budget }))
+  // An empty Token budget means no limit (#482, ruling 6): the session is still metered, with a key that has none. So does an
+  // issue with no Token budget field at all.
+  const omitted = issue('2.5').replace('### Token budget\n\ninput 40000000 / output 2000000\n\n', '')
+  expect(omitted).not.toContain('Token budget')
+  for (const body of [issue('2.5', { 'Token budget': '_No response_' }), issue('2.5', { 'Token budget': '' }), omitted]) {
+    const open = runPrepare(body)
     expect(open.status).toBe(0)
     expect(JSON.parse(open.inputs).budget_tokens).toBeNull()
     expect(JSON.parse(open.marker).budget_tokens).toBeNull()
