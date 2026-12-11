@@ -3,12 +3,14 @@
 
 The meter listens on loopback in front of the person's CLIProxyAPI. Each Ticket gets its own client key, which only
 the meter knows; the meter forwards with its own upstream key, so a Ticket key cannot reach the proxy directly. Before
-forwarding, the meter refuses a Ticket whose input or output tokens have reached its limit. After each response it
+forwarding, the meter refuses a Ticket whose input or output tokens have reached its limit; a side whose limit is null
+has none. After each response it
 appends the provider-reported usage to an append-only ledger. The agent's own claims are never read.
 
 Files in the state directory (owned by dsh-<login>-models, mode 0600):
   meter.json    {"port", "upstreamPort", "upstreamKey"}, written by the onboarding helper
-  tickets.json  {"<ticket>": {"keyHash", "limit": {"inputTokens", "outputTokens"}, "revoked"}}, written by the helper
+  tickets.json  {"<ticket>": {"keyHash", "limit": {"inputTokens", "outputTokens"}, "revoked"}}, written by the helper;
+                a limit side is a whole number, or null for no limit
   usage.jsonl   one record per metered response, appended by the meter
 
 Usage:
@@ -187,14 +189,17 @@ def make_handler(state_dir, ledger):
             if path not in METERED | UNMETERED:
                 return self.reply(404, error_body("invalid_request_error", "not_found",
                                                   "the Ticket meter does not serve this route"))
-            limit = entry.get("limit") or {}
+            limit = entry.get("limit")
             spent = ledger.total(ticket)
-            if spent["inputTokens"] >= limit.get("inputTokens", 0) \
-                    or spent["outputTokens"] >= limit.get("outputTokens", 0):
+            # A side whose limit is null has none (sonle5/nexus-compiler#482, ruling 6). A missing limit or side, or one that
+            # is neither a whole number nor null, refuses every call.
+            caps = {name: limit.get(name, 0) if isinstance(limit, dict) else 0 for name in ("inputTokens", "outputTokens")}
+            if any(cap is not None and (type(cap) is not int or spent[name] >= cap) for name, cap in caps.items()):
+                shown = {name: "no limit" if cap is None else cap for name, cap in caps.items()}
                 return self.reply(403, error_body(
                     "permission_error", "insufficient_quota",
-                    f"Ticket token limit spent: input {spent['inputTokens']}/{limit.get('inputTokens', 0)}, "
-                    f"output {spent['outputTokens']}/{limit.get('outputTokens', 0)} tokens. "
+                    f"Ticket token limit spent: input {spent['inputTokens']}/{shown['inputTokens']}, "
+                    f"output {spent['outputTokens']}/{shown['outputTokens']} tokens. "
                     "The model proxy refuses further model calls for this Ticket."))
             if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
                 return self.reply(411, error_body("invalid_request_error", "length_required",

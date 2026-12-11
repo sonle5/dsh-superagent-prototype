@@ -10,7 +10,7 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 | [source-github.json](source-github.json) | `source:github` |
 | [policy.json](policy.json) | `policy` |
 | [prompts.json](prompts.json) | prompts: the default team sections with the compiler text appended, and the `compiler-bench` skill |
-| [prepare.sh](prepare.sh) | the Ticket prepare command, at most 4,000 characters |
+| [prepare.sh](prepare.sh) | the Ticket prepare command, at most 6,000 characters |
 | [finish.sh](finish.sh) | the Ticket finish command, at most 4,000 characters |
 | [spend.sh](spend.sh) | the Ticket spend command, at most 4,000 characters |
 | [skill-compiler-bench.md](skill-compiler-bench.md) | the source of `skills["compiler-bench"]` in `prompts.json` |
@@ -25,7 +25,7 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 - `### Traffic`: exactly two lines, `url: https://...` (a plain URL: letters, digits and `.-_~%+=,/` only) and `sha256: <64 lowercase hex>`; turn 0 fetches it and refuses on a sha256 mismatch;
 - `### GPUs`: a whole number above 0, the session's N (sonle5/nexus-compiler#507), written to the inputs as `gpus`; turn 0 books exactly that many;
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
-- `### Token budget`: `input N / output M`, two whole numbers above 0, one for input and one for output tokens as the model proxy meters them (input counts cache reads). prepare writes it to the inputs as `budget_tokens` and to `.compiler-bench.json`, and the final record's S2 holds it as the token budget (sonle5/nexus-compiler#482). `executor.tokenBudget` names `.compiler-bench.json`, so the Ticket's worker and its subagents reach the model only through the Ticket meter, with a key whose limits are this pair (#482 Change 6). Once the spend reaches either, the meter refuses the next call and the Ticket ends;
+- `### Token budget` (optional): `input N / output M`, two whole numbers above 0, one for input and one for output tokens as the model proxy meters them (input counts cache reads). prepare writes it to the inputs as `budget_tokens` and to `.compiler-bench.json`, and the final record's S2 holds it as the token budget (sonle5/nexus-compiler#482). `executor.tokenBudget` names `.compiler-bench.json`, so the Ticket's worker and its subagents reach the model only through the Ticket meter, with a key whose limits are this pair (#482 Change 6). Once the spend reaches either, the meter refuses the next call and the Ticket ends. Empty means no limit (#482 ruling 6): prepare writes `budget_tokens: null`, and the Ticket's key has no limit, so the meter refuses none of its calls and still records each one;
 - `### Engine commit` (optional): a 40-hex commit on the fork that turn 0 builds; prepare fetches and verifies it. Empty means the fork's default-branch HEAD;
 - `### Lock` (optional): a built `lock.json` to reuse when the session root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself.
 - `### Hardware`: the chip, lowercase, such as `mi350x` or `mi355x`: the paper's "hardware configuration";

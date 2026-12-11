@@ -114,7 +114,7 @@ export function coolingDown(error: unknown): { provider: string; model?: string 
 }
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 /** The Ticket meter's refusal of a call once the ticket spent its token budget (`scripts/dsh-superagent-model-meter`). */
-const BUDGET_SPENT = /Ticket token limit spent: input \d+\/\d+, output \d+\/\d+ tokens/
+const BUDGET_SPENT = /Ticket token limit spent: input \d+\/(?:\d+|no limit), output \d+\/(?:\d+|no limit) tokens/
 /** True when `error` is the Ticket meter's refusal of a call past the ticket's token budget, after which none goes through. */
 export function budgetSpent(error: unknown): boolean {
   return BUDGET_SPENT.test(error instanceof Error ? error.message : record(error) && typeof error.message === 'string' ? error.message : String(error))

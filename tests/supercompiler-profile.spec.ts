@@ -293,17 +293,24 @@ it('prepare fails clearly, before any worktree or pod command, when the budget i
   }
 })
 
-it('prepare records the Token budget pair and refuses a missing or malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
+it('prepare records the Token budget pair, or null for an empty one, and refuses a malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
   // sonle5/nexus-compiler#482: the model proxy meters input and output tokens apart, so the budget is one whole number for each.
   const run = runPrepare(issue('2.5', { 'Token budget': 'input 31337 / output 42' }))
   expect(run.status).toBe(0)
   expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
   expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
-  for (const budget of ['_No response_', 'input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
+  // An empty Token budget means no limit (#482, ruling 6): the session is still metered, with a key that has none.
+  for (const budget of ['_No response_', '']) {
+    const open = runPrepare(issue('2.5', { 'Token budget': budget }))
+    expect(open.status).toBe(0)
+    expect(JSON.parse(open.inputs).budget_tokens).toBeNull()
+    expect(JSON.parse(open.marker).budget_tokens).toBeNull()
+  }
+  for (const budget of ['input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
     'input 40 / output 2 / total 42', '40 / 2', 'input -1 / output 2', 'input 4e7 / output 2e6', 'input 40 /output 2', 'input 4.5 / output 2']) {
     const refused = runPrepare(issue('2.5', { 'Token budget': budget }))
     expect(refused.status).toBe(1)
-    expect(refused.output).toContain('"Token budget" must be input N / output M')
+    expect(refused.output).toContain('"Token budget" must be input N / output M, or empty for no limit')
     expect(refused.log).not.toMatch(/^(git|kubectl) /m)
   }
   expect(runPrepare(issue('2.5', { 'Token budget': 'input 1 / output 2\ninput 3 / output 4' })).output).toContain('"Token budget" has too many lines')

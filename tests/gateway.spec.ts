@@ -565,15 +565,17 @@ it('keys a deployment\'s metered Ticket with its budget through the root helper 
     .map(line => JSON.parse(line) as Record<string, unknown>)
     .filter(request => request.operation === 'model-proxy' && request.action !== 'status')
   await serveGateway(state, gatewayFetch(), 0, 0, 20)
+  // A Ticket with no token limit (sonle5/nexus-compiler#482, ruling 6) asks with null sides, which the gateway passes on as they are.
+  const unlimited = { inputTokens: null, outputTokens: null }
   wants = [{ ticket: metered, want: 'key', limit, provider: 'claude-proxy' },
-    { ticket: direct, want: 'key', limit, provider: 'one-nexus' }]
+    { ticket: direct, want: 'key', limit: unlimited, provider: 'one-nexus' }]
   await vi.waitFor(() => { expect(answers).toHaveLength(2) }, { timeout: 10_000 })
 
   // The key has the budget as its limits; the person's meter is set up on the first key.
   expect(meterRequests().map(({ action, ticket, limit }) => ({ action, ticket, limit }))).toEqual([
     { action: 'ticket-key-create', ticket: metered, limit }, { action: 'meter-ensure' },
     { action: 'ticket-key-create', ticket: metered, limit },
-    { action: 'ticket-key-create', ticket: direct, limit }, { action: 'ticket-key-revoke', ticket: direct }])
+    { action: 'ticket-key-create', ticket: direct, limit: unlimited }, { action: 'ticket-key-revoke', ticket: direct }])
   expect(meterRequests().every(request => request.login === 'member')).toBe(true)
   // The Ticket's profile copies the Executor's proxied one and calls the meter with the Ticket's key, which reaches the
   // deployment only as a credential.

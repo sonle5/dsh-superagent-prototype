@@ -1145,13 +1145,14 @@ def meter_ensure(request, dry):
 
 
 def ticket_limit(value):
+    # A side whose limit is null has none: an issue may set no token limit (sonle5/nexus-compiler#482, ruling 6).
     if not isinstance(value, dict):
         raise OnboardingError("limit must have inputTokens and outputTokens")
     limit = {}
     for name in ("inputTokens", "outputTokens"):
-        count = value.get(name)
-        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10**12:
-            raise OnboardingError(f"limit.{name} must be a positive integer")
+        count = value.get(name, 0)
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10**12):
+            raise OnboardingError(f"limit.{name} must be a positive integer or null")
         limit[name] = count
     return limit
 

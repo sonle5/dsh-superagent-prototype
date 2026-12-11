@@ -1,6 +1,7 @@
 /**
  * Ticket meter keys. A Ticket whose prepared directory states a token budget (`executor.tokenBudget`) reaches the model only
- * through the person's Ticket meter (`scripts/dsh-superagent-model-meter`), with a key whose limits are that budget. Only the
+ * through the person's Ticket meter (`scripts/dsh-superagent-model-meter`), with a key whose limits are that budget, or with
+ * no limit when it states none (sonle5/nexus-compiler#482, ruling 6). Only the
  * gateway may run the root helper that mints and revokes keys and reads their spend, and a deployment never calls the
  * gateway, so the gateway asks each deployment what its Tickets need (`GET meter`) and answers each Ticket
  * (`PUT meter/:ticket`).
@@ -12,8 +13,9 @@ import type { RoleModel } from '../policy.ts'
 import type { Store } from './store.ts'
 
 const TicketId = z.string().regex(/^[0-9a-f]{32}$/)
-/** A Ticket key's limits, as the root helper's `ticket-key-create` takes them. */
-export const TicketLimit = z.object({ inputTokens: z.number().int().positive(), outputTokens: z.number().int().positive() }).strict()
+/** A Ticket key's limits, as the root helper's `ticket-key-create` takes them: null on a side for no limit on it. */
+export const TicketLimit = z.object({ inputTokens: z.number().int().positive().nullable(), outputTokens: z.number().int().positive().nullable() })
+  .strict()
 export type TicketLimit = z.infer<typeof TicketLimit>
 /** A Ticket's spend, as the root helper's `ticket-usage` reads it from the meter's ledger, with the UTC time of that read. */
 export const TicketUsage = z.object({
@@ -67,8 +69,9 @@ export interface MeterEntry {
 const withoutRead = ({ read: _read, ...entry }: MeterEntry): MeterEntry => entry
 
 /**
- * The token budget a Ticket's prepared directory states: `budget_tokens` of the JSON file `file`, as `{input, output}`.
- * @throws Error when the file is missing or unreadable, or states no such pair.
+ * The token budget a Ticket's prepared directory states: `budget_tokens` of the JSON file `file`, as `{input, output}`, or
+ * null for no limit on either side.
+ * @throws Error when the file is missing or unreadable, or states neither.
  */
 export async function readBudget(file: string): Promise<TicketLimit> {
   const text = await readFile(file, 'utf8').catch((error: unknown) => {
@@ -76,10 +79,13 @@ export async function readBudget(file: string): Promise<TicketLimit> {
   })
   let value: unknown
   try { value = JSON.parse(text) } catch { throw new Error(`The token budget file ${file} is not JSON`) }
-  const pair = z.object({ budget_tokens: z.object({ input: z.number().int().positive(), output: z.number().int().positive() }) })
+  const pair = z.object({ budget_tokens: z.object({ input: z.number().int().positive(), output: z.number().int().positive() }).nullable() })
     .safeParse(value)
-  if (!pair.success) throw new Error(`The token budget file ${file} has no budget_tokens {input, output} of positive whole numbers`)
-  return { inputTokens: pair.data.budget_tokens.input, outputTokens: pair.data.budget_tokens.output }
+  if (!pair.success) {
+    throw new Error(`The token budget file ${file} has no budget_tokens: {input, output} of positive whole numbers, or null for no limit`)
+  }
+  const budget = pair.data.budget_tokens
+  return { inputTokens: budget?.input ?? null, outputTokens: budget?.output ?? null }
 }
 
 /**

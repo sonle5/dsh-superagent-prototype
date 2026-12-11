@@ -74,7 +74,7 @@ def call(server, key, body, path="/v1/chat/completions"):
     return {"status": response.status, "text": text}
 `
 
-function prepare(limit: { inputTokens: number; outputTokens: number }, revoked = false): string {
+function prepare(limit: unknown, revoked = false): string {
   const state = mkdtempSync(join(tmpdir(), 'dsh-model-meter-'))
   execFileSync('python3', ['-c', [
     'import hashlib, json, sys',
@@ -110,6 +110,28 @@ print(json.dumps({"calls": calls, "auth": [item["auth"] for item in seen]}))
   expect(budgetSpent(new Error(`403 ${result.calls[3]!.text}`))).toBe(true)
   expect(budgetSpent(new Error('429 {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}')))
     .toBe(false)
+})
+
+it('passes and records every call of a key with no limit, enforces a side that has one, and refuses any other limit', { timeout: 30_000 }, () => {
+  // sonle5/nexus-compiler#482, ruling 6: an issue may set no token limit, and its Ticket is still metered.
+  const calls = (state: string, count: number) => python(state, `
+server = start()
+print(json.dumps([call(server, "ticket-key", {"model": "m", "messages": []}) for _ in range(${count})]))
+`) as { status: number; text: string }[]
+  const unlimited = prepare({ inputTokens: null, outputTokens: null })
+  expect(calls(unlimited, 5).map(item => item.status)).toEqual([200, 200, 200, 200, 200])
+  expect(JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', unlimited, '--ticket', ticket], { encoding: 'utf8' })))
+    .toMatchObject({ state: 'active', inputTokens: 200, outputTokens: 50, requests: 5, limit: { inputTokens: null, outputTokens: null } })
+  // A side with a limit is still enforced. The refusal names the other side as having none, and the Executor ends the Ticket on it.
+  const input = calls(prepare({ inputTokens: 100, outputTokens: null }), 4)
+  expect(input.map(item => item.status)).toEqual([200, 200, 200, 403])
+  expect((JSON.parse(input[3]!.text) as { error: { message: string } }).error.message).toBe('Ticket token limit spent: input 120/100, '
+    + 'output 30/no limit tokens. The model proxy refuses further model calls for this Ticket.')
+  expect(budgetSpent(new Error(`403 ${input[3]!.text}`))).toBe(true)
+  // A limit that is not a whole number or null on each side refuses every call.
+  for (const limit of [null, {}, { inputTokens: null }, { inputTokens: '100', outputTokens: null }, { inputTokens: true, outputTokens: null }]) {
+    expect(calls(prepare(limit), 1).map(item => item.status)).toEqual([403])
+  }
 })
 
 it('asks a stream for usage and records it from the final chunk', () => {
@@ -293,6 +315,11 @@ it('plans the meter unit and validates Ticket requests in dry runs', () => {
   expect(JSON.parse(dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 1, outputTokens: 2 } })))
     .toEqual({ ticket, value: 'dsh-t-dry-run', limit: { inputTokens: 1, outputTokens: 2 } })
   expect(() => dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 0, outputTokens: 2 } }))
-    .toThrow(/limit.inputTokens must be a positive integer/)
+    .toThrow(/limit.inputTokens must be a positive integer or null/)
+  // A side may have no limit (sonle5/nexus-compiler#482, ruling 6); a side left out is refused.
+  for (const limit of [{ inputTokens: null, outputTokens: null }, { inputTokens: 1, outputTokens: null }]) {
+    expect(JSON.parse(dry({ action: 'ticket-key-create', ticket, limit }))).toEqual({ ticket, value: 'dsh-t-dry-run', limit })
+  }
+  expect(() => dry({ action: 'ticket-key-create', ticket, limit: { outputTokens: 2 } })).toThrow(/limit.inputTokens must be a positive integer or null/)
   expect(() => dry({ action: 'ticket-usage', ticket: '../x' })).toThrow(/invalid ticket/)
 })

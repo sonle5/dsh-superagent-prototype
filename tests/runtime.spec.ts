@@ -1436,6 +1436,21 @@ it('ends a metered ticket\'s key once it ended and runs the finish command with 
   expect(finishes('post the other record')[0]!.env).not.toHaveProperty('DSH_SUPERAGENT_TOKEN_SPEND')
 })
 
+it('keys a ticket whose directory states no token limit with none, and still runs its worker through the meter', async () => {
+  // sonle5/nexus-compiler#482, ruling 6: an issue may set no token limit; its ticket is still metered, with a key that has none.
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, model: EXECUTOR_ROUTE,
+    tokenBudget: 'budget.json' } })
+  const { ticket, sessionId } = await acceptedTicket()
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' }))
+  writeFileSync(join(ticket.execution!.directory, 'budget.json'), JSON.stringify({ budget_tokens: null }))
+  await runtime.engine.retryTicket(ticket.id)
+  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'key',
+    limit: { inputTokens: null, outputTokens: null }, provider: 'claude-proxy' }] }))
+  expect(await meterApi('PUT', `meter/${ticket.id}`, { provider: `dsh-ticket-${ticket.id}` })).toEqual({ status: 200, body: { accepted: true } })
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
+  expect(selections(sessionId).at(-1)).toEqual({ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' })
+})
+
 it('writes a metered ticket\'s spend so far through the spend command when its worker asks, and keeps its key', async () => {
   meterTickets()
   const spend = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, spend: command } })

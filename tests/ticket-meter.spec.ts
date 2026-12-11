@@ -160,15 +160,18 @@ it('names Ticket profiles by the whole Ticket id only', () => {
   expect(ticketProvider('claude-proxy')).toBe(false)
 })
 
-it('reads the budget a prepared directory states and refuses a missing file or pair', async () => {
+it('reads the budget a prepared directory states, or no limit, and refuses a missing file or pair', async () => {
   const file = join(directory, 'budget.json')
   writeFileSync(file, JSON.stringify({ root: '/data/sc-run/x', budget_tokens: { input: 40_000_000, output: 2_000_001 } }))
   await expect(readBudget(file)).resolves.toEqual({ inputTokens: 40_000_000, outputTokens: 2_000_001 })
+  // A null budget is no limit on either side (sonle5/nexus-compiler#482, ruling 6).
+  writeFileSync(file, JSON.stringify({ budget_tokens: null }))
+  await expect(readBudget(file)).resolves.toEqual({ inputTokens: null, outputTokens: null })
   await expect(readBudget(join(directory, 'missing.json'))).rejects.toThrow(`The token budget file ${join(directory, 'missing.json')} cannot be read`)
   writeFileSync(file, '{')
   await expect(readBudget(file)).rejects.toThrow(`The token budget file ${file} is not JSON`)
-  for (const budget of [undefined, { input: 1 }, { input: 0, output: 1 }, { input: 1.5, output: 1 }, { input: '1', output: 1 }]) {
+  for (const budget of [undefined, { input: 1 }, { input: 0, output: 1 }, { input: 1.5, output: 1 }, { input: '1', output: 1 }, { input: 1, output: null }]) {
     writeFileSync(file, JSON.stringify({ budget_tokens: budget }))
-    await expect(readBudget(file)).rejects.toThrow(`The token budget file ${file} has no budget_tokens {input, output} of positive whole numbers`)
+    await expect(readBudget(file)).rejects.toThrow(`The token budget file ${file} has no budget_tokens: {input, output} of positive whole numbers, or null for no limit`)
   }
 })
