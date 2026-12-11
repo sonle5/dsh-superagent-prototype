@@ -78,7 +78,7 @@ const TRACES = 'https://example.com/agentx/traces.jsonl', TRACES_SHA = 'ab'.repe
 const traffic = `url: ${TRACES}\nsha256: ${TRACES_SHA}`
 /** An issue as the fork's form (sonle5/sglang#21) renders it, with `fields` replacing or adding a heading's value. */
 const issue = (budget: string, fields: Record<string, string> = {}) => Object.entries({ 'Launch command': LAUNCH, Traffic: traffic,
-  Hardware: 'mi355x', Cluster: '_No response_', GPUs: '4', 'GPU-hour budget': budget, 'Token budget': 'input 40M / output 2M', 'Engine commit': '_No response_', ...fields })
+  Hardware: 'mi355x', Cluster: '_No response_', GPUs: '4', 'GPU-hour budget': budget, 'Token budget': 'input 40000000 / output 2000000', 'Engine commit': '_No response_', ...fields })
   .map(([label, value]) => `### ${label}\n\n${value}\n`).join('\n')
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
@@ -99,11 +99,13 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   expect(run.pid).toMatch(/^\d+\n$/)
   // The platform books the GPUs in turn 0 itself; the issue names no allocation.
   expect(run.log).not.toContain('--allocation')
-  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock, token budget or cluster.
+  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock or cluster.
   expect(JSON.parse(run.inputs)).toEqual({ schema: 'nexus-compiler/session-inputs/v1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
-    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5, engine_commit: null })
-  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5, start_commit: START_COMMIT,
-    cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null })
+    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5,
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, engine_commit: null })
+  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc',
+    chip: 'mi355x', engine_commit: null })
   expect(run.recorded).toBe(`${START_COMMIT}\n`)
   // #525: with no "Lock" field, turn 0 takes the session root's lock or runs the lock CPU pass itself.
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
@@ -285,6 +287,22 @@ it('prepare fails clearly, before any worktree or pod command, when the budget i
   }
 })
 
+it('prepare records the Token budget pair and refuses a missing or malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
+  // sonle5/nexus-compiler#482: the model proxy meters input and output tokens apart, so the budget is one whole number for each.
+  const run = runPrepare(issue('2.5', { 'Token budget': 'input 31337 / output 42' }))
+  expect(run.status).toBe(0)
+  expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
+  expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
+  for (const budget of ['_No response_', 'input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
+    'input 40 / output 2 / total 42', '40 / 2', 'input -1 / output 2', 'input 4e7 / output 2e6', 'input 40 /output 2', 'input 4.5 / output 2']) {
+    const refused = runPrepare(issue('2.5', { 'Token budget': budget }))
+    expect(refused.status).toBe(1)
+    expect(refused.output).toContain('"Token budget" must be input N / output M')
+    expect(refused.log).not.toMatch(/^(git|kubectl) /m)
+  }
+  expect(runPrepare(issue('2.5', { 'Token budget': 'input 1 / output 2\ninput 3 / output 4' })).output).toContain('"Token budget" has too many lines')
+})
+
 it('prepare runs on the issue\'s Cluster or the first connected cluster with its Hardware chip, and refuses any other', { timeout: 30_000 }, () => {
   const hw = (chip: string, name?: string) => issue('2.5', { Hardware: chip, ...name ? { Cluster: name } : {} })
   const ran = (run: ReturnType<typeof runPrepare>) => run.status === 0 ? JSON.parse(run.marker).cluster : run.output
@@ -337,7 +355,7 @@ function runFinish({ final = undefined as string | undefined, busy = 0, agentFai
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
   if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
-    start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
   if (busy && !agentFails) writeFileSync(join(root, 'agent'), '')

@@ -24,6 +24,7 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 - `### Traffic`: exactly two lines, `url: https://...` (a plain URL: letters, digits and `.-_~%+=,/` only) and `sha256: <64 lowercase hex>`; turn 0 fetches it and refuses on a sha256 mismatch;
 - `### GPUs`: a whole number above 0, the session's N (sonle5/nexus-compiler#507), written to the inputs as `gpus`; turn 0 books exactly that many;
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
+- `### Token budget`: `input N / output M`, two whole numbers above 0, one for input and one for output tokens as the model proxy meters them (input counts cache reads). prepare writes it to the inputs as `budget_tokens` and to `.compiler-bench.json`, and the final record's S2 holds it as the token budget (sonle5/nexus-compiler#482). Nothing enforces it until the Ticket's model key is wired in (#482 Change 6);
 - `### Engine commit` (optional): a 40-hex commit on the fork that turn 0 builds; prepare fetches and verifies it. Empty means the fork's default-branch HEAD;
 - `### Lock` (optional): a built `lock.json` to reuse when the session root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself.
 - `### Hardware`: the chip, lowercase, such as `mi350x` or `mi355x`: the paper's "hardware configuration";
@@ -33,7 +34,7 @@ Without a Cluster, prepare takes the first `connected` entry whose `chips` list 
 
 A missing or invalid field fails the Ticket with a message naming the field. Edit the issue, then retry the Ticket.
 
-prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `nexus-compiler/session-inputs/v1`: the issue's repository, number and body sha256, the launch, the traffic, the hardware, the budget and the engine commit or null) and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <start commit> [--lock L]`. Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log` and its pid to `<root>/pid`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and inputs.json and does not start a second turn 0. `.compiler-bench.json` also records `engine_commit`.
+prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `nexus-compiler/session-inputs/v1`: the issue's repository, number and body sha256, the launch, the traffic, the hardware, the GPUs, the GPU-hour and token budgets, and the engine commit or null) and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <start commit> [--lock L]`. Turn 0 outlives prepare's ten minutes, so prepare starts it detached in the pod. Its output goes to `<root>/zero.log` and its pid to `<root>/pid`, under `/data/sc-run/supercompiler/<ticket name>`. A retried prepare keeps turn 0's start commit and inputs.json and does not start a second turn 0. `.compiler-bench.json` also records `engine_commit` and `budget_tokens`.
 
 ## The end of a session
 
