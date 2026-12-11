@@ -83,8 +83,8 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
 }
 /**
  * Reconciles a polled PR's open/merged/closed state and auto-merge fact with any bound or branch-matching ticket.
- * An open agent PR auto-binds to the single open ticket on its branch unless that ticket already follows another open PR
- * (which only the Executor's report changes).
+ * An open agent PR auto-binds to the single open ticket on its branch, alongside any other PR that ticket follows: a branch
+ * whose last path segment is the ticket's name belongs to that ticket.
  * @returns whether the PR has ended.
  */
 export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean> {
@@ -93,9 +93,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   else {
     const candidates = agentPull(pr, ctx.deployment) ? ctx.tickets.open().filter(ticket => ticketBranch(ticket, pr.head.ref)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
-    // A PR the ticket followed until it closed, and that is open again, is followed again.
-    const reopened = ticket?.follows?.some(item => item.thread === `${SOURCE}:${pr.number}` && item.closed)
-    if (ticket && (reopened || pullsOf(ticket, true).every(number => number === pr.number))) claimPull(ctx, ticket.id, pr)
+    if (ticket) claimPull(ctx, ticket.id, pr)
   }
   // Replies reads `draft` so a ticket's result does not call a draft pull request completed, and `head` so it points
   // at the result once per pushed commit.

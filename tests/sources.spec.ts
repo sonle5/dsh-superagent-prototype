@@ -419,9 +419,11 @@ describe('github source', () => {
     await observePull(h, agentsPull(9))
     expect(pullOf(h.store.tickets.get('t1')!)).toBe(9)
     expect(h.store.threads.get('github:9')?.subscriptions).toEqual(['t1'])
-    // A ticket that follows a PR moves to another only by its Executor's report.
+    // Another PR from the ticket's branch is followed too, without the Executor reporting it.
     await observePull(h, agentsPull(10))
-    expect(pullOf(h.store.tickets.get('t1')!)).toBe(9)
+    expect(h.store.tickets.get('t1')!.follows).toEqual([{ thread: 'github:9', own: true }, { thread: 'github:10', own: true }])
+    expect(h.store.threads.get('github:10')?.subscriptions).toEqual(['t1'])
+    expect(await observePull(h, endedPull(10, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(await observePull(h, endedPull(9, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-02T00:00:00.000Z' } })
     expect(h.store.threads.get('github:9')?.subscriptions).toEqual(['t1'])
