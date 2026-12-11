@@ -73,7 +73,8 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
 async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0, tokenRefreshMs = 0, meterSyncMs = 0) {
   let handler: ((request: IncomingMessage, response: ServerResponse) => Promise<void>) | undefined
   const upgrades = new Map<string, UpgradeHandler>()
-  registerGateway({
+  // Its timers, such as the meter sync's, stop with the test.
+  cleanup.push(registerGateway({
     webServer: {
       protocol: 'http:' as const,
       register: (route: { handler: typeof handler }) => { handler = route.handler; return () => { handler = undefined } },
@@ -87,7 +88,7 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
       },
     },
     logger: { info: () => undefined, warn: () => undefined },
-  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs, meterSyncMs)
+  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs, meterSyncMs))
   const { server, url } = await listen((request, response) => {
     if (handler === undefined) throw new Error('Gateway route is not installed')
     void handler(request, response)
