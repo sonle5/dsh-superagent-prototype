@@ -235,7 +235,8 @@ function projectionBaseline(value: unknown, target: FleetNativeTarget): unknown 
  */
 export function peerSessionProjectionsValue(value: unknown, target: FleetNativeTarget): unknown {
   const mapped = peerResponseValue(value, target.id)
-  return projectionBaseline(mapped, target)
+  if (!isRecord(value) || !isRecord(mapped) || !isRecord(value.values)) return mapped
+  return { ...mapped, values: projectionValues(value.values, target) }
 }
 
 /**
