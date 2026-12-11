@@ -72,8 +72,31 @@ function provisionFleet(state: string): void {
   } catch { /* The controller can also start with no registry. */ }
 }
 
+/** A non-JSON request a fixture API received, such as a file upload. */
+type RawRequest = { path: string; query: Record<string, string>; contentType: string | undefined; body: string }
+
+/** Dispatches `chunk` with the request path when a fixture API receives the first body bytes of a non-JSON request. */
+const rawArrivals = new EventTarget()
+
+async function rawRequest(request: IncomingMessage, response: ServerResponse, into: RawRequest[]): Promise<boolean> {
+  const contentType = request.headers['content-type']
+  if (contentType?.startsWith('application/json')) return false
+  const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+  const chunks: Buffer[] = []
+  for await (const chunk of request) {
+    if (chunks.length === 0) rawArrivals.dispatchEvent(new CustomEvent('chunk', { detail: url.pathname }))
+    chunks.push(Buffer.from(chunk))
+  }
+  into.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), contentType, body: Buffer.concat(chunks).toString() })
+  response.writeHead(200, { 'content-type': 'application/json' })
+  response.end(JSON.stringify({ type: 'file', name: url.searchParams.get('name') }))
+  return true
+}
+
 type LocalDesktop = {
   onHttp?: (envelope: RpcEnvelope) => PeerReply | Promise<PeerReply>
+  /** Collects the Desktop profile's non-JSON API requests. */
+  raw?: RawRequest[]
   onStream?: (request: StreamRequest, send: (value: unknown) => void, end: () => void) => void | Promise<void>
 }
 
@@ -113,6 +136,7 @@ async function controllerHarness(state: string, local: LocalDesktop = {}): Promi
   const localMux = new WebSocketServer({ noServer: true })
   cleanup.push(() => new Promise<void>(resolve => localMux.close(() => resolve())))
   const localApi = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+    if (local.raw !== undefined && await rawRequest(request, response, local.raw)) return
     const chunks: Buffer[] = []
     for await (const chunk of request) chunks.push(Buffer.from(chunk))
     const envelope = JSON.parse(Buffer.concat(chunks).toString() || '{}') as RpcEnvelope
@@ -206,12 +230,14 @@ async function peerHarness(options: {
 }): Promise<{
   url: string
   calls: RpcEnvelope[]
+  raw: RawRequest[]
   streamRequests: StreamRequest[]
   uplinks: unknown[]
   /** Stop serving, as a restarting deployment does: drop its Remote streams and free its port. */
   stop: () => Promise<void>
 }> {
   const calls: RpcEnvelope[] = []
+  const raw: RawRequest[] = []
   const streamRequests: StreamRequest[] = []
   const uplinks: unknown[] = []
   const mux = new WebSocketServer({ noServer: true, autoPong: options.autoPong ?? true })
@@ -222,6 +248,7 @@ async function peerHarness(options: {
       response.writeHead(404).end()
       return
     }
+    if (await rawRequest(request, response, raw)) return
     const chunks: Buffer[] = []
     for await (const chunk of request) chunks.push(Buffer.from(chunk))
     const envelope = JSON.parse(Buffer.concat(chunks).toString()) as RpcEnvelope
@@ -266,6 +293,7 @@ async function peerHarness(options: {
   return {
     url: await listen(server, options.port),
     calls,
+    raw,
     streamRequests,
     uplinks,
     stop: async () => {
@@ -763,6 +791,109 @@ it('routes one scoped RPC to its owning deployment and remaps created identities
   expect(loop.calls).toEqual([])
   expect(sglang.calls).toHaveLength(1)
   expect(sglang.calls[0]?.payload).toEqual({ args: [{ sessionId: 'source-session' }] })
+})
+
+it('sends a file upload to the profile that owns the Session named in its query, with that profile\'s Session id', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-upload-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const sglang = await peerHarness({ stateDir: join(state, 'sglang') })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1,
+    controlScript: '/usr/bin/true',
+    logDir: state,
+    deployments: [{ id: 'sglang', profile: 'superagent-sglang', repository: 'onenexus-team/sglang', url: sglang.url,
+      stateDir: join(state, 'sglang'), workspace: '/tmp/sglang' }],
+  }))
+  const desktop: RawRequest[] = []
+  const controller = await controllerHarness(state, { raw: desktop })
+  const upload = async (sessionId: string, body: string) => {
+    const url = new URL('/api/session/uploadFileBinary', controller)
+    url.search = new URLSearchParams({ sessionId, name: 'probe.txt' }).toString()
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { cookie: 'dsh-auth-test=local', 'content-type': 'application/octet-stream' },
+      body,
+    })
+    return { status: response.status, value: await response.json() as unknown }
+  }
+
+  expect(await upload(nativeSessionId('sglang', 'ticket-session'), 'deployment bytes')).toEqual({
+    status: 200, value: { type: 'file', name: 'probe.txt' },
+  })
+  expect(sglang.raw).toEqual([{
+    path: '/orchestrator/native/api/session/uploadFileBinary',
+    query: { sessionId: 'ticket-session', name: 'probe.txt' },
+    contentType: 'application/octet-stream',
+    body: 'deployment bytes',
+  }])
+  expect(await upload(nativeSessionId('desktop.local', 'desktop-session'), 'desktop bytes')).toMatchObject({ status: 200 })
+  expect(desktop).toEqual([{
+    path: '/api/session/uploadFileBinary',
+    query: { sessionId: 'desktop-session', name: 'probe.txt' },
+    contentType: 'application/octet-stream',
+    body: 'desktop bytes',
+  }])
+  expect(sglang.raw).toHaveLength(1)
+  expect(sglang.calls).toEqual([])
+})
+
+it('streams an upload to its owning profile before the client finishes sending, and keeps its image media type', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-upload-stream-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const sglang = await peerHarness({ stateDir: join(state, 'sglang') })
+  writeFileSync(join(state, 'fleet.json'), JSON.stringify({
+    version: 1,
+    controlScript: '/usr/bin/true',
+    logDir: state,
+    deployments: [{ id: 'sglang', profile: 'superagent-sglang', repository: 'onenexus-team/sglang', url: sglang.url,
+      stateDir: join(state, 'sglang'), workspace: '/tmp/sglang' }],
+  }))
+  const desktop: RawRequest[] = []
+  const controller = await controllerHarness(state, { raw: desktop })
+  // The client sends its second chunk only after the owner has received the first, so a proxy that buffers the body never finishes.
+  const upload = async (sessionId: string, ownerPath: string) => {
+    const arrived = new Promise<void>(resolve => {
+      const listener = (event: Event): void => {
+        if ((event as CustomEvent<string>).detail !== ownerPath) return
+        rawArrivals.removeEventListener('chunk', listener)
+        resolve()
+      }
+      rawArrivals.addEventListener('chunk', listener)
+    })
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode('first,'))
+        await arrived
+        controller.enqueue(new TextEncoder().encode('second'))
+        controller.close()
+      },
+    })
+    const url = new URL('/api/session/uploadFileBinary', controller)
+    url.search = new URLSearchParams({ sessionId, name: 'shot.png', mediaType: 'image/png' }).toString()
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { cookie: 'dsh-auth-test=local', 'content-type': 'application/octet-stream' },
+      body,
+      duplex: 'half',
+      signal: AbortSignal.timeout(5_000),
+    } as RequestInit & { duplex: 'half' })
+    return response.status
+  }
+
+  expect(await upload(nativeSessionId('sglang', 'ticket-session'), '/orchestrator/native/api/session/uploadFileBinary')).toBe(200)
+  expect(await upload(nativeSessionId('desktop.local', 'desktop-session'), '/api/session/uploadFileBinary')).toBe(200)
+  expect(sglang.raw).toEqual([{
+    path: '/orchestrator/native/api/session/uploadFileBinary',
+    query: { sessionId: 'ticket-session', name: 'shot.png', mediaType: 'image/png' },
+    contentType: 'application/octet-stream',
+    body: 'first,second',
+  }])
+  expect(desktop).toEqual([{
+    path: '/api/session/uploadFileBinary',
+    query: { sessionId: 'desktop-session', name: 'shot.png', mediaType: 'image/png' },
+    contentType: 'application/octet-stream',
+    body: 'first,second',
+  }])
 })
 
 it('keeps Desktop Sessions and modes on the Desktop profile while deployment Sessions stay with their deployment', async () => {
