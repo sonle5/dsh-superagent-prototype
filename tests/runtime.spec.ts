@@ -1464,9 +1464,17 @@ it('writes a metered ticket\'s spend so far through the spend command when its w
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
   await meterApi('PUT', `meter/${ticket.id}`, { usage })
   await expect(failed).rejects.toThrow('spend: the pod is gone')
-  // The key stayed through both reads: the ticket's end still ends it.
+  // The key stayed through both reads: the ticket's end still ends it. A read the end overtakes gets the ticket-end spend,
+  // which the ticket's finish command writes, so the spend command does not run for it.
+  spend('write the spend')
+  const overtaken = expect(runTool(sessionId, 'orchestrator_token_spend', {})).rejects.toThrow('Ticket ended; its finish command writes its spend')
+  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'end' }] }))
+  expect(await meterApi('PUT', `meter/${ticket.id}`, { usage: { ...usage, state: 'revoked', inputTokens: 1234, outputTokens: 56,
+    requests: 3 } })).toEqual({ status: 200, body: { accepted: true } })
+  await overtaken
+  expect(writes('write the spend')).toHaveLength(1)
   // A ticket with no token budget has no key, and so no spend to write.
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, tokenBudget: '' } })
   const other = await acceptedTicket(feishu('9', '@bot 修一下标题'))
