@@ -860,8 +860,9 @@ async function endTicket(registry: RegistryConfig, login: string, deployment: st
 }
 
 /**
- * Answer what one deployment's metered Tickets need (`TicketMeters`): a key, or the end of one with its spend. Each Ticket
- * gets its own answer, a failure's reason included, so the deployment's wait for it ends either way.
+ * Answer what one deployment's metered Tickets need (`TicketMeters`): a key, its spend so far, read while the key stays, or
+ * the end of the key with its spend. Each Ticket gets its own answer, a failure's reason included, so the deployment's wait
+ * for it ends either way.
  */
 async function syncTicketMeters(registry: RegistryConfig, login: string, deployment: DeploymentConfig): Promise<void> {
   const signal = () => AbortSignal.timeout(15_000)
@@ -870,6 +871,7 @@ async function syncTicketMeters(registry: RegistryConfig, login: string, deploym
     let answer: MeterAnswer
     try {
       answer = want.want === 'key' ? { provider: await keyTicket(registry, login, deployment.id, want) }
+        : want.want === 'usage' ? { usage: TicketUsage.parse(await modelProxyOperation(registry, login, 'ticket-usage', { ticket: want.ticket })) }
         : { usage: await endTicket(registry, login, deployment.id, want.ticket) }
     } catch (error) {
       answer = { error: redactSensitive(error instanceof Error ? error.message : String(error)).slice(0, 2000) || 'failed' }

@@ -1217,7 +1217,7 @@ def ticket_usage(request, dry):
     user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
         return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
-                "limit": None}
+                "limit": None, "asOf": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
     result = subprocess.run(
         ["runuser", "-u", user, "--", "/usr/bin/python3", "-I",

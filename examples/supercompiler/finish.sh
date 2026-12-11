@@ -11,7 +11,10 @@ elif grep -qs compiler-bench "/proc/$(cat pid 2>/dev/null)/cmdline"; then echo r
 # Posted once a comment on the issue names the record's path, as the agent's post and the waiter's do; a failed read is not.
 export POSTED='gh api --paginate "repos/$R/issues/$N/comments" --jq ".[].body" | grep -qF "$ROOT/session/final.json"'
 S=$(kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$LOOK" sh "$ROOT") || S="no answer"
-[ "$S" != done ] || ! sh -c "$POSTED" || { echo "finish: #$N names $ROOT/session/final.json"; exit 0; }
+# A posted record holds the spend final read at its start; the Ticket-end total, with what the agent spent after, follows it.
+[ "$S" != done ] || ! sh -c "$POSTED" || { echo "finish: #$N names $ROOT/session/final.json"; [ -z "${DSH_SUPERAGENT_TOKEN_SPEND:-}" ] ||
+  printf %s "$DSH_SUPERAGENT_TOKEN_SPEND" | jq -r '"The Ticket ended. The model proxy metered \(.inputTokens) input and \(.outputTokens) output tokens for it in all, as of \(.asOf); the final record holds the spend as of its start (sonle5/nexus-compiler#482). Posted by the deployment\u0027s finish command."' |
+  gh issue comment "$N" -R "$R" --body-file -; exit 0; }
 # Final runs for hours, so a detached waiter lets a running turn 0 or final end, runs final unless one wrote the record, and
 # posts the record, or final.log's tail when final wrote none. Before its final it writes the spend the Ticket meter gave
 # (DSH_SUPERAGENT_TOKEN_SPEND, #482 Change 6) to session/token_spend.json, which final reads once, at its start.

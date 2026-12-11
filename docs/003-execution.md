@@ -62,7 +62,9 @@ A failed command fails the Ticket and records its output. A retry or a person's 
 
 With `executor.tokenBudget` set to a path inside the Ticket directory, every Ticket is metered. After preparation, a launch reads that file's `budget_tokens: {input, output}` and asks the gateway, which alone can mint keys, for a meter key with those limits. The gateway adds a provider profile `dsh-ticket-<ticket id>` that copies the provider of the Executor model and calls the person's meter with the key. The Ticket's worker and every subagent it starts take that profile, whatever route they name; the Executor model's provider must call the person's model proxy, the only upstream the meter forwards to. A missing or invalid file, an Executor without a model, or a key the gateway refuses fails the launch; a key that does not come within two minutes, as on a deployment no gateway serves, is a passing failure the launch tries again. No worker starts unmetered.
 
-The meter refuses a call once the Ticket's spend reaches either limit. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, limit}`, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
+The meter refuses a call once the Ticket's spend reaches either limit. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, limit, asOf}` with `asOf` the UTC time of the read, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
+
+While the Ticket runs, its worker's `orchestrator_token_spend` call has the gateway read the spend so far, which keeps the key, and runs the spend command (`executor.spend`) once with that spend as `DSH_SUPERAGENT_TOKEN_SPEND`: with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The call returns the spend. It fails with no spend command, for a Ticket with no key, when the gateway cannot read the spend within two minutes, or with the command's output when the command fails. A profile uses it to write the spend where a record reads it before the record is written.
 
 ### Concurrency
 
@@ -74,7 +76,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare and finish commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare, finish and spend commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |

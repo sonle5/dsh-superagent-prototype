@@ -216,10 +216,14 @@ elif request['operation'] == 'model-proxy':
         print(json.dumps({'ticket': request['ticket'], 'value': 'dsh-t-' + request['ticket'] + '-private-meter-key-000000',
                           'limit': request['limit'], 'ticketBaseURL': 'http://127.0.0.1:8411/v1'}))
     elif action == 'ticket-key-revoke':
+        open(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'], 'w').close()
         print(json.dumps({'ticket': request['ticket'], 'revoked': True}))
     elif action == 'ticket-usage':
-        print(json.dumps({'ticket': request['ticket'], 'state': 'revoked', 'inputTokens': 1234, 'outputTokens': 56, 'requests': 3,
-                          'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}}))
+        import os
+        revoked = os.path.exists(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'])
+        print(json.dumps({'ticket': request['ticket'], 'state': 'revoked' if revoked else 'active',
+                          'inputTokens': 1234 if revoked else 1001, 'outputTokens': 56 if revoked else 44, 'requests': 3 if revoked else 2,
+                          'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
     else:
         print(json.dumps({'status': 'accepted'}))
 elif request['operation'] == 'cluster':
@@ -582,13 +586,21 @@ it('keys a deployment\'s metered Ticket with its budget through the root helper 
   expect(answers[1]).toEqual({ ticket: direct, answer: { error: 'Provider one-nexus does not call the model proxy, the only upstream of the Ticket meter' } })
   expect(providers).not.toHaveProperty(`dsh-ticket-${direct}`)
 
-  wants = [{ ticket: metered, want: 'end' }]
+  // The spend so far is read while the key stays: nothing is revoked, and the Ticket keeps its profile.
+  wants = [{ ticket: metered, want: 'usage' }]
   await vi.waitFor(() => { expect(answers).toHaveLength(3) }, { timeout: 10_000 })
+  expect(meterRequests().slice(5).map(({ action, ticket }) => ({ action, ticket }))).toEqual([{ action: 'ticket-usage', ticket: metered }])
+  expect(answers[2]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'active', inputTokens: 1001, outputTokens: 44,
+    requests: 2, limit, asOf: '2026-12-11T05:07:09Z' } } })
+  expect(providers).toHaveProperty(`dsh-ticket-${metered}`)
+
+  wants = [{ ticket: metered, want: 'end' }]
+  await vi.waitFor(() => { expect(answers).toHaveLength(4) }, { timeout: 10_000 })
   // The key is revoked before its spend is read, so the spend cannot grow after the read.
-  expect(meterRequests().slice(5).map(({ action, ticket }) => ({ action, ticket }))).toEqual([
+  expect(meterRequests().slice(6).map(({ action, ticket }) => ({ action, ticket }))).toEqual([
     { action: 'ticket-key-revoke', ticket: metered }, { action: 'ticket-usage', ticket: metered }])
-  expect(answers[2]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'revoked', inputTokens: 1234, outputTokens: 56,
-    requests: 3, limit } } })
+  expect(answers[3]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'revoked', inputTokens: 1234, outputTokens: 56,
+    requests: 3, limit, asOf: '2026-12-11T05:07:09Z' } } })
   expect(providers).not.toHaveProperty(`dsh-ticket-${metered}`)
   expect(credentials).toEqual({})
   expect(JSON.stringify(answers)).not.toContain('private-meter-key')

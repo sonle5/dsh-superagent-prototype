@@ -8,6 +8,7 @@ import { budgetSpent } from '../src/executor/dsh.ts'
 const meter = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-model-meter')
 const onboard = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
 const ticket = 'a'.repeat(32)
+const ISO_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
 
 // A fake CLIProxyAPI that answers chat completions with fixed usage, as JSON or as an OpenAI SSE stream, and records
 // each request so the test can see what the meter forwarded.
@@ -166,10 +167,16 @@ print(json.dumps({"refused": call(server, "ticket-key", {"model": "m", "messages
 `)
   expect(after).toEqual({ refused: 403, upstream: 0 })
 
+  const readFrom = Math.floor(Date.now() / 1000) * 1000
   const usage = JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', state, '--ticket', ticket],
-    { encoding: 'utf8' }))
+    { encoding: 'utf8' })) as { asOf: string }
+  const readTo = Date.now()
+  // asOf is the read's own time, to the second, in UTC, so a record that copies the spend shows how current it is.
+  expect(usage.asOf).toMatch(ISO_SECOND)
+  expect(Date.parse(usage.asOf)).toBeGreaterThanOrEqual(readFrom)
+  expect(Date.parse(usage.asOf)).toBeLessThanOrEqual(readTo)
   expect(usage).toEqual({ ticket, state: 'active', inputTokens: 80, outputTokens: 20, requests: 2,
-    limit: { inputTokens: 50, outputTokens: 1000 } })
+    limit: { inputTokens: 50, outputTokens: 1000 }, asOf: usage.asOf })
 })
 
 it('refuses unknown and revoked keys without forwarding', () => {
@@ -237,13 +244,13 @@ it('mints a Ticket key with a limit, revokes it, keeps the limit for the reader,
     twice: 'Ticket already has a key',
     revoked: { ticket, revoked: true },
     usage: { ticket, state: 'revoked', inputTokens: 3, outputTokens: 1, requests: 1,
-      limit: { inputTokens: 5, outputTokens: 6 } },
+      limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
     // The root helper never loads the checkout's meter; the models user runs it in an isolated interpreter.
     reader: ['/usr/bin/python3', '-I', '/opt/dsh-superagent/scripts/dsh-superagent-model-meter'],
     // A resumed Ticket gets a new key in place of the revoked one, and its earlier spend still counts against the limit.
     again: true,
     resumed: { ticket, state: 'active', inputTokens: 3, outputTokens: 1, requests: 1,
-      limit: { inputTokens: 5, outputTokens: 6 } },
+      limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
   })
 })
 

@@ -35,10 +35,12 @@ const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for an ended ticket's finish command; it starts longer work detached. */
 const FINISH_TIMEOUT_MS = 10 * 60_000
 /**
- * How long a launch waits for its ticket's meter key, and an ended ticket for its meter spend, from the gateway, which looks
- * for what Tickets need every few seconds.
+ * How long a launch waits for its ticket's meter key, a worker for its spend so far, and an ended ticket for its meter spend,
+ * from the gateway, which looks for what Tickets need every few seconds.
  */
 const METER_TIMEOUT_MS = 2 * 60_000
+/** Maximum runtime for the spend command, which writes a live ticket's spend so far when its worker asks. */
+const SPEND_TIMEOUT_MS = 2 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** How often the workspaces that ended tickets kept are checked again. */
@@ -236,7 +238,7 @@ export interface ExecutorHost {
   /** The model routes and GitHub tokens whose latest call failed a shared limit, which keep the tickets that need them waiting. */
   readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel'>
   /** The meter keys of tickets with a token budget (`executor.tokenBudget`): their launch keys them, and their end ends them. */
-  readonly meters: Pick<TicketMeters, 'key' | 'end'>
+  readonly meters: Pick<TicketMeters, 'key' | 'read' | 'end'>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -626,6 +628,27 @@ export class DshExecutor implements Executor {
     if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(FINISH_TIMEOUT_MS)]), { env, label: `the finish command for ${ticket.execution.directory}`, timeoutMs: FINISH_TIMEOUT_MS })
+  }
+  /**
+   * Writes a live metered ticket's spend so far, which its worker asks for: the gateway reads it from the meter's ledger while
+   * the key stays, and the configured `executor.spend` command runs once with it in `DSH_SUPERAGENT_TOKEN_SPEND`, as the JSON
+   * the gateway read, with sh in the execution root and the ticket's execution environment variables, as the finish command
+   * runs, for at most `SPEND_TIMEOUT_MS`. Returns the spend.
+   * @throws Error when no spend command is set, the ticket has no meter key or ended, or the gateway could not read the spend
+   * or did not within `METER_TIMEOUT_MS`; CliError with the command's output when it fails.
+   */
+  async writeSpend(ticketId: string, signal: AbortSignal): Promise<TicketUsage> {
+    const command = this.host.store.settings().executor.spend.trim()
+    if (!command) throw new Error('No spend command is set, so nothing writes the spend')
+    const spend = await this.host.meters.read(ticketId, AbortSignal.any([signal, this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
+      .catch(meterTimeout('No gateway read the ticket\'s spend'))
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket?.execution || !liveTicket(ticket)) throw new Error('Ticket ended; its finish command writes its spend')
+    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
+      DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(spend) }
+    await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([signal, this.host.lifetime,
+      AbortSignal.timeout(SPEND_TIMEOUT_MS)]), { env, label: `the spend command for ${ticket.execution.directory}`, timeoutMs: SPEND_TIMEOUT_MS })
+    return spend
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.

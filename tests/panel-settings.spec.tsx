@@ -50,6 +50,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLTextAreaElement>(zh.finishCommand), 'sh finish.sh')
   await type(field<HTMLInputElement>(zh.tokenBudget), 'budget.json')
+  await type(field<HTMLTextAreaElement>(zh.spendCommand), 'sh spend.sh')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
   const [workerProvider, workerModel, effort] = all('.dt-model input') as [HTMLInputElement, HTMLInputElement, HTMLInputElement]
   await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
@@ -59,7 +60,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
-      model: 'worker-model', reasoningEffort: 'high' }, prepareRetries: 20, finish: 'sh finish.sh', tokenBudget: 'budget.json', silenceMinutes: 60 })
+      model: 'worker-model', reasoningEffort: 'high' }, prepareRetries: 20, finish: 'sh finish.sh', tokenBudget: 'budget.json', spend: 'sh spend.sh',
+    silenceMinutes: 60 })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual([remote('settings/eval'),
     remote('settings/executor')])
 })

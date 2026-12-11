@@ -128,7 +128,8 @@ def usage_of(event, seen):
 
 
 def ticket_usage(state_dir, ticket):
-    """Return the read-only spend summary for one Ticket."""
+    """Return the read-only spend summary for one Ticket, with the UTC time of the read (asOf), so a record that copies
+    the spend shows how current it is."""
     state_dir = Path(state_dir)
     entry = read_json(state_dir / "tickets.json", {}).get(ticket)
     total = Ledger(state_dir / "usage.jsonl").total(ticket)
@@ -137,6 +138,7 @@ def ticket_usage(state_dir, ticket):
         "state": "unknown" if entry is None else "revoked" if entry.get("revoked") else "active",
         **total,
         "limit": None if entry is None else entry.get("limit"),
+        "asOf": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
 

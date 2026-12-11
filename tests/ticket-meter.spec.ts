@@ -10,7 +10,8 @@ import { meterTimeout, transient } from '../src/executor/dsh.ts'
 const TICKET = 'a'.repeat(32), OTHER = 'b'.repeat(32)
 const ROUTE = { provider: 'claude-proxy', model: 'claude-opus-5-5', reasoningEffort: 'high' }
 const LIMIT = { inputTokens: 40_000_000, outputTokens: 2_000_000 }
-const usage = (ticket: string): TicketUsage => ({ ticket, state: 'revoked', inputTokens: 1234, outputTokens: 56, requests: 3, limit: LIMIT })
+const usage = (ticket: string, state: TicketUsage['state'] = 'revoked'): TicketUsage => ({ ticket, state, inputTokens: 1234, outputTokens: 56,
+  requests: 3, limit: LIMIT, asOf: '2026-12-11T05:07:09Z' })
 let directory: string
 let store: Store
 let meters: TicketMeters
@@ -84,6 +85,36 @@ it('names a key the gateway did not give in time, which the launch tries again, 
   stopped.abort(new Error('dsh-superagent is stopping'))
   await expect(meters.key(OTHER, LIMIT, ROUTE, stopped.signal).catch(meterTimeout('No gateway gave the ticket a meter key')))
     .rejects.toThrow(/^dsh-superagent is stopping$/)
+})
+
+it('reads a keyed Ticket\'s spend so far without ending its key, and refuses a Ticket with no key', async () => {
+  await expect(meters.read(TICKET, signal())).rejects.toThrow('This ticket has no meter key: only a ticket with a token budget has one')
+  const keyed = meters.key(TICKET, LIMIT, ROUTE, signal())
+  await expect(meters.read(TICKET, signal())).rejects.toThrow('This ticket has no meter key')
+  meters.answer(TICKET, { provider: ticketProviderId(TICKET) })
+  await keyed
+  // The gateway reads the spend while the key stays: the Ticket keeps its route, and asks for nothing more once answered.
+  const read = meters.read(TICKET, signal())
+  expect(meters.wants()).toEqual([{ ticket: TICKET, want: 'usage' }])
+  expect(meters.answer(TICKET, { usage: usage(OTHER, 'active') })).toBe(false)
+  expect(meters.answer(TICKET, { usage: usage(TICKET, 'active') })).toBe(true)
+  await expect(read).resolves.toEqual(usage(TICKET, 'active'))
+  expect(meters.wants()).toEqual([])
+  expect(meters.route(TICKET, ROUTE)).toEqual({ ...ROUTE, provider: ticketProviderId(TICKET) })
+  // A read the gateway could not make fails with its reason and leaves the key as it was.
+  const failed = meters.read(TICKET, signal())
+  meters.answer(TICKET, { error: 'Self-service onboarding timed out' })
+  await expect(failed).rejects.toThrow('The gateway could not read the ticket\'s spend: Self-service onboarding timed out')
+  expect(meters.wants()).toEqual([])
+  expect(meters.route(TICKET, ROUTE)).toEqual({ ...ROUTE, provider: ticketProviderId(TICKET) })
+  // An end overtakes a read: both get the spend the gateway read after revoking the key.
+  const overtaken = meters.read(TICKET, signal())
+  const ended = meters.end(TICKET, signal())
+  expect(meters.wants()).toEqual([{ ticket: TICKET, want: 'end' }])
+  meters.answer(TICKET, { usage: usage(TICKET) })
+  await expect(overtaken).resolves.toEqual(usage(TICKET))
+  await expect(ended).resolves.toEqual(usage(TICKET))
+  expect(meters.wants()).toEqual([])
 })
 
 it('ends a key with the spend the gateway read, keeps asking after a failure, and ends nothing for a Ticket with no key', async () => {
