@@ -11,6 +11,7 @@ import { Fleet, FleetControlError, redactSensitive, type FleetNativeTarget } fro
 import {
   mergeSessionLists,
   mergeSessionSearches,
+  deploymentSession,
   nativeEventId,
   nativeSessionId,
   nativeWorkspaceId,
@@ -1674,7 +1675,8 @@ function repositoryHttp(
         'sec-fetch-site': 'same-origin',
         ...local,
       }
-      if (request.method !== 'POST') {
+      if (request.method !== 'POST'
+        || request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
         await proxyHttp(request, response, target, headers)
         return
       }
@@ -1718,9 +1720,38 @@ function controlHttp(ctx: Context, stateDir: string, state: NativeControllerStat
     const source = new URL(request.url ?? '/', 'http://dsh.internal')
     const json = request.method === 'POST'
       && request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() === 'application/json'
-    // Non-RPC API traffic (settings, files, attachments) names no Session, so it is the Desktop profile's own.
     if (!json) {
-      await next()
+      // A file upload names its Session in the `sessionId` query parameter; other non-RPC traffic is the Desktop profile's own.
+      const scoped = deploymentSession(source.searchParams.get('sessionId') ?? '')
+      if (scoped === undefined) {
+        await next()
+        return
+      }
+      let target: FleetNativeTarget | undefined
+      try {
+        const local = localTarget(ctx, stateDir)
+        target = scoped.deployment === local.id ? local
+          : (await fleet.nativeTargets()).find(item => item.id === scoped.deployment)
+      } catch (error) {
+        unavailable(response, error)
+        return
+      }
+      if (target === undefined) {
+        response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+        response.end(`Request names an unknown deployment: ${scoped.deployment}`)
+        return
+      }
+      const proxied = nativePeerApiUrl(target, source.pathname)
+      proxied.search = source.search
+      proxied.searchParams.set('sessionId', scoped.id)
+      try {
+        await proxyHttp(request, response, proxied, nativeHeaders(target))
+      } catch (error) {
+        if (!response.headersSent) response.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' })
+        if (!response.writableEnded) {
+          response.end(redactSensitive(`${peerLabel(target)} is unavailable: ${error instanceof Error ? error.message : String(error)}`))
+        }
+      }
       return
     }
 
