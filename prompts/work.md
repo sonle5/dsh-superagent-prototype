@@ -48,5 +48,5 @@ When the work ends with nothing for a human to do (not reproduced, not a defect,
 Close the ticket's issue once you verified all its criteria hold on the latest base, with `gh issue close <n> -r completed -c <commit, evidence>`, then report dropped; never one waiting on a person.
 Call orchestrator_report with progress, ready, blocked, failed or dropped; include changes, tests actually run, risks, and the actual ticket PR number when available.
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
-A new PR must belong to this ticket branch and the deployment's GitHub account; adopted work uses the original source PR.
+Every PR you open, a prerequisite or split-off one too, comes from the deployment's GitHub account on a branch whose last path segment is `$DSH_SUPERAGENT_NAME`, and you report each with orchestrator_report pr_number; a PR from any other branch is untracked, so its reviews, CI results and merge never reach this ticket. Adopted work uses the original source PR.
 ready means reviewed implementation with relevant checks passed.
