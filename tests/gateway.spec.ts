@@ -70,10 +70,11 @@ function gatewayFetch(member = true, login = 'member', agents: Record<string, Ag
   })
 }
 
-async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0, tokenRefreshMs = 0) {
+async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gatewayFetch>, proxySyncMs = 0, tokenRefreshMs = 0, meterSyncMs = 0) {
   let handler: ((request: IncomingMessage, response: ServerResponse) => Promise<void>) | undefined
   const upgrades = new Map<string, UpgradeHandler>()
-  registerGateway({
+  // Its timers, such as the meter sync's, stop with the test.
+  cleanup.push(registerGateway({
     webServer: {
       protocol: 'http:' as const,
       register: (route: { handler: typeof handler }) => { handler = route.handler; return () => { handler = undefined } },
@@ -87,7 +88,7 @@ async function serveGateway(stateDir: string, fetcher: ReturnType<typeof gateway
       },
     },
     logger: { info: () => undefined, warn: () => undefined },
-  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs)
+  } as never, stateDir, fetcher as never, proxySyncMs, tokenRefreshMs, meterSyncMs))
   const { server, url } = await listen((request, response) => {
     if (handler === undefined) throw new Error('Gateway route is not installed')
     void handler(request, response)
@@ -204,6 +205,25 @@ elif request['operation'] == 'model-proxy':
         print(json.dumps({'id': request['id'], 'revoked': True}))
     elif action == 'deployment-key-prune':
         print(json.dumps({'id': request['id'], 'pruned': True}))
+    elif action == 'meter-ensure':
+        open(${JSON.stringify(join(state, 'meter-ready'))}, 'w').close()
+        print(json.dumps({'unit': 'dsh-member-meter.service', 'state': 'active'}))
+    elif action == 'ticket-key-create':
+        import os
+        if not os.path.exists(${JSON.stringify(join(state, 'meter-ready'))}):
+            print('Ticket meter is not set up; run meter-ensure first', file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({'ticket': request['ticket'], 'value': 'dsh-t-' + request['ticket'] + '-private-meter-key-000000',
+                          'limit': request['limit'], 'ticketBaseURL': 'http://127.0.0.1:8411/v1'}))
+    elif action == 'ticket-key-revoke':
+        open(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'], 'w').close()
+        print(json.dumps({'ticket': request['ticket'], 'revoked': True}))
+    elif action == 'ticket-usage':
+        import os
+        revoked = os.path.exists(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'])
+        print(json.dumps({'ticket': request['ticket'], 'state': 'revoked' if revoked else 'active',
+                          'inputTokens': 1234 if revoked else 1001, 'outputTokens': 56 if revoked else 44, 'requests': 3 if revoked else 2,
+                          'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
     else:
         print(json.dumps({'status': 'accepted'}))
 elif request['operation'] == 'cluster':
@@ -472,6 +492,121 @@ it('adds connected proxy upstreams to a person\'s deployments on its own timer w
   expect(providers.claude).toMatchObject({ baseURL: 'http://127.0.0.1:8317/v1' })
   const requests = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
   expect(requests).toContainEqual(expect.objectContaining({ action: 'deployment-key-create', login: 'member', id: 'widgets' }))
+})
+
+it('keys a deployment\'s metered Ticket with its budget through the root helper and a meter profile, and ends it with its spend', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-meter-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const deploymentState = join(state, 'widgets-state')
+  const token = nativeToken(deploymentState)!
+  const metered = 'a1'.repeat(16), direct = 'b2'.repeat(16)
+  const limit = { inputTokens: 40_000_000, outputTokens: 2_000_001 }
+  const proxied = { displayName: 'Claude', api: 'anthropic-messages', baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_KEY',
+    models: [{ id: 'claude-opus-5-5' }] }
+  const providers: Record<string, unknown> = { 'claude-proxy': structuredClone(proxied),
+    'one-nexus': { displayName: 'One Nexus', baseURL: 'https://onenexus.example/v1', apiKeyEnv: 'ONENEXUS_API_KEY' } }
+  const credentials: Record<string, string> = {}
+  let revision = 1
+  // What the deployment's Tickets want, and the gateway's answer for each, as `GET meter` and `PUT meter/:ticket` serve them.
+  let wants: Record<string, unknown>[] = []
+  const answers: { ticket: string; answer: Record<string, unknown> }[] = []
+  const target = await listen((request, response) => {
+    let raw = ''
+    request.on('data', chunk => { raw += String(chunk) })
+    request.on('end', () => {
+      const reply = (status: number, body: unknown) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+      if (request.headers['x-dsh-superagent-native'] !== token) { reply(401, {}); return }
+      const meter = /^\/orchestrator\/api\/meter(?:\/([0-9a-f]{32}))?$/.exec(request.url ?? '')
+      if (meter && request.method === 'GET' && !meter[1]) { reply(200, { tickets: wants }); return }
+      if (meter && request.method === 'PUT' && meter[1]) {
+        answers.push({ ticket: meter[1], answer: JSON.parse(raw) as Record<string, unknown> })
+        wants = wants.filter(want => want.ticket !== meter[1])
+        reply(200, { accepted: true })
+        return
+      }
+      const envelope = JSON.parse(raw) as { rpcId: string; method: string; payload: { args: Record<string, unknown> } }
+      const args = envelope.payload.args
+      const value = (() => {
+        switch (envelope.method) {
+          case 'settings/describe':
+            return { writable: true, namespaces: [{ ns: 'llm-pi-ai', value: { providers }, user: { providers }, revision }] }
+          case 'settings/mutate':
+            expect(args.expectedRevision).toBe(revision)
+            for (const op of args.ops as { op: string; path: string[]; value?: unknown }[]) {
+              if (op.op === 'set') providers[op.path[1]!] = op.value
+              else delete providers[op.path[1]!]
+            }
+            return { revision: ++revision }
+          case 'credentials/set':
+            credentials[args.ref as string] = args.value as string
+            return {}
+          case 'credentials/unset':
+            delete credentials[args.ref as string]
+            return {}
+          default:
+            throw new Error(`Unexpected RPC ${envelope.method}`)
+        }
+      })()
+      reply(200, { type: 'server-response', rpcId: envelope.rpcId, result: { ok: true, value } })
+    })
+  })
+  const helper = onboardingHelper(state, target.url)
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, organization: 'example-org', githubClientId: 'a'.repeat(20),
+    onboarding: {
+      command: [helper], gatewayUser: 'gateway-user', gatewayGroup: 'gateway-group',
+      checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+      modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
+    },
+    people: [{ login: 'member', deployments: [{ id: 'widgets', profile: 'superagent-widgets', repository: 'example-org/widgets',
+      url: `${target.url}/`, stateDir: deploymentState, workspace: '/srv/work/widgets' }] }],
+  }))
+  const meterRequests = () => readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(request => request.operation === 'model-proxy' && request.action !== 'status')
+  await serveGateway(state, gatewayFetch(), 0, 0, 20)
+  // A Ticket with no token limit (sonle5/nexus-compiler#482, ruling 6) asks with null sides, which the gateway passes on as they are.
+  const unlimited = { inputTokens: null, outputTokens: null }
+  wants = [{ ticket: metered, want: 'key', limit, provider: 'claude-proxy' },
+    { ticket: direct, want: 'key', limit: unlimited, provider: 'one-nexus' }]
+  await vi.waitFor(() => { expect(answers).toHaveLength(2) }, { timeout: 10_000 })
+
+  // The key has the budget as its limits; the person's meter is set up on the first key.
+  expect(meterRequests().map(({ action, ticket, limit }) => ({ action, ticket, limit }))).toEqual([
+    { action: 'ticket-key-create', ticket: metered, limit }, { action: 'meter-ensure' },
+    { action: 'ticket-key-create', ticket: metered, limit },
+    { action: 'ticket-key-create', ticket: direct, limit: unlimited }, { action: 'ticket-key-revoke', ticket: direct }])
+  expect(meterRequests().every(request => request.login === 'member')).toBe(true)
+  // The Ticket's profile copies the Executor's proxied one and calls the meter with the Ticket's key, which reaches the
+  // deployment only as a credential.
+  const ref = `DSH_TICKET_KEY_${metered.toUpperCase()}`
+  expect(answers[0]).toEqual({ ticket: metered, answer: { provider: `dsh-ticket-${metered}` } })
+  expect(providers[`dsh-ticket-${metered}`]).toEqual({ ...proxied, displayName: 'Claude · Ticket a1a1a1a1', baseURL: 'http://127.0.0.1:8411/v1',
+    apiKeyEnv: ref })
+  expect(credentials).toEqual({ [ref]: `dsh-t-${metered}-private-meter-key-000000` })
+  // A provider that calls its upstream directly cannot be metered: its key is revoked again and the Ticket hears why.
+  expect(answers[1]).toEqual({ ticket: direct, answer: { error: 'Provider one-nexus does not call the model proxy, the only upstream of the Ticket meter' } })
+  expect(providers).not.toHaveProperty(`dsh-ticket-${direct}`)
+
+  // The spend so far is read while the key stays: nothing is revoked, and the Ticket keeps its profile.
+  wants = [{ ticket: metered, want: 'usage' }]
+  await vi.waitFor(() => { expect(answers).toHaveLength(3) }, { timeout: 10_000 })
+  expect(meterRequests().slice(5).map(({ action, ticket }) => ({ action, ticket }))).toEqual([{ action: 'ticket-usage', ticket: metered }])
+  expect(answers[2]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'active', inputTokens: 1001, outputTokens: 44,
+    requests: 2, limit, asOf: '2026-12-11T05:07:09Z' } } })
+  expect(providers).toHaveProperty(`dsh-ticket-${metered}`)
+
+  wants = [{ ticket: metered, want: 'end' }]
+  await vi.waitFor(() => { expect(answers).toHaveLength(4) }, { timeout: 10_000 })
+  // The key is revoked before its spend is read, so the spend cannot grow after the read.
+  expect(meterRequests().slice(6).map(({ action, ticket }) => ({ action, ticket }))).toEqual([
+    { action: 'ticket-key-revoke', ticket: metered }, { action: 'ticket-usage', ticket: metered }])
+  expect(answers[3]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'revoked', inputTokens: 1234, outputTokens: 56,
+    requests: 3, limit, asOf: '2026-12-11T05:07:09Z' } } })
+  expect(providers).not.toHaveProperty(`dsh-ticket-${metered}`)
+  expect(credentials).toEqual({})
+  expect(JSON.stringify(answers)).not.toContain('private-meter-key')
+  expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('private-meter-key')
 })
 
 it('onboards a person and deployment without exposing another person’s registry', async () => {

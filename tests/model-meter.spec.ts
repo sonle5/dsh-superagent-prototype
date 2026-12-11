@@ -3,10 +3,12 @@ import { mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { budgetSpent } from '../src/executor/dsh.ts'
 
 const meter = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-model-meter')
 const onboard = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
 const ticket = 'a'.repeat(32)
+const ISO_SECOND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
 
 // A fake CLIProxyAPI that answers chat completions with fixed usage, as JSON or as an OpenAI SSE stream, and records
 // each request so the test can see what the meter forwarded.
@@ -72,7 +74,7 @@ def call(server, key, body, path="/v1/chat/completions"):
     return {"status": response.status, "text": text}
 `
 
-function prepare(limit: { inputTokens: number; outputTokens: number }, revoked = false): string {
+function prepare(limit: unknown, revoked = false): string {
   const state = mkdtempSync(join(tmpdir(), 'dsh-model-meter-'))
   execFileSync('python3', ['-c', [
     'import hashlib, json, sys',
@@ -104,6 +106,32 @@ print(json.dumps({"calls": calls, "auth": [item["auth"] for item in seen]}))
   } })
   // The refused call never reached the provider, and the Ticket key itself was never forwarded.
   expect(result.auth).toEqual(Array(3).fill('Bearer upstream-secret'))
+  // The Executor ends the Ticket on this refusal, as the model client reports it, and not on a provider's own quota error.
+  expect(budgetSpent(new Error(`403 ${result.calls[3]!.text}`))).toBe(true)
+  expect(budgetSpent(new Error('429 {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}')))
+    .toBe(false)
+})
+
+it('passes and records every call of a key with no limit, enforces a side that has one, and refuses any other limit', { timeout: 30_000 }, () => {
+  // sonle5/nexus-compiler#482, ruling 6: an issue may set no token limit, and its Ticket is still metered.
+  const calls = (state: string, count: number) => python(state, `
+server = start()
+print(json.dumps([call(server, "ticket-key", {"model": "m", "messages": []}) for _ in range(${count})]))
+`) as { status: number; text: string }[]
+  const unlimited = prepare({ inputTokens: null, outputTokens: null })
+  expect(calls(unlimited, 5).map(item => item.status)).toEqual([200, 200, 200, 200, 200])
+  expect(JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', unlimited, '--ticket', ticket], { encoding: 'utf8' })))
+    .toMatchObject({ state: 'active', inputTokens: 200, outputTokens: 50, requests: 5, limit: { inputTokens: null, outputTokens: null } })
+  // A side with a limit is still enforced. The refusal names the other side as having none, and the Executor ends the Ticket on it.
+  const input = calls(prepare({ inputTokens: 100, outputTokens: null }), 4)
+  expect(input.map(item => item.status)).toEqual([200, 200, 200, 403])
+  expect((JSON.parse(input[3]!.text) as { error: { message: string } }).error.message).toBe('Ticket token limit spent: input 120/100, '
+    + 'output 30/no limit tokens. The model proxy refuses further model calls for this Ticket.')
+  expect(budgetSpent(new Error(`403 ${input[3]!.text}`))).toBe(true)
+  // A limit that is not a whole number or null on each side refuses every call.
+  for (const limit of [null, {}, { inputTokens: null }, { inputTokens: '100', outputTokens: null }, { inputTokens: true, outputTokens: null }]) {
+    expect(calls(prepare(limit), 1).map(item => item.status)).toEqual([403])
+  }
 })
 
 it('asks a stream for usage and records it from the final chunk', () => {
@@ -161,10 +189,16 @@ print(json.dumps({"refused": call(server, "ticket-key", {"model": "m", "messages
 `)
   expect(after).toEqual({ refused: 403, upstream: 0 })
 
+  const readFrom = Math.floor(Date.now() / 1000) * 1000
   const usage = JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', state, '--ticket', ticket],
-    { encoding: 'utf8' }))
+    { encoding: 'utf8' })) as { asOf: string }
+  const readTo = Date.now()
+  // asOf is the read's own time, to the second, in UTC, so a record that copies the spend shows how current it is.
+  expect(usage.asOf).toMatch(ISO_SECOND)
+  expect(Date.parse(usage.asOf)).toBeGreaterThanOrEqual(readFrom)
+  expect(Date.parse(usage.asOf)).toBeLessThanOrEqual(readTo)
   expect(usage).toEqual({ ticket, state: 'active', inputTokens: 80, outputTokens: 20, requests: 2,
-    limit: { inputTokens: 50, outputTokens: 1000 } })
+    limit: { inputTokens: 50, outputTokens: 1000 }, asOf: usage.asOf })
 })
 
 it('refuses unknown and revoked keys without forwarding', () => {
@@ -180,10 +214,10 @@ print(json.dumps({"revoked": call(server, "ticket-key", {})["status"],
   expect(usage).toMatchObject({ state: 'revoked', inputTokens: 0, limit: { inputTokens: 1000 } })
 })
 
-it('mints a Ticket key with a limit, revokes it, and keeps the limit for the reader', () => {
+it('mints a Ticket key with a limit, revokes it, keeps the limit for the reader, and re-keys a resumed Ticket', () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'dsh-model-meter-helper-'))
   const result = JSON.parse(execFileSync('python3', ['-c', [
-    'import json, runpy, sys',
+    'import hashlib, json, runpy, sys',
     'from pathlib import Path',
     'module = runpy.run_path(sys.argv[1])',
     'for name in ("ticket_key_create", "ticket_key_revoke", "update_tickets"):',
@@ -204,29 +238,41 @@ it('mints a Ticket key with a limit, revokes it, and keeps the limit for the rea
     '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'except module["OnboardingError"] as error:',
     '    unset = str(error)',
-    '(state / "meter.json").write_text("{}")',
+    '(state / "meter.json").write_text(json.dumps({"port": 8411}))',
     'created = module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'stored = json.loads((state / "tickets.json").read_text())[sys.argv[3]]',
     'try:',
     '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'except module["OnboardingError"] as error:',
     '    twice = str(error)',
+    '(state / "usage.jsonl").write_text(json.dumps({"ticket": sys.argv[3], "inputTokens": 3, "outputTokens": 1}) + "\\n")',
     'revoked = module["ticket_key_revoke"](request, False)',
     'usage = module["ticket_usage"](request, False)',
+    'again = module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
+    'rekeyed = json.loads((state / "tickets.json").read_text())[sys.argv[3]]',
     'print(json.dumps({"unset": unset, "prefix": created["value"].startswith("dsh-t-" + sys.argv[3] + "-"),',
-    '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "twice": twice,',
-    '    "revoked": revoked, "usage": usage, "reader": commands[0][4:7]}))',
+    '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "baseURL": created["ticketBaseURL"],',
+    '    "twice": twice, "revoked": revoked, "usage": usage, "reader": commands[0][4:7],',
+    '    "again": again["value"] != created["value"] and "revoked" not in rekeyed',
+    '        and rekeyed["keyHash"] == hashlib.sha256(again["value"].encode()).hexdigest(),',
+    '    "resumed": module["ticket_usage"](request, False)}))',
   ].join('\n'), onboard, baseDir, ticket, meter], { encoding: 'utf8' }))
 
   expect(result).toEqual({
     unset: 'Ticket meter is not set up; run meter-ensure first',
     prefix: true, plain: false, limit: { inputTokens: 5, outputTokens: 6 },
+    // The gateway points the Ticket's provider here; the port is the one meter-ensure gave the meter.
+    baseURL: 'http://127.0.0.1:8411/v1',
     twice: 'Ticket already has a key',
     revoked: { ticket, revoked: true },
-    usage: { ticket, state: 'revoked', inputTokens: 0, outputTokens: 0, requests: 0,
-      limit: { inputTokens: 5, outputTokens: 6 } },
+    usage: { ticket, state: 'revoked', inputTokens: 3, outputTokens: 1, requests: 1,
+      limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
     // The root helper never loads the checkout's meter; the models user runs it in an isolated interpreter.
     reader: ['/usr/bin/python3', '-I', '/opt/dsh-superagent/scripts/dsh-superagent-model-meter'],
+    // A resumed Ticket gets a new key in place of the revoked one, and its earlier spend still counts against the limit.
+    again: true,
+    resumed: { ticket, state: 'active', inputTokens: 3, outputTokens: 1, requests: 1,
+      limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
   })
 })
 
@@ -269,6 +315,11 @@ it('plans the meter unit and validates Ticket requests in dry runs', () => {
   expect(JSON.parse(dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 1, outputTokens: 2 } })))
     .toEqual({ ticket, value: 'dsh-t-dry-run', limit: { inputTokens: 1, outputTokens: 2 } })
   expect(() => dry({ action: 'ticket-key-create', ticket, limit: { inputTokens: 0, outputTokens: 2 } }))
-    .toThrow(/limit.inputTokens must be a positive integer/)
+    .toThrow(/limit.inputTokens must be a positive integer or null/)
+  // A side may have no limit (sonle5/nexus-compiler#482, ruling 6); a side left out is refused.
+  for (const limit of [{ inputTokens: null, outputTokens: null }, { inputTokens: 1, outputTokens: null }]) {
+    expect(JSON.parse(dry({ action: 'ticket-key-create', ticket, limit }))).toEqual({ ticket, value: 'dsh-t-dry-run', limit })
+  }
+  expect(() => dry({ action: 'ticket-key-create', ticket, limit: { outputTokens: 2 } })).toThrow(/limit.inputTokens must be a positive integer or null/)
   expect(() => dry({ action: 'ticket-usage', ticket: '../x' })).toThrow(/invalid ticket/)
 })

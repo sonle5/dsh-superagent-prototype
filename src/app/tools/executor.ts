@@ -1,4 +1,4 @@
-/** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
+/** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, reporting status, and writing the token spend so far. */
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
@@ -8,12 +8,15 @@ import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
+import type { DshExecutor } from '../../executor/dsh.ts'
 import { AcknowledgementSchema, REPLY_LANGUAGE, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
+  /** Writes a metered ticket's spend so far through the deployment's spend command. */
+  readonly executor: Pick<DshExecutor, 'writeSpend'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
@@ -102,6 +105,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
+    }),
+    tool({
+      name: 'orchestrator_token_spend',
+      description: 'Write this ticket\'s token spend so far, as the model proxy metered it, where its record reads it, and return it; only when your instructions say.',
+      schema: z.object({}).strict(),
+      execute: async (_args, signal) => ({ written: true, spend: await host.executor.writeSpend(ticketId, signal) }),
     }),
   ]
 }

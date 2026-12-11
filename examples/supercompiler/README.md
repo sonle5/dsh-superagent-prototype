@@ -6,12 +6,13 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 
 | File | Settings block |
 | --- | --- |
-| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh` and `finish` from `finish.sh`, below) |
+| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh` and `spend` from `spend.sh`, below) |
 | [source-github.json](source-github.json) | `source:github` |
 | [policy.json](policy.json) | `policy` |
 | [prompts.json](prompts.json) | prompts: the default team sections with the compiler text appended, and the `compiler-bench` skill |
-| [prepare.sh](prepare.sh) | the Ticket prepare command, at most 4,000 characters |
+| [prepare.sh](prepare.sh) | the Ticket prepare command, at most 6,000 characters |
 | [finish.sh](finish.sh) | the Ticket finish command, at most 4,000 characters |
+| [spend.sh](spend.sh) | the Ticket spend command, at most 4,000 characters |
 | [skill-compiler-bench.md](skill-compiler-bench.md) | the source of `skills["compiler-bench"]` in `prompts.json` |
 
 The default rules are replaced by the single `agentic-compiler` rule. Every inferred admission cell is `ignore`, so only an explicit assignment, mention or request from an allow-listed person (`sonle5`) starts work. `assignments` is on, which needs `notifications`. A fine-grained PAT cannot read notifications, so the agent CLI needs a classic token or an OAuth login.
@@ -24,7 +25,7 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 - `### Traffic`: exactly two lines, `url: https://...` (a plain URL: letters, digits and `.-_~%+=,/` only) and `sha256: <64 lowercase hex>`; turn 0 fetches it and refuses on a sha256 mismatch;
 - `### GPUs`: a whole number above 0, the session's N (sonle5/nexus-compiler#507), written to the inputs as `gpus`; turn 0 books exactly that many;
 - `### GPU-hour budget`: a number above 0, passed to `compiler-bench zero --budget-gpu-hours`;
-- `### Token budget`: `input N / output M`, two whole numbers above 0, one for input and one for output tokens as the model proxy meters them (input counts cache reads). prepare writes it to the inputs as `budget_tokens` and to `.compiler-bench.json`, and the final record's S2 holds it as the token budget (sonle5/nexus-compiler#482). Nothing enforces it until the Ticket's model key is wired in (#482 Change 6);
+- `### Token budget` (optional): `input N / output M`, two whole numbers above 0, one for input and one for output tokens as the model proxy meters them (input counts cache reads). prepare writes it to the inputs as `budget_tokens` and to `.compiler-bench.json`, and the final record's S2 holds it as the token budget (sonle5/nexus-compiler#482). `executor.tokenBudget` names `.compiler-bench.json`, so the Ticket's worker and its subagents reach the model only through the Ticket meter, with a key whose limits are this pair (#482 Change 6). Once the spend reaches either, the meter refuses the next call and the Ticket ends. Empty means no limit (#482 ruling 6): prepare writes `budget_tokens: null`, and the Ticket's key has no limit, so the meter refuses none of its calls and still records each one;
 - `### Engine commit` (optional): a 40-hex commit on the fork that turn 0 builds; prepare fetches and verifies it. Empty means the fork's default-branch HEAD;
 - `### Lock` (optional): a built `lock.json` to reuse when the session root has none, passed to `compiler-bench zero --lock` (sonle5/nexus-compiler#525). Turn 0 refuses it, naming the field, unless every input it records is the session's; without it turn 0 runs the lock CPU pass itself.
 - `### Hardware`: the chip, lowercase, such as `mi350x` or `mi355x`: the paper's "hardware configuration";
@@ -38,11 +39,13 @@ prepare writes the checked fields to `<root>/inputs.json` in the pod (schema `ne
 
 ## The end of a session
 
-`finish.sh` is the executor's finish command (sonle5/nexus-compiler#482). It runs once the Ticket ended, before the Ticket directory is removed. It does nothing when `.compiler-bench.json` is missing, since prepare started no session, or when the pod has `<root>/session/final.json` and a comment on the issue names that path, as the agent's post does, since the record was posted. Otherwise it starts a waiter in a session of its own (Perl's `POSIX::setsid`, since macOS has no `setsid`), which checks the pod every minute and logs to `$XDG_STATE_HOME/supercompiler/<ticket name>.finish.log` (by default under `~/.local/state`):
+Immediately before its own final, the agent calls `orchestrator_token_spend`, on the skill's line before the final block (sonle5/nexus-compiler#482). The deployment reads the Ticket's spend so far from the model proxy, with the time of that read, and runs `spend.sh`, the executor's spend command, which writes it verbatim to `<root>/session/token_spend.json`. final reads that file once, at its start, and records its tokens as S2's, with the read's time as `tokens_as_of`. The record therefore misses what the agent spends after final starts: posting, `cb test`, marking the engine pull request ready.
+
+`finish.sh` is the executor's finish command (sonle5/nexus-compiler#482). It runs once the Ticket ended, before the Ticket directory is removed. It does nothing when `.compiler-bench.json` is missing, since prepare started no session. When the pod has `<root>/session/final.json` and a comment on the issue names that path, as the agent's post does, the record was posted, and it only posts the Ticket's whole spend in one comment, when the deployment passed it. Otherwise it starts a waiter in a session of its own (Perl's `POSIX::setsid`, since macOS has no `setsid`), which checks the pod every minute and logs to `$XDG_STATE_HOME/supercompiler/<ticket name>.finish.log` (by default under `~/.local/state`):
 
 - while `<root>/pid` is a running `compiler-bench`, turn 0 or the agent's final, it waits;
 - once `session/final.json` exists, it posts the record on the issue, at most its first 60,000 characters, unless a comment names its path by then;
-- when nothing runs and there is no record, it starts `compiler-bench final --root <root> --ended "<reason>"` detached in the pod, as the agent does, with its pid in `<root>/pid` and its output in `<root>/final.log`; when that final ends without a record, it posts final.log's last 40 lines instead.
+- when nothing runs and there is no record, it starts `compiler-bench final --root <root> --ended "<reason>"` detached in the pod, as the agent does, with its pid in `<root>/pid` and its output in `<root>/final.log`; when that final ends without a record, it posts final.log's last 40 lines instead. Before that final it writes the Ticket meter's spend to `<root>/session/token_spend.json`, over any the agent's call wrote, which final reads once, at its start, as the session's token spend. The deployment revoked the Ticket's key and read the spend when the Ticket ended, and passes it as `DSH_SUPERAGENT_TOKEN_SPEND`. With no spend, such as for a Ticket the meter never keyed, final reads the spend the agent's call wrote, with its time, or records the spend as not recorded when there is none.
 
 A comment that names the path counts as the record posted, whoever wrote it. A failed read of the comments counts as not posted, so the record may be posted twice, but never stays unposted for that reason. The waiter posts as the agent account and gives up after 3 days. It passes no `--previous` or `--hand-fix`. If the deployment's service restarts while it waits and stops it, the record stays in the pod, unposted, for a person to post.
 
@@ -82,7 +85,7 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    api=http://127.0.0.1:$port/orchestrator/api
    h=(-H 'x-orchestrator-request: 1' -H "x-dsh-superagent-native: $(tr -d '\n' < $state/native-proxy-token)" -H 'content-type: application/json')
    put() { rev=$(curl -s "${h[@]}" $api/settings | jq "$2"); jq -c --argjson rev "$rev" '{value: ., revision: $rev}' "$3" | curl -s -X PUT "${h[@]}" "$api/settings/$1" -d @-; }
-   jq --rawfile prepare prepare.sh --rawfile finish finish.sh '.prepare = $prepare | .finish = $finish' executor.json > /tmp/executor.json
+   jq --rawfile prepare prepare.sh --rawfile finish finish.sh --rawfile spend spend.sh '.prepare = $prepare | .finish = $finish | .spend = $spend' executor.json > /tmp/executor.json
    put executor '.blocks.executor.revision' /tmp/executor.json
    put policy '.blocks.policy.revision' policy.json
    jq --arg cli "<agent CLI>" '.config.cli = $cli' source-github.json > /tmp/source.json
@@ -91,6 +94,6 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    jq -c --argjson base "$base" '{config: ., baseRevision: $base}' prompts.json | curl -s -X PUT "${h[@]}" $api/prompts -d @-
    ```
 
-   Saving the source runs the push check for the agent CLI on `sonle5/sglang`, which fails until the agent account's invitation is accepted. Set `executor.model` to the deployment's provider and model; the file copies the `sglang` deployment's.
+   Saving the source runs the push check for the agent CLI on `sonle5/sglang`, which fails until the agent account's invitation is accepted. Set `executor.model` to the deployment's provider and model; the file copies the `sglang` deployment's. That provider must call the person's model proxy: the Ticket meter forwards only to that proxy, and the gateway refuses to key a Ticket for any other provider. The gateway sets the meter up for the first Ticket it keys.
 
 5. **user**: Run a first session. Open an agentic compiler issue with a tiny GPU-hour budget and assign it to the agent account. Watch turn 0, one submit and `final` arrive on the issue, then review and merge the resulting pull requests yourself.

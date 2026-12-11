@@ -12,10 +12,13 @@ const dir = join(import.meta.dirname, '../examples/supercompiler')
 const json = (name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'))
 const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
+const spend = readFileSync(join(dir, 'spend.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare and finish commands in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish })
+it('parses every supercompiler settings block and fits the prepare, finish and spend commands in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend })
   expect(executor.blockedCommands).not.toContain('kubectl')
+  // Each Ticket's token budget is the pair prepare writes to its marker.
+  expect(executor.tokenBudget).toBe('.compiler-bench.json')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
   expect(policy.rules.map(rule => rule.id)).toEqual(['agentic-compiler'])
   const source = json('source-github.json') as { config: unknown }
@@ -254,6 +257,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
   for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'If turn 0 itself is killed (out of memory, a pod restart), it writes neither', 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)', 'The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check', 'a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
+  // The spend final records is the proxy's, read through the deployment right before final starts (sonle5/nexus-compiler#482).
+  expect(skill).toMatch(/\n\nImmediately before final, with nothing in between, call `orchestrator_token_spend`: [^\n]*\n\n```sh\npod sh -c 'cd "\$1" && shift && \{ setsid nohup python3 -m nexus_compiler compiler-bench final "\$@"/)
+  expect(skill).toContain('the tokens used (its `S2.tokens`, as of `S2.tokens_as_of`)')
   // #127 L11 (sonle5/nexus-compiler#595, R17): engines are per (setup image, launch command) pair; a forward hot-reloads its pair's
   // fast engine or restarts to boot it; a setup turn boots one engine; a new launch boots beside its digest's engines.
   for (const rule of ['Each (setup image, launch command) pair has its own engines', 'a hot reload into the warm fast-tier engine of its pair', 'When the pair has none, the forward is a restart that boots it first', 'boots one engine, the launch at full depth', 'submits to the same pair take turns', 'how many pairs run at once', 'give each free slice a turn on another pair', 'rather than restarting them (sonle5/nexus-compiler#595)']) expect(skill).toContain(rule)
@@ -287,17 +293,27 @@ it('prepare fails clearly, before any worktree or pod command, when the budget i
   }
 })
 
-it('prepare records the Token budget pair and refuses a missing or malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
+it('prepare records the Token budget pair, or null for an empty one, and refuses a malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
   // sonle5/nexus-compiler#482: the model proxy meters input and output tokens apart, so the budget is one whole number for each.
   const run = runPrepare(issue('2.5', { 'Token budget': 'input 31337 / output 42' }))
   expect(run.status).toBe(0)
   expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
   expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
-  for (const budget of ['_No response_', 'input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
+  // An empty Token budget means no limit (#482, ruling 6): the session is still metered, with a key that has none. So does an
+  // issue with no Token budget field at all.
+  const omitted = issue('2.5').replace('### Token budget\n\ninput 40000000 / output 2000000\n\n', '')
+  expect(omitted).not.toContain('Token budget')
+  for (const body of [issue('2.5', { 'Token budget': '_No response_' }), issue('2.5', { 'Token budget': '' }), omitted]) {
+    const open = runPrepare(body)
+    expect(open.status).toBe(0)
+    expect(JSON.parse(open.inputs).budget_tokens).toBeNull()
+    expect(JSON.parse(open.marker).budget_tokens).toBeNull()
+  }
+  for (const budget of ['input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
     'input 40 / output 2 / total 42', '40 / 2', 'input -1 / output 2', 'input 4e7 / output 2e6', 'input 40 /output 2', 'input 4.5 / output 2']) {
     const refused = runPrepare(issue('2.5', { 'Token budget': budget }))
     expect(refused.status).toBe(1)
-    expect(refused.output).toContain('"Token budget" must be input N / output M')
+    expect(refused.output).toContain('"Token budget" must be input N / output M, or empty for no limit')
     expect(refused.log).not.toMatch(/^(git|kubectl) /m)
   }
   expect(runPrepare(issue('2.5', { 'Token budget': 'input 1 / output 2\ninput 3 / output 4' })).output).toContain('"Token budget" has too many lines')
@@ -345,18 +361,22 @@ it('prepare refuses an index entry whose context or namespace is not a plain nam
  * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
  * writes AGENT_RECORD, or with `agentFails` ends with an `error:` message in final.log and no record, `down` how many kubectl
  * calls fail first, `fails` makes the final finish.sh starts end with an `error:` message and no record, and `comments` the
- * bodies of the issue's comments so far. The waiter outlives the command, so `log`, `comment` and `waiter` read what it did
- * so far, unless `wait` makes the command wait for it.
+ * bodies of the issue's comments so far, `spend` the Ticket meter's spend the deployment passes, and `snapshot` a spend file
+ * the agent's spend command wrote before. The waiter outlives the
+ * command, so `log`, `comment`, `waiter` and `spendAtFinal`, the spend file the final finish.sh started found, read what it
+ * did so far, unless `wait` makes the command wait for it.
  */
 const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
 const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
-function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false } = {}) {
+function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false,
+  spend = undefined as string | undefined, snapshot = undefined as string | undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
   if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
     budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
+  if (snapshot !== undefined) writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
   if (busy && !agentFails) writeFileSync(join(root, 'agent'), '')
   if (agentFails) writeFileSync(join(pod, 'final.log'), 'error: the agent\'s final failed\n')
@@ -374,11 +394,13 @@ case $script in *"echo running"*)
   if [ -e "${join(root, 'agent')}" ]; then rm "${join(root, 'agent')}"; printf %s '${AGENT_RECORD}' >"${pod}/session/final.json"; fi;;
 esac
 sh -c "$script; wait" sh "${pod}" "$@"`)
-  // The final finish.sh starts, in the pod's session root: its record, or an error: line in final.log and no record.
-  stub('setsid', fails ? 'echo "error: the final suite failed"' : `printf %s '${RECORD}' >session/final.json`)
+  // The final finish.sh starts, in the pod's session root: its record, or an error: line in final.log and no record. It keeps
+  // the spend file it found at its start, which final reads once.
+  stub('setsid', `[ ! -e session/token_spend.json ] || cp session/token_spend.json "${join(root, 'spend-at-final')}"
+${fails ? 'echo "error: the final suite failed"' : `printf %s '${RECORD}' >session/final.json`}`)
   const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : ''
   const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1',
-    DSH_SUPERAGENT_GITHUB_NUMBER: '7', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' }
+    DSH_SUPERAGENT_GITHUB_NUMBER: '7', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang', ...spend === undefined ? {} : { DSH_SUPERAGENT_TOKEN_SPEND: spend } }
   let ran: { status: number; output: string }
   try {
     ran = { status: 0, output: execFileSync('sh', ['-c', wait ? `${finish}\nwait` : finish], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }) }
@@ -387,8 +409,65 @@ sh -c "$script; wait" sh "${pod}" "$@"`)
     ran = { status: failed.status, output: failed.stderr }
   }
   return { ...ran, pod, log: () => read(log), comment: () => read(join(root, 'comment')),
-    waiter: () => read(join(root, '.local', 'state', 'supercompiler', 'tune-1.finish.log')) }
+    waiter: () => read(join(root, '.local', 'state', 'supercompiler', 'tune-1.finish.log')), spendAtFinal: () => read(join(root, 'spend-at-final')) }
 }
+
+/** The Ticket meter's spend as the deployment reads it: so far, while the key stays, and in all, once the Ticket ended. */
+const SO_FAR = '{"ticket":"0123456789abcdef0123456789abcdef","state":"active","inputTokens":1001,"outputTokens":44,"requests":2,'
+  + '"limit":{"inputTokens":40000000,"outputTokens":2000001},"asOf":"2026-12-11T04:58:31Z"}'
+const TICKET_END = '{"ticket":"0123456789abcdef0123456789abcdef","state":"revoked","inputTokens":1234,"outputTokens":56,"requests":3,'
+  + '"limit":{"inputTokens":40000000,"outputTokens":2000001},"asOf":"2026-12-11T05:07:09Z"}'
+
+it('finish writes the Ticket meter\'s spend where final reads it before the final it runs starts, over the agent\'s, and none without one', { timeout: 30_000 }, async () => {
+  const run = runFinish({ spend: TICKET_END, snapshot: SO_FAR })
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  // final found the Ticket's whole spend in place at its start, as the deployment read it, not the agent's earlier one.
+  expect(run.spendAtFinal()).toBe(TICKET_END)
+  expect(readFileSync(join(run.pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
+  const none = runFinish()
+  await vi.waitFor(() => expect(none.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(none.spendAtFinal()).toBe('')
+  expect(existsSync(join(none.pod, 'session', 'token_spend.json'))).toBe(false)
+  // With no spend from the deployment, final reads the agent's earlier one, whose asOf the record keeps.
+  const earlier = runFinish({ snapshot: SO_FAR })
+  await vi.waitFor(() => expect(earlier.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(earlier.spendAtFinal()).toBe(SO_FAR)
+})
+
+/** Runs spend.sh with a stub `kubectl` that logs its arguments and runs the pod's script, with its input, on a local session root. */
+function runSpend({ marker = true, snapshot = undefined as string | undefined } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-spend-'))
+  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
+  mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(pod)
+  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
+    context: 'ric1-rd/sc', namespace: 'sc' }))
+  if (snapshot !== undefined) { mkdirSync(join(pod, 'session')); writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot) }
+  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\nshift 8; script=$3; shift 5\nsh -c "$script" sh "${pod}" "$@"\n`)
+  chmodSync(join(bin, 'kubectl'), 0o755)
+  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_TOKEN_SPEND: TICKET_END }
+  const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : ''
+  try {
+    return { status: 0, output: execFileSync('sh', ['-c', spend], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }), pod, log: read(log) }
+  } catch (error) {
+    const failed = error as { status: number; stderr: string }
+    return { status: failed.status, output: failed.stderr, pod, log: read(log) }
+  }
+}
+
+it('spend writes the spend the deployment read where final reads it, verbatim and over an earlier one, and refuses with no session', { timeout: 30_000 }, () => {
+  const run = runSpend({ snapshot: SO_FAR })
+  expect(run).toMatchObject({ status: 0, output: 'spend: wrote /data/sc-run/supercompiler/tune-1/session/token_spend.json\n' })
+  expect(readFileSync(join(run.pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
+  expect(run.log).toBe('kubectl exec -i --context ric1-rd/sc -n sc nexus-compiler -- sh -c mkdir -p "$1/session" && cat >"$1/session/token_spend.json" sh '
+    + '/data/sc-run/supercompiler/tune-1\n')
+  // The pod's session directory may not exist yet.
+  const first = runSpend()
+  expect(readFileSync(join(first.pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
+  const none = runSpend({ marker: false })
+  expect(none.status).not.toBe(0)
+  expect(none.output).toBe('spend: no .compiler-bench.json: prepare started no session\n')
+  expect(none.log).toBe('')
+})
 
 it('finish runs final and posts its record when the Ticket ended with none, from a waiter that outlives the command', { timeout: 30_000 }, async () => {
   const run = runFinish()
@@ -454,6 +533,18 @@ it('finish\'s waiter posts nothing when a comment names the record it finds, aft
   expect(run.log()).toContain('gh api --paginate repos/sonle5/sglang/issues/7/comments --jq .[].body')
   expect(run.log()).not.toMatch(/^(gh issue|setsid) /m)
   expect(run.comment()).toBe('')
+})
+
+it('finish posts the Ticket-end total, and nothing else, when a comment names the record final wrote', { timeout: 30_000 }, () => {
+  const done = runFinish({ final: RECORD, comments: 'The final record, `/data/sc-run/supercompiler/tune-1/session/final.json`: S6 passed\n',
+    spend: TICKET_END, snapshot: SO_FAR })
+  expect(done.status).toBe(0)
+  expect(done.output).toContain('finish: #7 names /data/sc-run/supercompiler/tune-1/session/final.json')
+  expect(done.comment()).toBe('The Ticket ended. The model proxy metered 1234 input and 56 output tokens for it in all, as of 2026-12-11T05:07:09Z; '
+    + 'the final record holds the spend as of its start (sonle5/nexus-compiler#482). Posted by the deployment\'s finish command.\n')
+  expect(done.log()).toContain('gh issue comment 7 -R sonle5/sglang --body-file -')
+  expect(done.log()).not.toMatch(/^(setsid|sleep) /m)
+  expect(done.waiter()).toBe('')
 })
 
 it('finish does nothing when a comment names the record final wrote, or when prepare started no session', { timeout: 30_000 }, () => {

@@ -166,12 +166,14 @@ The reason says how much of the budget is left. A single disturbed or failed tur
 
 Run `final` detached in the pod like turn 0, writing `final.log`, never in a pipe nobody reads (sonle5/nexus-compiler#599), with any of those flags after `--root "$ROOT"`. Wait for it the same way: it is done when `pod cat "$ROOT/session/final.json"` succeeds, and failed when final.log ends in an `error:` message. The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check, and a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0, with final.log's last lines in place of the `error:` message.
 
+Immediately before final, with nothing in between, call `orchestrator_token_spend`: the deployment writes the model proxy's token spend so far, with the time it read it, where final reads it once, at its start, for S2's tokens, so the record misses only what you spend after final starts. If the call fails, call it once more; if it fails again, run final anyway and quote the error in your final comment.
+
 ```sh
 pod sh -c 'cd "$1" && shift && { setsid nohup python3 -m nexus_compiler compiler-bench final "$@" >final.log 2>&1 </dev/null & echo $! >pid; }' sh "$ROOT" \
   --root "$ROOT"
 ```
 
-`final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent (its `S2.gpu_hours`) and the tokens used. A person opens and merges the nexus-compiler record pull request from it; you do not.
+`final` writes `$ROOT/session/final.json`. Post on the issue: its path, the best banked triple (digest, commit, launch, candidate sha256), its score against the baseline, the GPU-hours spent (its `S2.gpu_hours`) and the tokens used (its `S2.tokens`, as of `S2.tokens_as_of`). A person opens and merges the nexus-compiler record pull request from it; you do not.
 
 Run the engine change's own tests on its digest with `cb test --digest "$DIGEST" <path>...`, pytest's own options after `--`: it runs pytest in that setup image on CPU, books nothing, and prints `exit_code` and `log_tail`, the log's last 20 lines. The paths are relative to `/sgl-workspace/sglang`: `python/` and `rust/` there are your commit's, and `test/` is too when its `compiler_adapter/Containerfile` copies it (`COPY test test`), else the base image's. Tests that need a GPU can't run there. On the engine pull request and in your final comment, give each test's result as `cb test` printed it, name each one that did not run as not run, and never say a test passed that you did not run.
 

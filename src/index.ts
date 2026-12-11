@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { Runtime } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
-import { registerGateway } from './app/gateway.ts'
+import { TICKET_METER_SYNC_MS, registerGateway } from './app/gateway.ts'
 import { registerControlHttp } from './app/http.ts'
 import { registerNativeTransport } from './app/native-transport.ts'
 
@@ -26,7 +26,7 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   }
   if (config.mode === 'gateway') {
     ctx.effect(() => registerGateway(ctx, config.stateDir, fetch, config.modelProxySyncMinutes * 60_000,
-      config.agentTokenRefreshMinutes * 60_000))
+      config.agentTokenRefreshMinutes * 60_000, TICKET_METER_SYNC_MS))
     ctx.logger.info('dsh-superagent gateway ready; signed-in Fleet clients can use /gateway/api')
     return
   }

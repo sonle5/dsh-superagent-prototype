@@ -12,7 +12,8 @@ const native = vi.hoisted(() => {
 vi.mock('../src/app/native-transport.ts', () => native)
 
 import {
-  addProxyProvider, providerControl, resetProvider, saveProvider, setProviderCredential, syncProxyProviders,
+  addProxyProvider, providerControl, resetProvider, saveProvider, setProviderCredential, setTicketProvider, syncProxyProviders,
+  unsetTicketProvider,
 } from '../src/app/providers.ts'
 
 const target = {
@@ -340,4 +341,62 @@ it('reports one deployment\'s failure without stopping the others, and adds noth
   modelProxyStatus.mockResolvedValueOnce({ status: 'unavailable', baseURL: '', providers: [], deployments: [], anthropicAccounts: [] })
   expect(await syncProxyProviders(fleet)).toEqual([])
   expect(native.nativePeerRpc).not.toHaveBeenCalled()
+})
+
+const TICKET = '0123456789abcdef0123456789abcdef'
+const TICKET_PROFILE = `dsh-ticket-${TICKET}`, TICKET_REF = 'DSH_TICKET_KEY_0123456789ABCDEF0123456789ABCDEF'
+const METER_KEY = `dsh-t-${TICKET}-private-meter-key-000000`
+/** A deployment whose Executor provider `claude-proxy` calls the model proxy, beside `one-nexus`, which calls its upstream directly. */
+function proxiedDeployment(): void {
+  const namespace = (described.namespaces as { value: { providers: Record<string, unknown> } }[])[0]!
+  namespace.value.providers['claude-proxy'] = { ...structuredClone(profile), displayName: 'Claude', baseURL: 'http://127.0.0.1:8317/v1',
+    apiKeyEnv: 'DSH_MODEL_PROXY_KEY' }
+  const answer = native.nativePeerRpc.getMockImplementation()!
+  native.nativePeerRpc.mockImplementation(async (rpcTarget, method, args) => method === 'credentials/unset' ? {} : answer(rpcTarget, method, args))
+}
+const providersOf = () => (described.namespaces as { value: { providers: Record<string, Record<string, unknown>> } }[])[0]!.value.providers
+
+it('routes one Ticket through the meter with a copy of the Executor\'s proxied profile and a key of its own, and removes both', async () => {
+  proxiedDeployment()
+  await expect(setTicketProvider(target, 'http://127.0.0.1:8317/v1', TICKET, 'claude-proxy',
+    { baseURL: 'http://127.0.0.1:8411/v1', key: METER_KEY })).resolves.toBe(TICKET_PROFILE)
+  expect(native.nativePeerRpc).toHaveBeenCalledWith(target, 'credentials/set', { ref: TICKET_REF, value: METER_KEY })
+  expect(providersOf()[TICKET_PROFILE]).toEqual({ ...profile, displayName: 'Claude · Ticket 01234567', baseURL: 'http://127.0.0.1:8411/v1',
+    apiKeyEnv: TICKET_REF })
+  // The proxied profile stays as it was, and the key reaches the deployment only through its credential.
+  expect(providersOf()['claude-proxy']).toMatchObject({ baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_KEY' })
+  const mutations = native.nativePeerRpc.mock.calls.filter(([, method]) => method === 'settings/mutate')
+  expect(mutations).toHaveLength(1)
+  expect(mutations[0]![2]).toMatchObject({ expectedRevision: 4 })
+  expect(JSON.stringify(mutations)).not.toContain(METER_KEY)
+
+  await unsetTicketProvider(target, TICKET)
+  expect(providersOf()).not.toHaveProperty(TICKET_PROFILE)
+  expect(native.nativePeerRpc).toHaveBeenLastCalledWith(target, 'credentials/unset', { ref: TICKET_REF })
+  // Removing it again, as a retried end does, only unsets its credential.
+  native.nativePeerRpc.mockClear()
+  await unsetTicketProvider(target, TICKET)
+  expect(native.nativePeerRpc.mock.calls.map(([, method]) => method)).toEqual(['settings/describe', 'credentials/unset'])
+})
+
+it('keys no Ticket on a provider that does not call the model proxy, or on one the deployment lacks', async () => {
+  proxiedDeployment()
+  const meter = { baseURL: 'http://127.0.0.1:8411/v1', key: METER_KEY }
+  await expect(setTicketProvider(target, 'http://127.0.0.1:8317/v1', TICKET, 'one-nexus', meter)).rejects.toMatchObject({ status: 409,
+    message: 'Provider one-nexus does not call the model proxy, the only upstream of the Ticket meter' })
+  await expect(setTicketProvider(target, 'http://127.0.0.1:8317/v1', TICKET, 'missing', meter)).rejects.toMatchObject({ status: 404,
+    message: 'Provider not found: missing' })
+  expect(native.nativePeerRpc.mock.calls.map(([, method]) => method)).toEqual(['settings/describe', 'settings/describe'])
+})
+
+it('leaves a Ticket\'s meter profile and its key in place when it moves direct profiles behind the proxy', async () => {
+  proxiedDeployment()
+  await setTicketProvider(target, 'http://127.0.0.1:8317/v1', TICKET, 'claude-proxy', { baseURL: 'http://127.0.0.1:8411/v1', key: METER_KEY })
+  native.nativePeerRpc.mockClear()
+  await addProxyProvider(fleet, 'inference-support-loop', 'claude')
+  // The direct profile moved behind the proxy; the Ticket's stayed on the meter with its own key.
+  expect(providersOf()['one-nexus']).toMatchObject({ baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_KEY' })
+  expect(providersOf()[TICKET_PROFILE]).toMatchObject({ baseURL: 'http://127.0.0.1:8411/v1', apiKeyEnv: TICKET_REF })
+  expect(native.nativePeerRpc).toHaveBeenCalledWith(target, 'credentials/unset', { ref: 'ONENEXUS_API_KEY' })
+  expect(native.nativePeerRpc).not.toHaveBeenCalledWith(target, 'credentials/unset', { ref: TICKET_REF })
 })

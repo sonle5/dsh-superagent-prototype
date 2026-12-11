@@ -252,7 +252,7 @@ The panel's browser requests use the signed DSH web session. Machine callers sen
 
 API saves have the panel's permissions. They can change execution environment and setup account fields, unlike saves made through the main Session's tools.
 
-Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel and change with it.
+Agents may rely on these routes and fields. The other routes in `src/app/api.ts` serve the panel, or the gateway for `meter`, and change with them.
 
 | Request | Answer |
 | --- | --- |

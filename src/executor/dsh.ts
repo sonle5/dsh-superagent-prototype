@@ -21,6 +21,7 @@ import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice }
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
+import { readBudget, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -33,6 +34,13 @@ const exists = (path: string): Promise<boolean> => stat(path).then(() => true, (
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for an ended ticket's finish command; it starts longer work detached. */
 const FINISH_TIMEOUT_MS = 10 * 60_000
+/**
+ * How long a launch waits for its ticket's meter key, a worker for its spend so far, and an ended ticket for its meter spend,
+ * from the gateway, which looks for what Tickets need every few seconds.
+ */
+const METER_TIMEOUT_MS = 2 * 60_000
+/** Maximum runtime for the spend command, which writes a live ticket's spend so far when its worker asks. */
+const SPEND_TIMEOUT_MS = 2 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** How often the workspaces that ended tickets kept are checked again. */
@@ -105,6 +113,24 @@ export function coolingDown(error: unknown): { provider: string; model?: string 
   return { provider: typeof value.provider === 'string' ? value.provider : 'unknown', ...(model ? { model } : {}) }
 }
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+/** The Ticket meter's refusal of a call once the ticket spent its token budget (`scripts/dsh-superagent-model-meter`). */
+const BUDGET_SPENT = /Ticket token limit spent: input \d+\/(?:\d+|no limit), output \d+\/(?:\d+|no limit) tokens/
+/** True when `error` is the Ticket meter's refusal of a call past the ticket's token budget, after which none goes through. */
+export function budgetSpent(error: unknown): boolean {
+  return BUDGET_SPENT.test(error instanceof Error ? error.message : record(error) && typeof error.message === 'string' ? error.message : String(error))
+}
+/**
+ * Rethrows the failure of a wait for the gateway's meter answer. One that ran out of time says what the gateway did not do,
+ * such as for a deployment no gateway serves, and stays a passing failure; any other is rethrown as it is.
+ */
+export function meterTimeout(what: string): (error: unknown) => never {
+  return error => {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      throw new Error(`${what} before the ${METER_TIMEOUT_MS / 60_000}-minute timeout`, { cause: error })
+    }
+    throw error
+  }
+}
 const maxTokenError = (): Error => Object.assign(new Error('Model output token limit reached before the turn produced a usable result.'),
   { code: 'MAX_TOKENS' })
 /** Stable panel wording for a provider or model failure, preferring its machine code over diagnostic prose. */
@@ -211,6 +237,8 @@ export interface ExecutorHost {
   repliedTo(trigger: Trigger): Trigger | undefined
   /** The model routes and GitHub tokens whose latest call failed a shared limit, which keep the tickets that need them waiting. */
   readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel'>
+  /** The meter keys of tickets with a token budget (`executor.tokenBudget`): their launch keys them, and their end ends them. */
+  readonly meters: Pick<TicketMeters, 'key' | 'read' | 'end'>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -557,27 +585,70 @@ export class DshExecutor implements Executor {
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
       this.stopWork(ticket.id, reason)
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
-      // Once an ended ticket's background work stopped, its finish command runs and its workspace goes, also after a failed
-      // finish command, which the executor's health reports; a resumed ticket's launch prepares a new one.
+      // Once an ended ticket's background work stopped, its meter key ends, its finish command runs and its workspace goes
+      // (see `ended`); a resumed ticket's launch prepares a new one.
       if (!liveTicket(ticket) && latestAssignment(ticket)?.id === assignment.id) {
-        this.track(ticket.id, (this.stopping.get(ticket.id) ?? Promise.resolve())
-          .then(() => this.finish(ticket.id).finally(() => this.removeWorkspace(ticket.id))))
+        this.track(ticket.id, (this.stopping.get(ticket.id) ?? Promise.resolve()).then(() => this.ended(ticket.id)))
       }
     })
   }
   /**
+   * What an ended ticket does once its background work stopped: its meter key ends, then its finish command runs with the
+   * spend, and its workspace goes. A failed finish command, or a key the gateway did not end in time, which the gateway ends
+   * once it can, still lets what follows run; the executor's health reports the failure.
+   */
+  private async ended(ticketId: string): Promise<void> {
+    const spend = await this.spend(ticketId).then(usage => ({ usage }), (error: unknown) => ({ error }))
+    await this.finish(ticketId, 'usage' in spend ? spend.usage : undefined).finally(() => this.removeWorkspace(ticketId))
+    if ('error' in spend) throw spend.error
+  }
+  /**
+   * Ends an ended ticket's meter key and returns its spend as the gateway read it after revoking the key; undefined for a
+   * ticket with no key, or one that resumed meanwhile, which keeps its key.
+   * @throws Error when the gateway could not end the key, or did not answer within `METER_TIMEOUT_MS`.
+   */
+  private async spend(ticketId: string): Promise<TicketUsage | undefined> {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || liveTicket(ticket)) return undefined
+    return this.host.meters.end(ticketId, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
+      .catch(meterTimeout('The gateway did not end the ticket\'s meter key, which it ends once it can,'))
+  }
+  /**
    * Runs the configured `executor.finish` command once for an ended ticket, before its workspace goes: with sh in the execution
    * root and the ticket's execution environment variables, as the prepare command runs, for at most `FINISH_TIMEOUT_MS`. A
-   * ticket that resumed meanwhile runs none.
+   * ticket that resumed meanwhile runs none. A metered ticket's spend, unless the meter knew no key of it, is also in
+   * `DSH_SUPERAGENT_TOKEN_SPEND`, as the JSON the gateway read.
    * @throws CliError with the command's output when it fails.
    */
-  private async finish(ticketId: string): Promise<void> {
+  private async finish(ticketId: string, spend?: TicketUsage): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
     const command = this.host.store.settings().executor.finish.trim()
     if (!command || !ticket || liveTicket(ticket) || !ticket.execution) return
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+    if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(FINISH_TIMEOUT_MS)]), { env, label: `the finish command for ${ticket.execution.directory}`, timeoutMs: FINISH_TIMEOUT_MS })
+  }
+  /**
+   * Writes a live metered ticket's spend so far, which its worker asks for: the gateway reads it from the meter's ledger while
+   * the key stays, and the configured `executor.spend` command runs once with it in `DSH_SUPERAGENT_TOKEN_SPEND`, as the JSON
+   * the gateway read, with sh in the execution root and the ticket's execution environment variables, as the finish command
+   * runs, for at most `SPEND_TIMEOUT_MS`. Returns the spend.
+   * @throws Error when no spend command is set, the ticket has no meter key or ended, or the gateway could not read the spend
+   * or did not within `METER_TIMEOUT_MS`; CliError with the command's output when it fails.
+   */
+  async writeSpend(ticketId: string, signal: AbortSignal): Promise<TicketUsage> {
+    const command = this.host.store.settings().executor.spend.trim()
+    if (!command) throw new Error('No spend command is set, so nothing writes the spend')
+    const spend = await this.host.meters.read(ticketId, AbortSignal.any([signal, this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
+      .catch(meterTimeout('No gateway read the ticket\'s spend'))
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket?.execution || !liveTicket(ticket)) throw new Error('Ticket ended; its finish command writes its spend')
+    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
+      DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(spend) }
+    await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([signal, this.host.lifetime,
+      AbortSignal.timeout(SPEND_TIMEOUT_MS)]), { env, label: `the spend command for ${ticket.execution.directory}`, timeoutMs: SPEND_TIMEOUT_MS })
+    return spend
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
@@ -778,6 +849,15 @@ export class DshExecutor implements Executor {
       this.relay(resultRelay(updated, 'failed', work ? `${briefFailure(summary)}\n\n${work}` : briefFailure(summary)))
     })
   }
+  /** Ends a ticket whose worker the Ticket meter refused at its token budget with a `dropped` report, and tells the main Session. */
+  private budgetEnded(ticketId: string, assignmentId: string, error: unknown): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
+    this.host.store.atomic(() => {
+      const summary = `The ticket spent its token budget, so it ends: ${String(error)}`
+      this.relay(resultRelay(this.host.engine.report(ticketId, { state: 'dropped', summary }), 'dropped', briefFailure(summary)))
+    })
+  }
   /**
    * Fails Assignment `assignmentId` of a ticket whose worker stopped or failed, with the work its workspace holds that no remote
    * has, so the branch, HEAD and unpushed commits reach the report even when the worker never pushed or reported them; does
@@ -821,6 +901,9 @@ export class DshExecutor implements Executor {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
+    // A ticket with a token budget reaches the model only through its meter key: without one, its worker does not start.
+    await this.meter(ticket, workspace)
+    if (!current()) return
     if (source?.source === 'github' && source.meta.kind === 'review_request' && ticket.execution) {
       await markReview(this.host.machine.stateDir, ticket.execution.name, workspace)
     }
@@ -862,6 +945,20 @@ export class DshExecutor implements Executor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
     this.watch(ticket.id, assignment.id)
+  }
+  /**
+   * Gives a ticket whose directory states a token budget (`executor.tokenBudget`) a meter key with that budget as its
+   * limits, and waits until its worker's route goes through the Ticket meter with it. A ticket keyed before with the same
+   * budget keeps its key.
+   * @throws Error when the directory states no budget, no Executor model is set, or the gateway gives no key in time.
+   */
+  private async meter(ticket: Ticket, workspace: string): Promise<void> {
+    const { tokenBudget, model } = this.host.store.settings().executor
+    if (!tokenBudget) return
+    const limit = await readBudget(join(workspace, tokenBudget))
+    if (!model) throw new Error('A token budget needs the Executor model, whose provider the ticket\'s meter key goes through')
+    await this.host.meters.key(ticket.id, limit, model, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
+      .catch(meterTimeout('No gateway gave the ticket a meter key'))
   }
   /**
    * Looks at a running Assignment every `executor.silenceMinutes` minutes while it runs, and fails its ticket once its worker
@@ -930,6 +1027,9 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
+      // No call of a ticket that spent its token budget goes through the meter again: the ticket ends, so its finish command
+      // can run final from the fixed side, rather than waiting under a hold that would never end.
+      if (budgetSpent(error)) { void this.background(Promise.resolve().then(() => { this.budgetEnded(ticket.id, assignment.id, error) })); return }
       // A provider-wide cooldown holds the turn in place, under its own bounded backoff, without the ticket hearing of it.
       if (coolingDown(error)) { this.coolUntil(ticket.id, assignment.id, agent, error); return }
       // Any other spent shared limit holds the route instead of failing the ticket: its turn is cut off, the ticket keeps the

@@ -92,7 +92,9 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
 /**
  * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command,
  * how many more times a failed `prepare` command runs on the launch backoff (`prepareRetries`), the `finish` command an ended
- * ticket runs before its directory is removed, how many minutes a running
+ * ticket runs before its directory is removed, the file in a prepared ticket directory that states the ticket's token budget
+ * (`tokenBudget`, empty for none), the `spend` command that writes a metered ticket's spend so far when its worker asks, how
+ * many minutes a running
  * Assignment whose worker stopped may stay without a report before its ticket fails (`silenceMinutes`, 0 turns this off),
  * and blocked commands.
  */
@@ -103,6 +105,10 @@ export const ExecutorConfigSchema = z.object({
   prepare: z.string().max(LIMITS.prepareCommand).default(''),
   prepareRetries: z.number().int().min(LIMITS.prepareRetries.min).max(LIMITS.prepareRetries.max).default(20),
   finish: z.string().max(LIMITS.finishCommand).default(''),
+  spend: z.string().max(LIMITS.spendCommand).default(''),
+  tokenBudget: z.string().trim().max(LIMITS.tokenBudget)
+    .refine(path => path === '' || !path.startsWith('/') && !path.split('/').includes('..'), 'A path inside the ticket directory, or empty')
+    .default(''),
   silenceMinutes: z.number().int().min(LIMITS.silenceMinutes.min).max(LIMITS.silenceMinutes.max).default(60),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()

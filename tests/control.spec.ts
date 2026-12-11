@@ -24,6 +24,7 @@ vi.mock('../src/app/native-transport.ts', () => ({
   },
 }))
 vi.mock('../src/app/gateway.ts', () => ({
+  TICKET_METER_SYNC_MS: 5_000,
   registerGateway: (_ctx: unknown, stateDir: string) => {
     const record = { stateDir, disposed: false }
     gatewayRegistered.push(record)

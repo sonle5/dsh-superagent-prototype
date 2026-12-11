@@ -130,6 +130,15 @@ export function ExecutionSettings() {
               placeholder={t('finishCommandEmpty')} value={value.finish}
               onChange={event => edit({ finish: event.target.value })} />
           </Field>
+          <Field label={t('tokenBudget')} hint={t('tokenBudgetHint')}>
+            <Input className="dt-mono" value={value.tokenBudget} maxLength={LIMITS.tokenBudget} placeholder={t('tokenBudgetEmpty')}
+              spellCheck={false} onChange={event => edit({ tokenBudget: event.target.value })} />
+          </Field>
+          <Field label={t('spendCommand')} hint={t('spendCommandHint')}>
+            <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.spendCommand} spellCheck={false}
+              placeholder={t('spendCommandEmpty')} value={value.spend}
+              onChange={event => edit({ spend: event.target.value })} />
+          </Field>
           <EnvironmentVariables groups={environment.variables} sources={sources} onPick={insert} />
           <Field label={t('blockedCommands')} hint={t('blockedCommandsHint')}>
             <Input className="dt-mono" value={value.blockedCommands} placeholder={t('blockedCommandsNone')} spellCheck={false}

@@ -14,7 +14,8 @@ import { nativeToken } from './native-auth.ts'
 import { INTERNAL_HEADER, INTERNAL_REQUEST_HEADER } from './native-transport.ts'
 import { LIMITS } from '../limits.ts'
 import { redactSensitive, type FleetNativeTarget } from './fleet.ts'
-import { syncProxyProviders, type ProxyFleet } from './providers.ts'
+import { setTicketProvider, syncProxyProviders, unsetTicketProvider, type ProxyFleet } from './providers.ts'
+import { MeterWant, TicketUsage, type MeterAnswer } from './ticket-meter.ts'
 
 const PREFIX = '/gateway/api'
 const COOKIE = 'dsh-superagent-gateway'
@@ -24,6 +25,8 @@ const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token'
 const GITHUB_USER_URL = 'https://api.github.com/user'
 const NATIVE_MAX_BODY_BYTES = 300 * 1024 * 1024
 export const LIFECYCLE_HELPER_TIMEOUT_MS = 350_000
+/** How often the gateway answers what metered Tickets need, such as the key a Ticket's launch waits for. */
+export const TICKET_METER_SYNC_MS = 5_000
 
 const organization = z.string().trim().regex(/^[A-Za-z0-9_.-]+$/, 'GitHub organization login')
 const Deployment = z.object({
@@ -241,6 +244,12 @@ const ClaudeLoginStatus = z.object({
 const ProxyKey = z.object({
   id: z.string().min(1),
   value: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/),
+})
+/** The key the root helper minted for one Ticket, and where the person's Ticket meter listens. */
+const TicketKey = z.object({
+  ticket: z.string().regex(/^[0-9a-f]{32}$/),
+  value: z.string().regex(/^dsh-t-[0-9a-f]{32}-[A-Za-z0-9_-]{16,256}$/),
+  ticketBaseURL: z.string().url(),
 })
 type LifecycleAction = z.infer<typeof LifecycleAction>
 
@@ -808,6 +817,69 @@ function gatewayProxyFleet(registry: RegistryConfig, login: string): ProxyFleet 
   }
 }
 
+/**
+ * Give one Ticket a meter key with its budget as limits, then route the Ticket's worker through the meter with it: a copy of
+ * the Executor's provider profile that calls the meter. The person's meter is set up on first use, and a key left from an
+ * earlier try is revoked first; a key no profile could use is revoked again.
+ * @returns The Ticket's provider id.
+ */
+async function keyTicket(registry: RegistryConfig, login: string, deployment: string,
+  want: Extract<MeterWant, { want: 'key' }>): Promise<string> {
+  const fleet = gatewayProxyFleet(registry, login)
+  const proxy = await fleet.modelProxyStatus()
+  if (proxy.status !== 'ready') throw new GatewayError(409, `The protected model proxy is ${proxy.status}`)
+  const create = () => modelProxyOperation(registry, login, 'ticket-key-create', { ticket: want.ticket, limit: want.limit })
+  const created = await create().catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message.includes('run meter-ensure first')) await modelProxyOperation(registry, login, 'meter-ensure')
+    else if (message.includes('Ticket already has a key')) {
+      await modelProxyOperation(registry, login, 'ticket-key-revoke', { ticket: want.ticket })
+    } else throw error
+    return create()
+  })
+  const key = TicketKey.parse(created)
+  if (key.ticket !== want.ticket) throw new GatewayError(502, 'The model proxy returned the key of another Ticket')
+  return setTicketProvider(await fleet.managementTarget(deployment), proxy.baseURL, want.ticket, want.provider,
+    { baseURL: key.ticketBaseURL, key: key.value }).catch(async (error: unknown) => {
+    await modelProxyOperation(registry, login, 'ticket-key-revoke', { ticket: want.ticket }).catch(() => undefined)
+    throw error
+  })
+}
+
+/**
+ * Revoke an ended Ticket's key, then read its spend, so the spend cannot grow after it is read; then remove the Ticket's
+ * profile and key from the deployment. A person whose meter was never set up has no key to revoke.
+ */
+async function endTicket(registry: RegistryConfig, login: string, deployment: string, ticket: string): Promise<TicketUsage> {
+  await modelProxyOperation(registry, login, 'ticket-key-revoke', { ticket }).catch((error: unknown) => {
+    if (!(error instanceof Error && error.message.includes('run meter-ensure first'))) throw error
+  })
+  const usage = TicketUsage.parse(await modelProxyOperation(registry, login, 'ticket-usage', { ticket }))
+  await unsetTicketProvider(await gatewayProxyFleet(registry, login).managementTarget(deployment), ticket)
+  return usage
+}
+
+/**
+ * Answer what one deployment's metered Tickets need (`TicketMeters`): a key, its spend so far, read while the key stays, or
+ * the end of the key with its spend. Each Ticket gets its own answer, a failure's reason included, so the deployment's wait
+ * for it ends either way.
+ */
+async function syncTicketMeters(registry: RegistryConfig, login: string, deployment: DeploymentConfig): Promise<void> {
+  const signal = () => AbortSignal.timeout(15_000)
+  const { tickets } = z.object({ tickets: z.array(MeterWant) }).parse(await deploymentJson(deployment, 'meter', { signal: signal() }))
+  for (const want of tickets) {
+    let answer: MeterAnswer
+    try {
+      answer = want.want === 'key' ? { provider: await keyTicket(registry, login, deployment.id, want) }
+        : want.want === 'usage' ? { usage: TicketUsage.parse(await modelProxyOperation(registry, login, 'ticket-usage', { ticket: want.ticket })) }
+        : { usage: await endTicket(registry, login, deployment.id, want.ticket) }
+    } catch (error) {
+      answer = { error: redactSensitive(error instanceof Error ? error.message : String(error)).slice(0, 2000) || 'failed' }
+    }
+    await deploymentJson(deployment, `meter/${want.ticket}`, { method: 'PUT', body: JSON.stringify(answer), signal: signal() })
+  }
+}
+
 async function forward(
   req: IncomingMessage,
   res: ServerResponse,
@@ -980,10 +1052,11 @@ function proxyNativeMux(
  * @param proxySyncMs - Interval of the gateway-side proxy-provider sync; 0 disables it.
  * @param tokenRefreshMs - Interval of the agent-token renewal check; a token is renewed once it expires within three intervals.
  * 0 disables renewal.
+ * @param meterSyncMs - Interval at which the gateway answers what each deployment's metered Tickets need; 0 disables it.
  * @returns The disposer of every route and timer.
  */
 export function registerGateway(
-  ctx: Context, stateDir: string, fetcher: FetchLike = fetch, proxySyncMs = 0, tokenRefreshMs = 0,
+  ctx: Context, stateDir: string, fetcher: FetchLike = fetch, proxySyncMs = 0, tokenRefreshMs = 0, meterSyncMs = 0,
 ): () => void {
   const deploymentPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/(.+)$/
   const proxyDeploymentPath = /^\/gateway\/api\/model-proxy\/deployment\/([a-z0-9][a-z0-9-]*)\/key$/
@@ -1543,9 +1616,39 @@ export function registerGateway(
   const refreshTimer = tokenRefreshMs > 0 ? setInterval(() => { void refreshAgentTokens() }, tokenRefreshMs) : undefined
   refreshTimer?.unref()
   if (refreshTimer !== undefined) void refreshAgentTokens()
+  let metering = false
+  // A deployment that is stopped fails every look: its failure is logged when it changes, not every few seconds.
+  const meterFailures = new Map<string, string>()
+  const syncMeters = async (): Promise<void> => {
+    if (metering) return
+    metering = true
+    try {
+      const current = loadRegistry(stateDir)
+      if (current.onboarding?.modelProxy === undefined) return
+      for (const person of current.people) {
+        for (const deployment of personDeployments(current, person.login)) {
+          try {
+            await syncTicketMeters(current, person.login, deployment)
+            meterFailures.delete(deployment.id)
+          } catch (error) {
+            const message = redactSensitive(error instanceof Error ? error.message : String(error))
+            if (meterFailures.get(deployment.id) !== message) ctx.logger.warn('Ticket meter sync failed for %s: %s', deployment.id, message)
+            meterFailures.set(deployment.id, message)
+          }
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('Ticket meter sync failed: %s', redactSensitive(error instanceof Error ? error.message : String(error)))
+    } finally {
+      metering = false
+    }
+  }
+  const meterTimer = meterSyncMs > 0 ? setInterval(() => { void syncMeters() }, meterSyncMs) : undefined
+  meterTimer?.unref()
   return () => {
     clearInterval(syncTimer)
     clearInterval(refreshTimer)
+    clearInterval(meterTimer)
     pendingClaude.clear()
     for (const id of [...nativeRoutes.keys()].reverse()) disposeNativeRoute(id)
     disposeHttp()

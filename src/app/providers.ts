@@ -12,6 +12,7 @@ export type ProxyFleet = Pick<Fleet, 'managementTarget' | 'modelProxyStatus' | '
   | 'revokeModelProxyKey' | 'finalizeModelProxyKey'> & { view(): Promise<{ deployments: { id: string }[] }> }
 import type { ModelProxyView } from './api.ts'
 import { NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
+import { ticketProvider, ticketProviderId } from './ticket-meter.ts'
 
 const Namespace = z.object({
   ns: z.string(),
@@ -378,8 +379,10 @@ async function setProxiedProfiles(
   if (!namespace) throw new ProviderControlError(502, 'This deployment has no llm-pi-ai settings namespace')
   const profiles = providerProfiles(namespace.value)
   const touched = new Set([...Object.keys(build('')), ...unset])
-  // Profiles still calling an upstream directly move behind the proxy with the set ones.
-  const unprotected = Object.entries(profiles).filter(([id, profile]) => !touched.has(id) && profile.baseURL !== proxy.baseURL)
+  // Profiles still calling an upstream directly move behind the proxy with the set ones. A Ticket's profile calls the Ticket
+  // meter, which forwards to the proxy itself: moving it, or retiring its key, would let the Ticket's worker go around the meter.
+  const unprotected = Object.entries(profiles).filter(([id, profile]) => !touched.has(id) && profile.baseURL !== proxy.baseURL
+    && !ticketProvider(id))
   const set = (credentialRef: string, expectedRevision: number) => rpc(target, 'settings/mutate', {
     ns: 'llm-pi-ai',
     ops: [
@@ -551,6 +554,50 @@ export async function syncProxyProviders(fleet: ProxyFleet, deployments?: readon
     }
   }
   return results
+}
+
+/** The credential reference that holds one Ticket's meter key. */
+const ticketCredentialRef = (ticket: string): string => `DSH_TICKET_KEY_${ticket.toUpperCase()}`
+
+/**
+ * Route one Ticket's worker through the Ticket meter: store the Ticket's key in its own credential, and set the profile
+ * `dsh-ticket-<ticket>`, a copy of provider `base`'s profile that calls the meter at `meter.baseURL` with that key. The meter
+ * forwards only to the person's model proxy, so `base` must call the proxy at `proxyBaseURL`.
+ * @returns The Ticket's provider id.
+ */
+export async function setTicketProvider(target: FleetNativeTarget, proxyBaseURL: string, ticket: string, base: string,
+  meter: { baseURL: string; key: string }): Promise<string> {
+  const namespace = (await settings(target)).namespaces.find(item => item.ns === 'llm-pi-ai')
+  if (!namespace) throw new ProviderControlError(502, 'This deployment has no llm-pi-ai settings namespace')
+  const profile = providerProfiles(namespace.value)[base]
+  if (profile === undefined) throw new ProviderControlError(404, `Provider not found: ${base}`)
+  if (profile.baseURL !== proxyBaseURL) {
+    throw new ProviderControlError(409, `Provider ${base} does not call the model proxy, the only upstream of the Ticket meter`)
+  }
+  const id = ticketProviderId(ticket), credentialRef = ticketCredentialRef(ticket)
+  await rpc(target, 'credentials/set', { ref: credentialRef, value: meter.key })
+  await rpc(target, 'settings/mutate', {
+    ns: 'llm-pi-ai',
+    ops: [{ op: 'set', path: ['providers', id], value: {
+      ...structuredClone(profile),
+      displayName: `${typeof profile.displayName === 'string' ? profile.displayName : base} · Ticket ${ticket.slice(0, 8)}`,
+      baseURL: meter.baseURL,
+      apiKeyEnv: credentialRef,
+    } }],
+    expectedRevision: namespace.revision,
+  })
+  return id
+}
+
+/** Remove one Ticket's meter profile, if set, and its key. */
+export async function unsetTicketProvider(target: FleetNativeTarget, ticket: string): Promise<void> {
+  const namespace = (await settings(target)).namespaces.find(item => item.ns === 'llm-pi-ai')
+  const id = ticketProviderId(ticket)
+  if (namespace && providerProfiles(namespace.value)[id] !== undefined) {
+    await rpc(target, 'settings/mutate', { ns: 'llm-pi-ai', ops: [{ op: 'unset', path: ['providers', id] }],
+      expectedRevision: namespace.revision })
+  }
+  await rpc(target, 'credentials/unset', { ref: ticketCredentialRef(ticket) })
 }
 
 /** Remove this deployment's user-layer provider override; a composition base profile remains effective. */

@@ -1145,13 +1145,14 @@ def meter_ensure(request, dry):
 
 
 def ticket_limit(value):
+    # A side whose limit is null has none: an issue may set no token limit (sonle5/nexus-compiler#482, ruling 6).
     if not isinstance(value, dict):
         raise OnboardingError("limit must have inputTokens and outputTokens")
     limit = {}
     for name in ("inputTokens", "outputTokens"):
-        count = value.get(name)
-        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10**12:
-            raise OnboardingError(f"limit.{name} must be a positive integer")
+        count = value.get(name, 0)
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10**12):
+            raise OnboardingError(f"limit.{name} must be a positive integer or null")
         limit[name] = count
     return limit
 
@@ -1177,14 +1178,18 @@ def ticket_key_create(request, dry):
     value = f"dsh-t-{ticket}-{secrets.token_urlsafe(24)}"
 
     def change(tickets):
-        if ticket in tickets:
+        # A resumed Ticket gets a new key in place of its revoked one; the ledger keeps its spend against the limit.
+        if ticket in tickets and not tickets[ticket].get("revoked"):
             raise OnboardingError("Ticket already has a key")
         tickets[ticket] = {"keyHash": hashlib.sha256(value.encode()).hexdigest(), "limit": limit,
                            "createdAt": auth_time_text(datetime.now(timezone.utc))}
 
     with model_proxy_lock(base):
+        port = (read_json_file(state / "meter.json") or {}).get("port")
+        if not isinstance(port, int):
+            raise OnboardingError("Ticket meter is not set up; run meter-ensure first")
         update_tickets(state, user, change)
-    return {"ticket": ticket, "value": value, "limit": limit}
+    return {"ticket": ticket, "value": value, "limit": limit, "ticketBaseURL": f"http://127.0.0.1:{port}/v1"}
 
 
 def ticket_key_revoke(request, dry):
@@ -1213,7 +1218,7 @@ def ticket_usage(request, dry):
     user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
         return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
-                "limit": None}
+                "limit": None, "asOf": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
     result = subprocess.run(
         ["runuser", "-u", user, "--", "/usr/bin/python3", "-I",

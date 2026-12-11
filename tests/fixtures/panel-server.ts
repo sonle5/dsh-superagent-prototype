@@ -727,6 +727,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
   } },
+  // Only the gateway calls these, with the deployment's native capability; the panel never does.
+  'GET meter': { answer: () => refuse(404, 'Unknown operation') },
+  'PUT meter/:ticket': { body: true, answer: () => refuse(404, 'Unknown operation') },
 }
 
 function match(method: string, segments: string[]) {
