@@ -1177,14 +1177,18 @@ def ticket_key_create(request, dry):
     value = f"dsh-t-{ticket}-{secrets.token_urlsafe(24)}"
 
     def change(tickets):
-        if ticket in tickets:
+        # A resumed Ticket gets a new key in place of its revoked one; the ledger keeps its spend against the limit.
+        if ticket in tickets and not tickets[ticket].get("revoked"):
             raise OnboardingError("Ticket already has a key")
         tickets[ticket] = {"keyHash": hashlib.sha256(value.encode()).hexdigest(), "limit": limit,
                            "createdAt": auth_time_text(datetime.now(timezone.utc))}
 
     with model_proxy_lock(base):
+        port = (read_json_file(state / "meter.json") or {}).get("port")
+        if not isinstance(port, int):
+            raise OnboardingError("Ticket meter is not set up; run meter-ensure first")
         update_tickets(state, user, change)
-    return {"ticket": ticket, "value": value, "limit": limit}
+    return {"ticket": ticket, "value": value, "limit": limit, "ticketBaseURL": f"http://127.0.0.1:{port}/v1"}
 
 
 def ticket_key_revoke(request, dry):

@@ -1,0 +1,183 @@
+/**
+ * Ticket meter keys. A Ticket whose prepared directory states a token budget (`executor.tokenBudget`) reaches the model only
+ * through the person's Ticket meter (`scripts/dsh-superagent-model-meter`), with a key whose limits are that budget. Only the
+ * gateway may run the root helper that mints and revokes keys, and a deployment never calls the gateway, so the gateway asks
+ * each deployment what its Tickets need (`GET meter`) and answers each Ticket (`PUT meter/:ticket`).
+ */
+import { readFile } from 'node:fs/promises'
+import { z } from 'zod'
+import { KV } from '../kv.ts'
+import type { RoleModel } from '../policy.ts'
+import type { Store } from './store.ts'
+
+const TicketId = z.string().regex(/^[0-9a-f]{32}$/)
+/** A Ticket key's limits, as the root helper's `ticket-key-create` takes them. */
+export const TicketLimit = z.object({ inputTokens: z.number().int().positive(), outputTokens: z.number().int().positive() }).strict()
+export type TicketLimit = z.infer<typeof TicketLimit>
+/** A Ticket's spend, as the root helper's `ticket-usage` reads it from the meter's ledger. */
+export const TicketUsage = z.object({
+  ticket: TicketId,
+  state: z.enum(['unknown', 'active', 'revoked']),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  requests: z.number().int().nonnegative(),
+  limit: TicketLimit.nullable(),
+}).strict()
+export type TicketUsage = z.infer<typeof TicketUsage>
+/**
+ * What one Ticket needs from the gateway: a key, with the Executor's provider whose profile the Ticket's profile copies, or
+ * the end of its key with its spend.
+ */
+export const MeterWant = z.discriminatedUnion('want', [
+  z.object({ ticket: TicketId, want: z.literal('key'), limit: TicketLimit, provider: z.string().min(1) }).strict(),
+  z.object({ ticket: TicketId, want: z.literal('end') }).strict(),
+])
+export type MeterWant = z.infer<typeof MeterWant>
+/** The gateway's answer for one Ticket: the provider its key routes through, its spend once its key ended, or why it could do neither. */
+export const MeterAnswer = z.union([
+  z.object({ provider: z.string().min(1) }).strict(),
+  z.object({ usage: TicketUsage }).strict(),
+  z.object({ error: z.string().min(1).max(2000) }).strict(),
+])
+export type MeterAnswer = z.infer<typeof MeterAnswer>
+
+/** Provider id of the profile through which a metered Ticket's worker reaches the model: the meter, with the Ticket's key. */
+export const ticketProviderId = (ticket: string): string => `dsh-ticket-${ticket}`
+/** Whether a provider id names a Ticket's meter profile. */
+export const ticketProvider = (id: string): boolean => /^dsh-ticket-[0-9a-f]{32}$/.test(id)
+
+/** What the deployment keeps of one metered Ticket until its key ended. */
+export interface MeterEntry {
+  limit: TicketLimit
+  /** The Executor route the Ticket was keyed for; its provider's profile is the one the Ticket's profile copies. */
+  route: RoleModel
+  /** The gateway set the Ticket's profile. */
+  keyed?: true
+  /** Why the gateway could not key the Ticket; the next key request asks again. */
+  error?: string
+  /** The Ticket ended: the gateway revokes its key and answers with its spend. */
+  end?: true
+}
+
+/**
+ * The token budget a Ticket's prepared directory states: `budget_tokens` of the JSON file `file`, as `{input, output}`.
+ * @throws Error when the file is missing or unreadable, or states no such pair.
+ */
+export async function readBudget(file: string): Promise<TicketLimit> {
+  const text = await readFile(file, 'utf8').catch((error: unknown) => {
+    throw new Error(`The token budget file ${file} cannot be read: ${error instanceof Error ? error.message : String(error)}`)
+  })
+  let value: unknown
+  try { value = JSON.parse(text) } catch { throw new Error(`The token budget file ${file} is not JSON`) }
+  const pair = z.object({ budget_tokens: z.object({ input: z.number().int().positive(), output: z.number().int().positive() }) })
+    .safeParse(value)
+  if (!pair.success) throw new Error(`The token budget file ${file} has no budget_tokens {input, output} of positive whole numbers`)
+  return { inputTokens: pair.data.budget_tokens.input, outputTokens: pair.data.budget_tokens.output }
+}
+
+/**
+ * The Ticket keys this deployment asked the gateway for. Entries live in the store, so a restart keeps what a Ticket is
+ * owed, such as the end of a key the gateway did not revoke yet; the waits for an answer are this process's.
+ */
+export class TicketMeters {
+  /** Who waits for the next answer for each Ticket. */
+  private readonly listeners = new Map<string, Set<(answer: MeterAnswer) => void>>()
+  constructor(private readonly store: Pick<Store, 'get' | 'set' | 'delete' | 'keys'>) {}
+
+  /**
+   * The route a Ticket's worker and its subagents run on. A keyed Ticket runs on its own profile: with `model` when that is
+   * on the provider the Ticket was keyed for or on the Ticket's own, else with the route it was keyed for, until a launch
+   * keys it again. Any other Ticket runs on `model`.
+   */
+  route(ticket: string, model: RoleModel | null): RoleModel | null {
+    const entry = this.store.get(KV.meters.ticket(ticket))
+    if (!entry?.keyed || entry.end) return model
+    const provider = ticketProviderId(ticket)
+    const own = model && (model.provider === entry.route.provider || model.provider === provider) ? model : entry.route
+    return { ...own, provider }
+  }
+
+  /** What the Tickets need from the gateway now. */
+  wants(): MeterWant[] {
+    return this.store.keys(KV.meters.ticket).flatMap((name): MeterWant[] => {
+      const ticket = name.slice(KV.meters.ticket.prefix.length), entry = this.store.get(KV.meters.ticket(ticket))
+      if (!entry) return []
+      if (entry.end) return [{ ticket, want: 'end' }]
+      return entry.keyed || entry.error ? [] : [{ ticket, want: 'key', limit: entry.limit, provider: entry.route.provider }]
+    })
+  }
+
+  /**
+   * Give `ticket` a key with limits `limit` for `route`, and wait until the gateway set the Ticket's profile. A Ticket keyed
+   * with the same limits on the same provider keeps its key and takes `route`'s model.
+   * @throws Error with the gateway's reason when it could not key the Ticket, or the abort reason of `signal`.
+   */
+  async key(ticket: string, limit: TicketLimit, route: RoleModel, signal: AbortSignal): Promise<void> {
+    const current = this.store.get(KV.meters.ticket(ticket))
+    if (current?.keyed && !current.end && current.route.provider === route.provider
+      && current.limit.inputTokens === limit.inputTokens && current.limit.outputTokens === limit.outputTokens) {
+      this.store.set(KV.meters.ticket(ticket), { ...current, route })
+      return
+    }
+    const answer = this.next(ticket, signal, answer => !('usage' in answer))
+    this.store.set(KV.meters.ticket(ticket), { limit, route })
+    const result = await answer
+    if ('error' in result) throw new Error(`The gateway could not give the Ticket a meter key: ${result.error}`)
+  }
+
+  /**
+   * End `ticket`'s key: the gateway revokes it, then reads its spend, which this returns. A Ticket that asked for no key
+   * returns undefined at once.
+   * @throws Error with the gateway's reason when it could not, or the abort reason of `signal`; the gateway tries again later.
+   */
+  async end(ticket: string, signal: AbortSignal): Promise<TicketUsage | undefined> {
+    const entry = this.store.get(KV.meters.ticket(ticket))
+    if (!entry) return undefined
+    const answer = this.next(ticket, signal, answer => !('provider' in answer))
+    const { error: _error, ...rest } = entry
+    this.store.set(KV.meters.ticket(ticket), { ...rest, end: true })
+    const result = await answer
+    if ('error' in result) throw new Error(`The gateway could not end the Ticket's meter key: ${result.error}`)
+    return (result as { usage: TicketUsage }).usage
+  }
+
+  /**
+   * Record the gateway's answer for `ticket`.
+   * @returns false when the Ticket asked for nothing, or the answer is not one it waits for.
+   */
+  answer(ticket: string, answer: MeterAnswer): boolean {
+    const entry = this.store.get(KV.meters.ticket(ticket))
+    if (!entry) return false
+    if ('provider' in answer) {
+      if (entry.end || answer.provider !== ticketProviderId(ticket)) return false
+      const { error: _error, ...rest } = entry
+      this.store.set(KV.meters.ticket(ticket), { ...rest, keyed: true })
+    } else if ('usage' in answer) {
+      if (!entry.end || answer.usage.ticket !== ticket) return false
+      this.store.delete(KV.meters.ticket(ticket))
+    } else if (!entry.end) {
+      // An ending key stays asked for, so the gateway revokes it once it can.
+      this.store.set(KV.meters.ticket(ticket), { ...entry, error: answer.error })
+    }
+    for (const listener of [...this.listeners.get(ticket) ?? []]) listener(answer)
+    return true
+  }
+
+  /** The next answer for `ticket` that `wanted` accepts, or the abort reason of `signal`. */
+  private next(ticket: string, signal: AbortSignal, wanted: (answer: MeterAnswer) => boolean): Promise<MeterAnswer> {
+    return new Promise((resolve, reject) => {
+      const listeners = this.listeners.get(ticket) ?? new Set()
+      this.listeners.set(ticket, listeners)
+      const stop = () => {
+        listeners.delete(listener)
+        if (!listeners.size) this.listeners.delete(ticket)
+        signal.removeEventListener('abort', abort)
+      }
+      const listener = (answer: MeterAnswer) => { if (wanted(answer)) { stop(); resolve(answer) } }
+      const abort = () => { stop(); reject(signal.reason) }
+      if (signal.aborted) { reject(signal.reason); return }
+      listeners.add(listener)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+  }
+}

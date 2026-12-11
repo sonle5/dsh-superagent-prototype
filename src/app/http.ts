@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { DEPLOYMENT_ROUTES, THREAD_FILTERS, TICKET_FILTERS, matchesRoute, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { DEPLOYMENT_ROUTES, INTERNAL_ROUTES, THREAD_FILTERS, TICKET_FILTERS, matchesRoute, type Api, type ApiResponse,
+  type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -34,6 +35,7 @@ import { ProviderControlError, addProxyProvider, providerControl, resetProvider,
   setProviderCredential } from './providers.ts'
 import { LIMITS } from '../limits.ts'
 import type { LimitHolds } from './limit-holds.ts'
+import { MeterAnswer, type TicketMeters } from './ticket-meter.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -47,6 +49,8 @@ export interface HttpHost {
   readonly executor: Pick<DshExecutor, 'activeCount' | 'recoverWorkspace' | 'workspaceState'>
   /** The model routes and GitHub tokens whose latest call failed a shared limit. */
   readonly limits: Pick<LimitHolds, 'list' | 'resumeAll' | 'githubWaiting' | 'budget'>
+  /** The Ticket meter keys this deployment's Tickets asked the gateway for. */
+  readonly meters: Pick<TicketMeters, 'wants' | 'answer'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -297,6 +301,8 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
       return savePrompts(runtime, request.config, request.baseRevision, 'panel')
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
+    'GET meter': () => ({ tickets: runtime.meters.wants() }),
+    'PUT meter/:ticket': async ({ params, body }) => ({ accepted: runtime.meters.answer(params.ticket, MeterAnswer.parse(await body())) }),
   }
 }
 function controllerRoutes(fleet: Fleet): ControllerRoutes {
@@ -489,6 +495,10 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
         }
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
+        // A signed-in client gets no further than the routes it may use: the gateway's own come with the native capability.
+        if ((INTERNAL_ROUTES as readonly string[]).includes(route.key) && !matchesNativeToken(stateDir, req.headers[INTERNAL_HEADER])) {
+          throw new RouteError(404, 'Unknown operation')
+        }
         const query = Object.fromEntries(url.searchParams)
         json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
       } catch (error) { json(res, ...failure(error)) }

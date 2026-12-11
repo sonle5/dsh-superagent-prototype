@@ -24,7 +24,7 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
 
-When a Ticket ends, the finish command, if one is set, runs once with `sh` in the execution root, after the worker's background work stopped and before its directory is removed. It has ten minutes, so longer work, such as collecting a record the worker did not write, starts detached. A failed finish command sets a `worker` health error, and the directory is removed as usual.
+When a Ticket ends, the finish command, if one is set, runs once with `sh` in the execution root, after the worker's background work stopped and before its directory is removed. It has ten minutes, so longer work, such as collecting a record the worker did not write, starts detached. A failed finish command sets a `worker` health error, and the directory is removed as usual. A metered Ticket's finish command runs after its spend is read, and receives it (see Token budget below).
 
 An ended Ticket's directory is removed only when neither it nor a git repository nested in it holds uncommitted changes, untracked files or a commit that no ref of its remotes, as `git ls-remote` lists them, holds. Otherwise the directory stays and the main Session receives an `unpushed_work` notice that names it and lists the work; a kept directory is a notice, not a `worker` health error, which only a failing check or removal sets. A sweep at startup and every 10 minutes checks kept directories again, removes those that hold nothing a remote lacks any more, and sends a `workspace_removed` notice.
 
@@ -57,6 +57,12 @@ The review `git` shim refuses a `git push` run through it in the Ticket director
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
 A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+
+### Token budget
+
+With `executor.tokenBudget` set to a path inside the Ticket directory, every Ticket is metered. After preparation, a launch reads that file's `budget_tokens: {input, output}` and asks the gateway, which alone can mint keys, for a meter key with those limits. The gateway adds a provider profile `dsh-ticket-<ticket id>` that copies the provider of the Executor model and calls the person's meter with the key. The Ticket's worker and every subagent it starts take that profile, whatever route they name; the Executor model's provider must call the person's model proxy, the only upstream the meter forwards to. A missing or invalid file, an Executor without a model, or a key the gateway refuses fails the launch; a key that does not come within two minutes, as on a deployment no gateway serves, is a passing failure the launch tries again. No worker starts unmetered.
+
+The meter refuses a call once the Ticket's spend reaches either limit. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, limit}`, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
 
 ### Concurrency
 

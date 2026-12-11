@@ -16,6 +16,8 @@ const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 it('parses every supercompiler settings block and fits the prepare and finish commands in the executor', () => {
   const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish })
   expect(executor.blockedCommands).not.toContain('kubectl')
+  // Each Ticket's token budget is the pair prepare writes to its marker.
+  expect(executor.tokenBudget).toBe('.compiler-bench.json')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
   expect(policy.rules.map(rule => rule.id)).toEqual(['agentic-compiler'])
   const source = json('source-github.json') as { config: unknown }
@@ -345,12 +347,14 @@ it('prepare refuses an index entry whose context or namespace is not a plain nam
  * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
  * writes AGENT_RECORD, or with `agentFails` ends with an `error:` message in final.log and no record, `down` how many kubectl
  * calls fail first, `fails` makes the final finish.sh starts end with an `error:` message and no record, and `comments` the
- * bodies of the issue's comments so far. The waiter outlives the command, so `log`, `comment` and `waiter` read what it did
- * so far, unless `wait` makes the command wait for it.
+ * bodies of the issue's comments so far, and `spend` the Ticket meter's spend the deployment passes. The waiter outlives the
+ * command, so `log`, `comment`, `waiter` and `spendAtFinal`, the spend file the final finish.sh started found, read what it
+ * did so far, unless `wait` makes the command wait for it.
  */
 const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
 const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
-function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false } = {}) {
+function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false,
+  spend = undefined as string | undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
@@ -374,11 +378,13 @@ case $script in *"echo running"*)
   if [ -e "${join(root, 'agent')}" ]; then rm "${join(root, 'agent')}"; printf %s '${AGENT_RECORD}' >"${pod}/session/final.json"; fi;;
 esac
 sh -c "$script; wait" sh "${pod}" "$@"`)
-  // The final finish.sh starts, in the pod's session root: its record, or an error: line in final.log and no record.
-  stub('setsid', fails ? 'echo "error: the final suite failed"' : `printf %s '${RECORD}' >session/final.json`)
+  // The final finish.sh starts, in the pod's session root: its record, or an error: line in final.log and no record. It keeps
+  // the spend file it found at its start, which final reads once.
+  stub('setsid', `[ ! -e session/token_spend.json ] || cp session/token_spend.json "${join(root, 'spend-at-final')}"
+${fails ? 'echo "error: the final suite failed"' : `printf %s '${RECORD}' >session/final.json`}`)
   const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : ''
   const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1',
-    DSH_SUPERAGENT_GITHUB_NUMBER: '7', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' }
+    DSH_SUPERAGENT_GITHUB_NUMBER: '7', DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang', ...spend === undefined ? {} : { DSH_SUPERAGENT_TOKEN_SPEND: spend } }
   let ran: { status: number; output: string }
   try {
     ran = { status: 0, output: execFileSync('sh', ['-c', wait ? `${finish}\nwait` : finish], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }) }
@@ -387,8 +393,22 @@ sh -c "$script; wait" sh "${pod}" "$@"`)
     ran = { status: failed.status, output: failed.stderr }
   }
   return { ...ran, pod, log: () => read(log), comment: () => read(join(root, 'comment')),
-    waiter: () => read(join(root, '.local', 'state', 'supercompiler', 'tune-1.finish.log')) }
+    waiter: () => read(join(root, '.local', 'state', 'supercompiler', 'tune-1.finish.log')), spendAtFinal: () => read(join(root, 'spend-at-final')) }
 }
+
+it('finish writes the Ticket meter\'s spend where final reads it before the final it runs starts, and none without one', { timeout: 30_000 }, async () => {
+  const spend = '{"ticket":"0123456789abcdef0123456789abcdef","state":"revoked","inputTokens":1234,"outputTokens":56,"requests":3,'
+    + '"limit":{"inputTokens":40000000,"outputTokens":2000001}}'
+  const run = runFinish({ spend })
+  await vi.waitFor(() => expect(run.comment()).not.toBe(''), { timeout: 20_000 })
+  // final found the spend in place at its start, as the deployment read it.
+  expect(run.spendAtFinal()).toBe(spend)
+  expect(readFileSync(join(run.pod, 'session', 'token_spend.json'), 'utf8')).toBe(spend)
+  const none = runFinish()
+  await vi.waitFor(() => expect(none.comment()).not.toBe(''), { timeout: 20_000 })
+  expect(none.spendAtFinal()).toBe('')
+  expect(existsSync(join(none.pod, 'session', 'token_spend.json'))).toBe(false)
+})
 
 it('finish runs final and posts its record when the Ticket ended with none, from a waiter that outlives the command', { timeout: 30_000 }, async () => {
   const run = runFinish()

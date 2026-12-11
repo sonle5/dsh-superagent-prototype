@@ -173,7 +173,7 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `launch` | DshExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; a failed prepare command that cleared its directory runs again on the same backoff up to `executor.prepareRetries` times; any other failure fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
+| `launch` | DshExecutor | Launches a pending Assignment: prepare command, the Ticket's meter key when `executor.tokenBudget` is set, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; a failed prepare command that cleared its directory runs again on the same backoff up to `executor.prepareRetries` times; any other failure fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
 | `delivery` | DshExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
@@ -207,6 +207,8 @@ Each launch arms an in-process check that runs every `executor.silenceMinutes`: 
 
 Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. Normalized `TIMEOUT`, `TRANSPORT`, `SERVER` and `EMPTY_RESPONSE` failures use the same path, as does a turn that reaches its output-token ceiling. A provider cooldown is held in place (above); any other spent shared limit on a named route (an HTTP 429, a rate limit or a quota) holds that route instead, keeping the ticket open and claimed until a probe turn on the route works (see [003 Execution](003-execution.md)); a 401 or a credential that cannot be used fails the ticket. The final failed Report retains the provider route, model, failure stage, Executor attempt and provider retry count for the panel. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
+With `executor.tokenBudget` set, a launch waits for the Ticket's meter key (`TicketMeters`, `src/app/ticket-meter.ts`) before its Session starts; the gateway gives it through the native-capability `GET meter` and `PUT meter/:ticket` routes. An ended Ticket's key ends before its finish command runs, which receives the spend the gateway read. A meter refusal of a call past the budget reports the Ticket `dropped`.
+
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
 ### MasterAssessor
@@ -235,7 +237,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model; a model-setting save retargets the live Sessions of that role for their next request. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model; a model-setting save retargets the live Sessions of that role for their next request. A metered Ticket's worker and its subagents take the Ticket's meter profile in place of the Executor model's provider. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
@@ -336,6 +338,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/limit-holds.ts` | `LimitHolds`: the stored holds on model routes and GitHub tokens, their probes on backoff and stated reset times, the GitHub budgets every response updates, and Resume now |
+| `src/app/ticket-meter.ts` | `TicketMeters`: each metered Ticket's key and spend as the deployment asks the gateway for them, the route its worker takes, and `readBudget` |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and applies the current role model to a Session's next request |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
@@ -347,8 +350,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: signed-panel or native-capability admission, the same-origin check, request limits, one status per kind of failure and validated forwarding to registered deployment APIs; in control mode, the gateway sign-in, person/deployment onboarding and credential proxy routes |
-| `src/app/providers.ts` | Deployment-scoped provider and model management over DSH's native settings, provider catalog and credential APIs; transactional migration behind the protected model proxy, versioned deployment keys, secret redaction, conflict mapping and user-layer reset |
-| `src/app/gateway.ts` | The `/gateway` routes: GitHub device sign-in, organization membership or deployed-repository collaborator admission, a signed gateway session, the per-person server registry, self-service person/deployment onboarding, fixed agent- and model-credential operations, deployment-id management forwarding, and authenticated native HTTP and WebSocket forwarding |
+| `src/app/providers.ts` | Deployment-scoped provider and model management over DSH's native settings, provider catalog and credential APIs; transactional migration behind the protected model proxy, versioned deployment keys, a Ticket's meter profile and key, secret redaction, conflict mapping and user-layer reset |
+| `src/app/gateway.ts` | The `/gateway` routes: GitHub device sign-in, organization membership or deployed-repository collaborator admission, a signed gateway session, the per-person server registry, self-service person/deployment onboarding, fixed agent- and model-credential operations, the Ticket meter keys each deployment asks for, deployment-id management forwarding, and authenticated native HTTP and WebSocket forwarding |
 | `src/app/fleet.ts` | The local fleet registry; controller gateway sign-in state; aggregate reads from local and gateway deployments; native-capability and gateway-session credentials; protected model-proxy operations; the one-click Claude localhost callback listener; person/deployment onboarding and credential proxies; stopped-versus-unreachable status; recent log tails; and lifecycle actions restricted to registered local DSH profiles |
 | `src/app/native-auth.ts` | The private per-deployment capability shared by the controller and repository halves of native Session routing |
 | `src/app/native-aggregate.ts` | Deployment-scoped Session, Workspace and Remote-event identities; request-owner selection; inbound and outbound identity remapping; repository-prefixed titles; and bounded Session-list and search merges |
@@ -445,14 +448,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/limit-holds.spec.ts` | Holds on model routes and GitHub tokens, their probes, a settings switch, Resume now, and a GitHub budget down to its reserve |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
-| `tests/gateway.spec.ts` | The public gateway: GitHub device and organization sign-in, session-cookie and native-token issuance, per-person registry isolation, self-service onboarding, agent- and model-credential provisioning, trusted-controller enforcement, same-origin admission, and deployment management/native HTTP/WebSocket forwarding |
+| `tests/gateway.spec.ts` | The public gateway: GitHub device and organization sign-in, session-cookie and native-token issuance, per-person registry isolation, self-service onboarding, agent- and model-credential provisioning, Ticket meter keys and spends, trusted-controller enforcement, same-origin admission, and deployment management/native HTTP/WebSocket forwarding |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/cooldown.spec.ts` | A model provider cooling down: the turn retried in place, one deployment-wide notice, no result while the Ticket survives, and the silent-worker look that does not blame it |
 | `tests/http.spec.ts` | Management admission, same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters, queries, gateway sign-in/onboarding proxies and the validated deployment-management proxy |
 | `tests/fleet.spec.ts` | Fleet registry validation, aggregation from independent deployments, gateway sign-in and onboarding proxies, native-capability forwarding, protected-proxy and one-click Claude callback flows, stopped-versus-unreachable status, log tails, managed-target lookup and fixed-profile lifecycle invocation |
 | `tests/onboarding-helper.spec.ts` | The fixed privileged helper’s dry-run plans: derived person and protected-proxy users, per-person deployment units and health/recovery timers, token directories, agent CLI wrappers and invalid input rejection |
-| `tests/model-meter.spec.ts` | The per-Ticket token meter against a fake provider: refusal before forwarding once the limit is spent, stream usage, the ledger across restarts, revoked keys, the spend reader and the helper’s Ticket-key actions |
+| `tests/model-meter.spec.ts` | The per-Ticket token meter against a fake provider: refusal before forwarding once the limit is spent, stream usage, the ledger across restarts, revoked keys, the spend reader, the helper’s Ticket-key actions, and the Executor's reading of its refusal |
+| `tests/ticket-meter.spec.ts` | A metered Ticket's key and end as the gateway is asked for them: answers, errors, aborts, restarts, the route its worker takes and the budget file |
 | `tests/native-aggregate.spec.ts` | Aggregate identity round trips and validation, request-tree remapping, owner detection, title projection prefixing and bounded Session-search merging |
 | `tests/native-routing.spec.ts` | Deployment-aware native API and Remote-mux URL construction, Desktop-baseline gating, and remote-state path ownership |
 | `tests/native-proxy.spec.ts` | End-to-end aggregate HTTP and WebSocket routing across deployments: Session/search and Workspace/control/event aggregation, owner routing, partial availability and timeouts, title normalization, interactive uplinks and cancellation, per-stream event correlation, capability and origin rejection, operator-peer authentication and teardown |
@@ -477,9 +481,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/panel-access.spec.tsx` | Human cloud session, agent credential, protected model gateway, one-click Claude login, deployment protection and effective role routes |
 | `tests/panel-providers.spec.tsx` | Provider and model onboarding, redacted credentials, write-only key replacement, revision refusal, reset and deployment isolation |
-| `tests/provider-control.spec.ts` | DSH provider and credential adapter reads, writes, transactional protected-proxy migration, secret redaction, conflict mapping and user-layer reset |
+| `tests/provider-control.spec.ts` | DSH provider and credential adapter reads, writes, transactional protected-proxy migration, a Ticket's meter profile, secret redaction, conflict mapping and user-layer reset |
 | `tests/cloud-systemd.spec.ts` | The cloud gateway unit keeps DSH's one-time web login stdout token out of the shared journal |
-| `tests/supercompiler-profile.spec.ts` | The `examples/supercompiler` profile parses as Executor, Policy, GitHub Source and prompt settings; its prepare command reads the issue's GPU-hour budget, creates the Ticket worktree and starts `compiler-bench zero`, and fails clearly without a budget |
+| `tests/supercompiler-profile.spec.ts` | The `examples/supercompiler` profile parses as Executor, Policy, GitHub Source and prompt settings; its prepare command reads the issue's GPU-hour budget, creates the Ticket worktree and starts `compiler-bench zero`, and fails clearly without a budget; its finish command writes the Ticket meter's spend where final reads it before starting final |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |

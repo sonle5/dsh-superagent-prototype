@@ -10,6 +10,7 @@ import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } f
 import type { TicketListView } from './views/tickets.ts'
 import type { ClusterConnectForm, FleetDeploymentList, FleetView } from './fleet.ts'
 import type { ProviderControlView } from './providers.ts'
+import type { MeterAnswer, MeterWant } from './ticket-meter.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -194,6 +195,10 @@ export interface Api {
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
+  /** What this deployment's metered Tickets need from the gateway (`TicketMeters`). */
+  'GET meter': { response: { tickets: MeterWant[] } }
+  /** The gateway's answer for one metered Ticket; `accepted` is false when the Ticket waits for no such answer. */
+  'PUT meter/:ticket': { body: MeterAnswer; response: { accepted: boolean } }
 }
 export const FLEET_ROUTES = [
   'GET fleet',
@@ -259,9 +264,16 @@ export const DEPLOYMENT_ROUTES = [
   'POST prompts/preview',
 ] as const satisfies readonly Exclude<keyof Api, typeof FLEET_ROUTES[number]>[]
 
+/**
+ * Routes only the gateway calls, with the deployment's native capability: neither the gateway nor Fleet forwards them for a
+ * client, and the deployment refuses them without that capability.
+ */
+export const INTERNAL_ROUTES = ['GET meter', 'PUT meter/:ticket'] as const satisfies readonly Exclude<keyof Api,
+  typeof FLEET_ROUTES[number] | typeof DEPLOYMENT_ROUTES[number]>[]
+
 type Assert<T extends true> = T
-type _AllApiRoutesAreClassified = Assert<Exclude<keyof Api, typeof FLEET_ROUTES[number] | typeof DEPLOYMENT_ROUTES[number]> extends never
-  ? true : false>
+type _AllApiRoutesAreClassified = Assert<Exclude<keyof Api, typeof FLEET_ROUTES[number] | typeof DEPLOYMENT_ROUTES[number]
+  | typeof INTERNAL_ROUTES[number]> extends never ? true : false>
 
 /** Match a method and already split path against one of the compiled route declarations. */
 export function matchesRoute<T extends string>(routes: readonly T[], method: string, segments: readonly string[]): boolean {

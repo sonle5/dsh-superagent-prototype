@@ -13,7 +13,8 @@ export POSTED='gh api --paginate "repos/$R/issues/$N/comments" --jq ".[].body" |
 S=$(kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$LOOK" sh "$ROOT") || S="no answer"
 [ "$S" != done ] || ! sh -c "$POSTED" || { echo "finish: #$N names $ROOT/session/final.json"; exit 0; }
 # Final runs for hours, so a detached waiter lets a running turn 0 or final end, runs final unless one wrote the record, and
-# posts the record, or final.log's tail when final wrote none.
+# posts the record, or final.log's tail when final wrote none. Before its final it writes the spend the Ticket meter gave
+# (DSH_SUPERAGENT_TOKEN_SPEND, #482 Change 6) to session/token_spend.json, which final reads once, at its start.
 W=$(cat <<'EOF'
 pod() { s=$1; shift; kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$s" sh "$ROOT" "$@"; }
 post() { { printf '%s\n\n```%s\n' "$1" "$2"; pod "$3"; printf '\n```\n'; } | gh issue comment "$N" -R "$R" --body-file -; }
@@ -22,6 +23,7 @@ for _ in $(seq 4320); do
   case $(pod "$LOOK" || echo "no answer") in
   (done) sh -c "$POSTED" || post "The record of \`compiler-bench final\`, \`$ROOT/session/final.json\`, posted by the deployment's finish command because the Ticket ended with none posted (sonle5/nexus-compiler#482):" json 'head -c 60000 "$1/session/final.json"'; exit;;
   (idle) if [ -n "$ran" ]; then post "\`compiler-bench final\`, run by the deployment's finish command after the Ticket ended (sonle5/nexus-compiler#482), wrote no record. The end of \`$ROOT/final.log\`:" '' 'tail -n 40 "$1/final.log"'; exit 1; fi
+    { [ -z "${DSH_SUPERAGENT_TOKEN_SPEND:-}" ] || printf %s "$DSH_SUPERAGENT_TOKEN_SPEND" | pod 'mkdir -p "$1/session" && cat >"$1/session/token_spend.json"'; } &&
     pod 'cd "$1" && { setsid nohup python3 -m nexus_compiler compiler-bench final --root "$1" --ended "$2" >final.log 2>&1 </dev/null & echo $! >pid; }' \
       "the Ticket ended with no final record; the deployment's finish command ran final (sonle5/nexus-compiler#482)" && ran=1;;
   esac

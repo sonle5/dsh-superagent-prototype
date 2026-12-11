@@ -5,6 +5,7 @@
   "prepare": "",
   "prepareRetries": 2,
   "finish": "",
+  "tokenBudget": ".compiler-bench.json",
   "silenceMinutes": 0,
   "blockedCommands": [
     "docker",

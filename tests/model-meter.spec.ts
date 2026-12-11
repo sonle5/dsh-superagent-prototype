@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { budgetSpent } from '../src/executor/dsh.ts'
 
 const meter = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-model-meter')
 const onboard = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
@@ -104,6 +105,10 @@ print(json.dumps({"calls": calls, "auth": [item["auth"] for item in seen]}))
   } })
   // The refused call never reached the provider, and the Ticket key itself was never forwarded.
   expect(result.auth).toEqual(Array(3).fill('Bearer upstream-secret'))
+  // The Executor ends the Ticket on this refusal, as the model client reports it, and not on a provider's own quota error.
+  expect(budgetSpent(new Error(`403 ${result.calls[3]!.text}`))).toBe(true)
+  expect(budgetSpent(new Error('429 {"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}')))
+    .toBe(false)
 })
 
 it('asks a stream for usage and records it from the final chunk', () => {
@@ -180,10 +185,10 @@ print(json.dumps({"revoked": call(server, "ticket-key", {})["status"],
   expect(usage).toMatchObject({ state: 'revoked', inputTokens: 0, limit: { inputTokens: 1000 } })
 })
 
-it('mints a Ticket key with a limit, revokes it, and keeps the limit for the reader', () => {
+it('mints a Ticket key with a limit, revokes it, keeps the limit for the reader, and re-keys a resumed Ticket', () => {
   const baseDir = mkdtempSync(join(tmpdir(), 'dsh-model-meter-helper-'))
   const result = JSON.parse(execFileSync('python3', ['-c', [
-    'import json, runpy, sys',
+    'import hashlib, json, runpy, sys',
     'from pathlib import Path',
     'module = runpy.run_path(sys.argv[1])',
     'for name in ("ticket_key_create", "ticket_key_revoke", "update_tickets"):',
@@ -204,29 +209,41 @@ it('mints a Ticket key with a limit, revokes it, and keeps the limit for the rea
     '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'except module["OnboardingError"] as error:',
     '    unset = str(error)',
-    '(state / "meter.json").write_text("{}")',
+    '(state / "meter.json").write_text(json.dumps({"port": 8411}))',
     'created = module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'stored = json.loads((state / "tickets.json").read_text())[sys.argv[3]]',
     'try:',
     '    module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
     'except module["OnboardingError"] as error:',
     '    twice = str(error)',
+    '(state / "usage.jsonl").write_text(json.dumps({"ticket": sys.argv[3], "inputTokens": 3, "outputTokens": 1}) + "\\n")',
     'revoked = module["ticket_key_revoke"](request, False)',
     'usage = module["ticket_usage"](request, False)',
+    'again = module["ticket_key_create"]({**request, "limit": {"inputTokens": 5, "outputTokens": 6}}, False)',
+    'rekeyed = json.loads((state / "tickets.json").read_text())[sys.argv[3]]',
     'print(json.dumps({"unset": unset, "prefix": created["value"].startswith("dsh-t-" + sys.argv[3] + "-"),',
-    '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "twice": twice,',
-    '    "revoked": revoked, "usage": usage, "reader": commands[0][4:7]}))',
+    '    "plain": created["value"] in json.dumps(stored), "limit": created["limit"], "baseURL": created["ticketBaseURL"],',
+    '    "twice": twice, "revoked": revoked, "usage": usage, "reader": commands[0][4:7],',
+    '    "again": again["value"] != created["value"] and "revoked" not in rekeyed',
+    '        and rekeyed["keyHash"] == hashlib.sha256(again["value"].encode()).hexdigest(),',
+    '    "resumed": module["ticket_usage"](request, False)}))',
   ].join('\n'), onboard, baseDir, ticket, meter], { encoding: 'utf8' }))
 
   expect(result).toEqual({
     unset: 'Ticket meter is not set up; run meter-ensure first',
     prefix: true, plain: false, limit: { inputTokens: 5, outputTokens: 6 },
+    // The gateway points the Ticket's provider here; the port is the one meter-ensure gave the meter.
+    baseURL: 'http://127.0.0.1:8411/v1',
     twice: 'Ticket already has a key',
     revoked: { ticket, revoked: true },
-    usage: { ticket, state: 'revoked', inputTokens: 0, outputTokens: 0, requests: 0,
+    usage: { ticket, state: 'revoked', inputTokens: 3, outputTokens: 1, requests: 1,
       limit: { inputTokens: 5, outputTokens: 6 } },
     // The root helper never loads the checkout's meter; the models user runs it in an isolated interpreter.
     reader: ['/usr/bin/python3', '-I', '/opt/dsh-superagent/scripts/dsh-superagent-model-meter'],
+    // A resumed Ticket gets a new key in place of the revoked one, and its earlier spend still counts against the limit.
+    again: true,
+    resumed: { ticket, state: 'active', inputTokens: 3, outputTokens: 1, requests: 1,
+      limit: { inputTokens: 5, outputTokens: 6 } },
   })
 })
 

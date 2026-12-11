@@ -8,6 +8,7 @@ import type { SettingsSave } from './policy.ts'
 import type { Budget, Hold } from './app/limit-holds.ts'
 import type { ProviderCooldown } from './core/model.ts'
 import type { Retry } from './sources/github.ts'
+import type { MeterEntry } from './app/ticket-meter.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -35,6 +36,8 @@ export const KV = {
   runtime: { masterId: record<string>('master-id'), modelCooldown: record<ProviderCooldown>('model-cooldown') },
   /** Limit holds: the model routes and GitHub tokens whose latest call failed a shared limit, until a probe works or a person resumes them. */
   limits: { holds: record<Hold[]>('limit-holds') },
+  /** Ticket meter keys: what each metered Ticket asked the gateway for, until its key ended (`TicketMeters`). */
+  meters: { ticket: family<MeterEntry, [ticket: string]>('ticket-meter:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

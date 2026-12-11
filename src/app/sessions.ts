@@ -19,6 +19,7 @@ import { applyRoleModel as applyAgentRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
+import type { TicketMeters } from './ticket-meter.ts'
 import type { LimitHolds, RouteIdentity } from './limit-holds.ts'
 import { KV } from '../kv.ts'
 import type { ProviderCooldown } from '../core/model.ts'
@@ -51,6 +52,8 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Records how a probe turn's route stood: a turn that worked ends the route's hold, one that failed holds it again. */
   readonly limits: Pick<LimitHolds, 'probeEnded'>
+  /** The route on which a metered Ticket's worker and its subagents reach the model: its meter key's. */
+  readonly meters: Pick<TicketMeters, 'route'>
 }
 
 /**
@@ -211,7 +214,8 @@ export class Sessions {
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     // A probe Session runs on no role's route of its own: each probe retargets it to the route it checks.
-    await applyAgentRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : role === 'worker' ? settings.executor.model : null)
+    await applyAgentRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model
+      : role === 'worker' ? this.workerModel(id, settings.executor.model) : null)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -240,7 +244,13 @@ export class Sessions {
         agents.set(result.agent.id, result.agent)
       }
     }
-    await Promise.all([...agents.values()].map(agent => applyAgentRoleModel(ctx, agent, model)))
+    await Promise.all([...agents.values()].map(agent => applyAgentRoleModel(ctx, agent, role === 'worker' ? this.workerModel(agent.id, model)
+      : model)))
+  }
+  /** The route of worker Session `id` for the Executor route `model`: a metered Ticket's goes through its meter key. */
+  private workerModel(id: string, model: RoleModel | null): RoleModel | null {
+    const ticketId = ticketOfSession(id)
+    return ticketId === undefined ? model : this.host.meters.route(ticketId, model)
   }
   /**
    * The spare probe Session `sessionId`, made for its first probe under the same locked-down worker preset as a Ticket's and
@@ -427,13 +437,13 @@ export class Sessions {
     const ctx = this.ctx, host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+    if (!master && !ticket) { await this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     // The health entry counts the workers waiting for a provider, which DSH decorates after the event that told of it.
     queueMicrotask(() => { if (!this.host.closing()) this.updateModelHealth() })
     const settings = host.store.settings()
-    await applyAgentRoleModel(ctx, agent, master ? settings.eval.model : settings.executor.model)
+    await applyAgentRoleModel(ctx, agent, master ? settings.eval.model : this.workerModel(agent.id, settings.executor.model))
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
@@ -499,10 +509,11 @@ export class Sessions {
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
-   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
-   * it is.
+   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. A metered ticket's
+   * subagent reaches the model through the ticket's meter key, also one started on another route. Any other agent is left
+   * as it is.
    */
-  private limitSubagent(agent: Agent): void {
+  private async limitSubagent(agent: Agent): Promise<void> {
     let parent = agent.session.header.parentSession
     // Up the subagents' parents to the worker, which are loaded while their subagents run.
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
@@ -511,6 +522,10 @@ export class Sessions {
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    const { provider, model, reasoningEffort } = agent.options
+    const own = provider && model ? { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } : null
+    const route = this.host.meters.route(ticketId, own)
+    if (route && route.provider !== own?.provider) await applyAgentRoleModel(this.ctx, agent, route)
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
