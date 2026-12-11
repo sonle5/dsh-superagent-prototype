@@ -1404,6 +1404,17 @@ it('keys a ticket with the budget its directory states before its worker starts,
   // The save retargets the workers alone, whose Session ids name their ticket; DSH names a subagent's Session with an id of
   // its own, so a bound subagent stays on the meter.
   expect(selections('child-1')).toEqual([{ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }])
+  // DSH restores a subagent that is no longer live as a new Agent, on the route its descriptor recorded, its own, and
+  // announces it again, awaiting the listeners before its first step: the restored subagent takes the meter again.
+  const events = (runtime as unknown as { ctx: Context }).ctx
+  await events.parallel('agent/disposed', { agent: agents.get('child-1') } as never)
+  agents.delete('child-1')
+  await create({ sessionId: 'child-1' })
+  const restored = agents.get('child-1')! as unknown as { options: object; session: { header: { parentSession?: string } } }
+  restored.options = { provider: 'one-nexus', model: 'glm-5.3' }
+  restored.session.header = { parentSession: sessionId }
+  await events.parallel('agent/created', { agent: restored } as never)
+  expect(selections('child-1')).toEqual([{ provider: `dsh-ticket-${ticket.id}`, model: 'claude-opus-5-5' }])
 })
 
 it('ends a metered ticket\'s key once it ended and runs the finish command with the spend the gateway read, before its workspace goes', async () => {
