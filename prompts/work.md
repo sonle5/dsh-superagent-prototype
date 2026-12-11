@@ -38,6 +38,7 @@ Push the ticket branch at its first commit, before a PR or passing checks; every
 Verify an existing PR's author, head branch and remote before updating it or opening a separate PR.
 Do not delete ticket directories or rewrite unrelated branches.
 Keep scratch files, monitors and logs outside the ticket directory, such as in `$TMPDIR`: untracked files keep an ended ticket's directory.
+A repository you need, such as the head of a PR you review, is checked out in the ticket directory, cloned there when it is empty; never clone or install packages under `$TMPDIR`, where they outlive the ticket.
 Review changes and run relevant checks.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
 Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
