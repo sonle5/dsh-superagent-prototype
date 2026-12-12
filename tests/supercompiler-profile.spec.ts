@@ -262,6 +262,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
   // sonle5/nexus-compiler#635: a window holds its GPUs' CPU socket, so windows on one socket take turns and wait in cost.gate_wait_seconds.
   for (const text of ['A window also holds its GPUs\' CPU socket until it drains', 'and they wait for it (sonle5/nexus-compiler#635)', 'pairs whose GPUs share a socket measure one at a time']) expect(skill).toContain(text)
+  // sonle5/nexus-compiler#635: the final waits for turn 0's GPUs while another workload claims one, and final.log names them each minute.
+  for (const text of ['the rest of their CPU socket, and while another workload claims one of them it waits', 'final.log says each minute which GPUs are claimed and for how long', 'That wait is not a fault: keep waiting.']) expect(skill).toContain(text)
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
   expect(skill).toMatch(/compiler-bench final "\$@" >final\.log 2>&1 <\/dev\/null & echo \$! >pid; }' sh "\$ROOT" \\\n  --root "\$ROOT"\n```/)
   // #127 L21: turn 0 and final, each detached, record their pid in one file, and the watcher reports either one that died writing neither line (no pgrep in the pod).
