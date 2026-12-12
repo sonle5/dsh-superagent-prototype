@@ -96,7 +96,7 @@ After each turn, comment on the issue in two or three lines: the turn, the tripl
 
 ## What a turn costs
 
-Price each idea from this session's own costs before you choose it. Another session's figures don't carry over: the same kind of turn costs differently on another model, chip or launch. Each kind pays for:
+The kinds of turn differ in cost by as much as a cold boot and a quality eval, and the prices are this session's own: another session's figures don't carry over, since the same kind of turn costs differently on another model, chip or launch. Each kind pays for:
 
 - **A forward on a pair with a warm fast-tier engine** (`hot_reload`): two fast-tier jobs on that engine's slice, each a swap, the request window (and a prefill window with `--prefill`) and a restore; about every fifth such turn, one more job that times the stock forward.
 - **A pair's first forward**: the same, after the pair's fast engine boots at the tuned depth, if any, and runs its nulls, more of them on a node's first fast engine, until 8 are pooled there.
@@ -110,7 +110,7 @@ The measured prices are in the session:
 - `pod cat "$ROOT/session/cost.json"`, per kind (`turns`, `wall_seconds`, `gpu_hours`), with `idle_gpu_hours`;
 - `queue.job_times` per tier, in the latest feedback.
 
-A kind with no turns yet has no price. Price it after its first turn, and price again as the figures change.
+A kind has no price until its first turn, and its price changes as the figures do.
 
 ## Order of turns
 
