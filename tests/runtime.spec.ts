@@ -29,7 +29,7 @@ import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
 import { IM_WORDS } from '../src/infra/text.ts'
 import { observePull, pullOf } from '../src/sources/github-pull.ts'
-import { agentIdentity, agentVariables, credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { agentIdentity, agentVariables, credentialHelper, ticketTemp, workerGitConfig } from '../src/infra/environment.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
@@ -79,6 +79,8 @@ async function receive(trigger: Trigger, target = runtime) {
   return result
 }
 let services: Record<string, unknown>
+type ShellEnvContributor = { name: string; resolve: (execution: { agent?: unknown }) => Record<string, string> }
+let contributors: ShellEnvContributor[]
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
@@ -211,7 +213,9 @@ beforeEach(async () => {
   }
   jobs = jobRegistry()
   const connection = { requestRejection: () => undefined, authenticatedUrl: (base: string) => `${base}/login` }
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller,
+  contributors = []
+  const shellEnv = { register: (contributor: ShellEnvContributor) => { contributors.push(contributor); return () => { contributors.splice(contributors.indexOf(contributor), 1) } } }
+  services = { agents, shellEnv, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller,
     agentDefaultModel: { currentSelection: () => ({ provider: 'host', model: 'default' }) },
     sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, connection, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
@@ -1593,6 +1597,28 @@ it('keeps an ended ticket\'s workspace that holds only an untracked file without
   await vi.waitFor(() => expect(removals()).toEqual([expect.objectContaining({ argv: expect.arrayContaining([kept]) })]))
   await vi.waitFor(() => expect(injected()).toContain('workspace_removed'))
   expect(runtime.health.worker?.state).not.toBe('error')
+})
+
+it('gives the shell commands of a ticket\'s worker and its subagents the ticket\'s temporary directory, and removes it when the ticket ends, also with the workspace kept', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
+  const temp = ticketTemp(directory, name)
+  const resolve = (agent?: unknown) => contributors[0]!.resolve({ agent })
+  expect(contributors.map(contributor => contributor.name)).toEqual(['dsh-superagent'])
+  expect(resolve(agents.get(sessionId))).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  // A subagent of the worker's subagent reaches the ticket through its parents.
+  agents.set('subagent-1', { id: 'subagent-1', session: { header: { parentSession: sessionId } } } as never)
+  expect(resolve({ id: 'subagent-2', session: { header: { parentSession: 'subagent-1' } } })).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  agents.delete('subagent-1')
+  expect(resolve(agents.get(runtime.masterId))).toEqual({})
+  expect(resolve()).toEqual({})
+  mkdirSync(join(temp, 'pytest-of-agent', 'pytest-0'), { recursive: true })
+  answers[`sh -c ${UNPUSHED_WORK} sh ${workspace}`] = '?? notes.md\n'
+  runtime.engine.stopTicket(ticket.id)
+  await runtime.idle()
+  await vi.waitFor(() => expect(existsSync(temp)).toBe(false))
+  const removals = subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[] }).filter(spec => spec.argv[0] === 'sh' && spec.argv[2]!.includes('rm -rf'))
+  expect(removals).toEqual([])
 })
 
 it('reports a check of unpushed work that fails with no output as what it was doing, not as the script it ran', async () => {

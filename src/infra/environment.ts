@@ -20,6 +20,15 @@ const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Wr
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
+/** File that each non-interactive `bash` reads before its command, through `BASH_ENV`: it sets `TMPDIR` from `TICKET_TMPDIR`. */
+export const workerBashEnv = (stateDir: string): string => join(stateDir, 'worker-bash-env')
+/**
+ * A ticket's temporary directory, named after its worktree. It lies outside the ticket's directory, so git never lists what it
+ * holds and the unpushed-work check never keeps a workspace for it.
+ */
+export const ticketTemp = (stateDir: string, name: string): string => join(stateDir, 'ticket-tmp', name)
+/** The `DSH_*` variable that DSH sets on each shell command of a ticket's worker and its subagents: the ticket's `ticketTemp`. */
+export const TICKET_TMPDIR = 'DSH_SUPERAGENT_TMPDIR'
 /** Directory of the review tickets' markers: one file per ticket, named by its worktree, holding its directory's physical path. */
 export const reviewTickets = (stateDir: string): string => join(stateDir, 'review-tickets')
 
@@ -63,7 +72,7 @@ export const GIT_LOCATION: readonly string[] = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT
 
 /**
  * Returns environment variable overrides that strip ambient GitHub tokens, interactive prompts, the repository the host's own
- * environment may name, and operator git identity/config overrides.
+ * environment may name, and operator git identity/config overrides, and that make bash read `workerBashEnv`.
  */
 export function agentVariables(stateDir: string): Record<string, string | undefined> {
   return {
@@ -77,6 +86,9 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     GIT_ASKPASS: '', SSH_ASKPASS: undefined, GIT_TERMINAL_PROMPT: '0',
     // Clear operator commit identity variables; `agentIdentity` sets them once the agent account is known.
     GIT_AUTHOR_NAME: undefined, GIT_COMMITTER_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined,
+    // DSH runs shell tool commands as `bash -c`, which reads this file first, so a ticket's commands write temporary files in
+    // its own directory.
+    BASH_ENV: workerBashEnv(stateDir),
   }
 }
 
@@ -432,7 +444,8 @@ const OPEN_CHECK_RUNS = '.check_runs[] | select(.status != "completed" or (.conc
 const OPEN_STATUSES = '.statuses[] | select(.state != "success") | .context'
 
 /**
- * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
+ * Atomically writes worker CLI shims, the isolated git configuration file and the bash startup file into the state directory,
+ * refusing to overwrite foreign files.
  * Each shim strips the shim directory, under any spelling, from PATH before exec so wrapper scripts resolving `gh` or
  * `lark-cli` by name reach the real binary, and fails when it is reached again from the command it started.
  * @param deployment - The state directory, repository and agent CLIs.
@@ -506,6 +519,12 @@ export async function writeEnvironment(
     '[http "https://github.com/"]', '\tlowSpeedLimit = 1', '\tlowSpeedTime = 60',
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
+  ].join('\n') + '\n')
+  // Only the shell commands of a ticket's worker and its subagents carry TICKET_TMPDIR; any other bash keeps its TMPDIR, as
+  // does a command whose directory cannot be created.
+  await own(workerBashEnv(stateDir), [
+    MARKER,
+    `if [ -n "\${${TICKET_TMPDIR}:-}" ] && { [ -d "$${TICKET_TMPDIR}" ] || mkdir -p -- "$${TICKET_TMPDIR}"; }; then export TMPDIR="$${TICKET_TMPDIR}"; fi`,
   ].join('\n') + '\n')
 }
 
