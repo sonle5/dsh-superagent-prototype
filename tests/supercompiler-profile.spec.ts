@@ -256,6 +256,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toContain('there is no slot and it picks the highest')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
+  // sonle5/nexus-compiler#643 G26: a promoted turn on another image or launch serving a draft is checked at natural acceptance.
+  for (const fact of ["`natural acceptance below the stock's at its draft size` (in `promotion.reason`)", '`promotion.natural_acceptance` gives it (`turn`)', 'A drop past the bar is not banked; a rise is recorded, not credited', '`natural acceptance unread` is not banked either', "The check's boots are the turn's own cost"]) expect(skill).toContain(fact)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
