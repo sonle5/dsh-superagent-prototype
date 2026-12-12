@@ -130,7 +130,7 @@ With several subagents, run the steps side by side: one stays on step 2 on the b
 A forward is one Python file that defines a function named `forward`. The adapter runs the file in a namespace of its own and binds `forward` to the served model as its method. So it takes the same arguments as the model class's `forward` and returns what that returns. A file with no `forward` function is refused: "forward file must define a forward function".
 
 - **Start from the stock forward**: the model class's `forward` in the fork at the setup's commit, in its model file under `python/sglang/srt/models/`. The file shares no globals with that module, so import every name it uses.
-- **Change what makes the forward slow.** The fast tier's `kernel_report` in the feedback lists each rank's top kernels. The file can call the fork's modules and kernels, as the stock forward does, and define kernels of its own (sonle5/nexus-compiler#643 G31).
+- **Change what makes the forward slow.** The fast tier's `kernel_report` in the feedback lists each rank's top kernels. The file can call the fork's modules and kernels, as the stock forward does, and define kernels of its own. A kernel's traced time in `kernel_report` is not its cost to the step: the verdict times whole steps, so what a change does to the rest of the step is in its verdict, and in the final's.
 - **Submit it on the best setup's digest and launch**, with the commit that built the digest: `cb submit --root "$ROOT" --digest "$DIGEST" --commit "$COMMIT" --launch "$LAUNCH_JSON" --forward - < candidate.py`.
 - **How it is judged, in order:**
   1. its outputs against the reference (`correctness`);
