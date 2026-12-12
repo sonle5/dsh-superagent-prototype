@@ -116,7 +116,7 @@ Across deployments, resolve and verify that state directories, workspaces and ef
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
+| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration, the Tickets' temporary directories in `ticket-tmp` and, by default, the Ticket directories in `work`. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `gatewayUrl` | no | Control mode only. Cloud gateway address that **Settings → Fleet** offers for sign-in until a sign-in saves one in `gateway.json`. Use http(s) without a query or fragment. Empty, the default, leaves the field blank |
 | `modelProxySyncMinutes` | no | Gateway mode only. Minutes between syncs, default 5, that add connected model proxy upstreams and one provider per Anthropic account to every person's deployments without a Desktop client; 0 disables it |
@@ -315,8 +315,9 @@ The process environment that setup writes:
 
 - **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI and guards each review submitted with `gh pr review` or posted to a pull request's reviews with `gh api`, in every argument order `gh` accepts (the subcommand is found among the non-flag words, so `gh -R <repo> pr review --approve` is checked too): it refuses an approval when the agent account authored or committed the reviewed commit or a check on it outside the GitHub Source's `reviewGates` failed or still runs, and a second review of a commit that keeps the state of the agent's review there, naming the `gh api -X PUT` that edits that review's body, and any comment or review body that links a `raw.githubusercontent.com` file missing at its ref, pointing to `gh pr comment --attach`, whose upload-only comments it marks like any other; `git` runs git and refuses `git push` in a review Ticket's directory or below it, also when `-C`, `--git-dir` or `--work-tree` names it; `lark-cli` runs the bot's CLI; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
 - **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper, rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
+- **Temporary directory** of each Ticket, `<stateDir>/ticket-tmp/<worktree name>`: DSH sets `DSH_SUPERAGENT_TMPDIR` to it on every shell command of the Ticket's worker and its subagents, and `BASH_ENV` names `<stateDir>/worker-bash-env`, which bash reads before the command and which creates the directory and sets `TMPDIR` to it. What a Ticket's commands write under `TMPDIR`, such as pytest runs and the directories tests create, therefore stays out of the Ticket directory and out of the host's `TMPDIR`. Other bash commands keep their `TMPDIR`. The directory is removed when the Ticket ends, whether its directory is removed or kept.
 
-A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
+A file in `worker-bin`, `worker-gitconfig` or `worker-bash-env` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
 
 ## Try it
 
@@ -356,7 +357,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | A Ticket fails with `The prepare command failed: …` | The output names the cause, such as a wrong clone path; fix the command, then retry the Ticket |
 | `git does not read the github.com credential configuration dsh-superagent writes` | Install git 2.32 or later |
 | A Ticket fails with `The git configuration of the repository in … sets …` | Remove the named credential or `http.*.extraheader` settings from the clone's `.git/config` |
-| `… was not written by dsh-superagent` | Move the named file out of `<stateDir>/worker-bin` or `<stateDir>/worker-gitconfig`, or choose another `stateDir` |
+| `… was not written by dsh-superagent` | Move the named file out of `<stateDir>/worker-bin`, `<stateDir>/worker-gitconfig` or `<stateDir>/worker-bash-env`, or choose another `stateDir` |
 | `The bot lark-cli allows user identities` | Point the Feishu Source at a bot-only configuration, as in Feishu bot above |
 | `The bot lark-cli does not work.` or `The bot identity of app … is …` | Check the configuration's app id and secret |
 | `The Feishu bot is not a member of the chat.` | Add the bot to the chat in the chat's settings; the next attempt succeeds |

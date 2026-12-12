@@ -3,14 +3,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MessageId } from '@deepseek-ai/dsh-llm'
-import { mkdir, rmdir, stat } from 'node:fs/promises'
+import { mkdir, rm, rmdir, stat } from 'node:fs/promises'
 import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, UserError, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, AssignmentFailure, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket,
   TicketInput, Trigger } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
-import { markReview, runAsWorker, unmarkReview, verifyDirectory } from '../infra/environment.ts'
+import { markReview, runAsWorker, ticketTemp, unmarkReview, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects, type ResultSettlement } from '../app/effects.ts'
@@ -652,12 +652,14 @@ export class DshExecutor implements Executor {
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
+   * First removes the ticket's temporary directory, whether the workspace then goes or stays.
    * Keeps the workspace of a ticket that resumed meanwhile, and a directory outside the execution root that no longer exists.
    * Keeps a workspace on purpose, without failing, when it is an existing directory outside the root (such as one from before
    * the root existed or under a previous root), or when its git repositories, its own or nested, hold uncommitted changes,
    * untracked files or commits that no ref of their remotes holds. With `notify`, a durable notice per ticket names the kept
    * workspace to the main Session; the sweep re-checks without it, and its removal of a kept workspace tells the main Session.
-   * @throws CliError with the command's output when the check or the removal fails; the workspace stays when the check fails.
+   * @throws The file system's error when the temporary directory cannot be removed, or CliError with the command's output when
+   * the check or the removal fails; the workspace stays in the first two cases.
    */
   private async removeWorkspace(ticketId: string, notify = true): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
@@ -665,6 +667,8 @@ export class DshExecutor implements Executor {
     const directory = execution?.directory
     const root = this.root()
     if (!ticket || liveTicket(ticket) || !execution || !directory) return
+    // Temporary files are never work to keep.
+    await rm(ticketTemp(this.host.machine.stateDir, execution.name), { recursive: true, force: true })
     const keep = (work: string): void => {
       if (notify) this.host.store.atomic(() => { this.host.sessions.notify(...unpushedWorkNotice(ticketId, directory, capText(work))) })
     }
