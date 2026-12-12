@@ -236,6 +236,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   // sonle5/sglang#25: an engine or adapter fault is the agent's to fix and rerun, never a blocker to wait on.
   for (const rule of ['A fault in the engine or the compiler adapter', 'is yours, as for a commit that does not build', 'Do not wait for a person, and never patch nexus-compiler']) expect(skill).toContain(rule)
+  // sonle5/nexus-compiler#516: a pod that refused below its node's ephemeral port range is the platform's; the agent reports blocked and never reruns it.
+  for (const rule of ["do not sit below node <node>'s ephemeral port range", "It is the platform's, not the commit's or the launch's, and a rerun fails the same way", 'report blocked, without resubmitting']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --budget-gpu-hours "\$BUDGET"\n```/)
   expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
