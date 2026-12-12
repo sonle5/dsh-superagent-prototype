@@ -58,7 +58,7 @@ pod sh -c 'cd "$1" && cp zero.log "zero.$(date +%s).log" && shift && { setsid no
 Every turn submits exactly three things: the setup image by digest, the launch command, and the candidate.
 
 Anything that makes the served model faster on the issue's traffic and hardware is in scope, judged by the same tiers and gates. Each kind of change has its part of the triple:
-- the candidate, a forward, for anything its file can express, its own Triton kernels included;
+- the candidate, a forward, for anything its file can express;
 - the setup image, a build, for compiled kernels and engine or scheduler features;
 - the launch, for parallelism, the KV cache's dtype and speculative settings.
 
@@ -130,8 +130,7 @@ With several subagents, run the steps side by side: one stays on step 2 on the b
 A forward is one Python file that defines a function named `forward`. The adapter runs the file in a namespace of its own and binds `forward` to the served model as its method. So it takes the same arguments as the model class's `forward` and returns what that returns. A file with no `forward` function is refused: "forward file must define a forward function".
 
 - **Start from the stock forward**: the model class's `forward` in the fork at the setup's commit, in its model file under `python/sglang/srt/models/`. The file shares no globals with that module, so import every name it uses.
-- **Change what makes the forward slow.** The fast tier's `kernel_report` in the feedback lists each rank's top kernels. The file can call the fork's modules and kernels, as the stock forward does.
-- **It may bring its own Triton kernels.** A `@triton.jit` kernel the file defines hot-reloads with it, and the reload's recapture captures it in the decode graph (sonle5/nexus-compiler#643 G31). Triton compiles a kernel on the first call of each specialization (its `constexpr` values and its arguments' dtypes and alignment), and an `@triton.autotune` kernel compiles and times each of its configs on the first call of each key. The specializations the decode graph uses compile at the recapture, before any window. Prefill runs eagerly: a specialization or key first hit there compiles inside that prefill pass, inside a timed window if that is where it is first hit, so warm or pin it.
+- **Change what makes the forward slow.** The fast tier's `kernel_report` in the feedback lists each rank's top kernels. The file can call the fork's modules and kernels, as the stock forward does, and define kernels of its own (sonle5/nexus-compiler#643 G31).
 - **Submit it on the best setup's digest and launch**, with the commit that built the digest: `cb submit --root "$ROOT" --digest "$DIGEST" --commit "$COMMIT" --launch "$LAUNCH_JSON" --forward - < candidate.py`.
 - **How it is judged, in order:**
   1. its outputs against the reference (`correctness`);

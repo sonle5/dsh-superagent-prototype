@@ -249,6 +249,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toContain('contrast_ms')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
+  // sonle5/nexus-compiler#643 G31: a forward's file may define kernels of its own, in no language the skill names.
+  expect(skill).toContain('as the stock forward does, and define kernels of its own')
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
