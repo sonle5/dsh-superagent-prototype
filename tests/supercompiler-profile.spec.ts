@@ -232,6 +232,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
   for (const read of ['never read from the flags', "Compare every field of the published layout and the restatement's", 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
+  // nexus-compiler#635: InferenceX's forced variables stay on top of a restated or launch-turn env; one set to another value is refused, and the agent leaves it out, never reruns it as it was.
+  for (const read of ['recorded as `reproduction.overrides` in lock.json', 'need no carrying over', "InferenceX's scored protocol sets '<value>'", 'Leave that variable out and rerun with the same restated launch', 'a submit whose `env` sets one to another value is refused']) expect(skill).toContain(read)
   // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   // sonle5/sglang#25: an engine or adapter fault is the agent's to fix and rerun, never a blocker to wait on.
@@ -239,7 +241,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // sonle5/nexus-compiler#516: a pod that refused below its node's ephemeral port range is the platform's; the agent reports blocked and never reruns it.
   for (const rule of ["do not sit below node <node>'s ephemeral port range", "It is the platform's, not the commit's or the launch's, and a rerun fails the same way", 'so it is never a restatement', 'never the ephemeral port range line below', 'report blocked, without resubmitting']) expect(skill).toContain(rule)
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --budget-gpu-hours "\$BUDGET"\n```/)
-  expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
+  // sonle5/nexus-compiler#635 D: each candidate against its own engine's nulls, on both tiers.
+  for (const rule of ['`promotion.fast.decode` gives `gain_pct`, how much shorter', '`noise_pct`, that gain', 'It must be `separated`', '(`promotion.slow.decode`, read the same way)', '(`promotion.void` lists them)', '`promotion.awaiting` says it waits for the slow tier']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('contrast_ms')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // Subagents have no wait tool: they end their turn and a message wakes them.

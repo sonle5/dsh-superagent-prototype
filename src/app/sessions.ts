@@ -8,7 +8,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
-import { NO_PUSH } from '../infra/environment.ts'
+import { NO_PUSH, TICKET_TMPDIR, ticketTemp } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { RoleModel } from '../policy.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -61,6 +61,10 @@ export interface SessionsHost {
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+/** What Sessions uses of DSH's `shellEnv` registry, which sets each registered `DSH_*` variable on every shell tool command. */
+interface ShellEnv {
+  register(contributor: { name: string; variables: Record<string, { description: string }>; resolve(execution: { agent?: Agent }): Record<string, string> }): () => void
+}
 
 /**
  * What a managed Session is for: the main Session (`orchestrator`), a Ticket's Executor Session (`worker`), or a spare probe
@@ -183,6 +187,19 @@ export class Sessions {
       else probe.done.reject(failure)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    // Each shell command of a ticket's worker, and of the subagents under it, carries the ticket's temporary directory, which
+    // the file BASH_ENV names makes its TMPDIR.
+    ctx.inject(['shellEnv'], child => {
+      const shellEnv = child.get('shellEnv') as ShellEnv
+      child.effect(() => shellEnv.register({
+        name: 'dsh-superagent', variables: { [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } },
+        resolve: ({ agent }): Record<string, string> => {
+          const ticketId = agent && (ticketOfSession(agent.id) ?? this.parentTicketId(agent))
+          const name = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)?.execution?.name
+          return name ? { [TICKET_TMPDIR]: ticketTemp(this.host.stateDir, name) } : {}
+        },
+      }))
+    })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {
@@ -514,18 +531,22 @@ export class Sessions {
    * as it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
-    let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
-    }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
+    const ticketId = this.parentTicketId(agent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
     this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
     const { provider, model, reasoningEffort } = agent.options
     const own = provider && model ? { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } : null
     const route = this.host.meters.route(ticketId, own)
     if (route && route.provider !== own?.provider) await applyAgentRoleModel(this.ctx, agent, route)
+  }
+  /** The ticket of the Executor Session that `agent` is a subagent of, directly or through up to 8 further subagents. */
+  private parentTicketId(agent: Agent): string | undefined {
+    let parent = agent.session.header.parentSession
+    // Up the subagents' parents to the worker, which are loaded while their subagents run.
+    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
+      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+    }
+    return parent === undefined ? undefined : ticketOfSession(parent)
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
