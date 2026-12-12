@@ -72,7 +72,8 @@ export const GIT_LOCATION: readonly string[] = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT
 
 /**
  * Returns environment variable overrides that strip ambient GitHub tokens, interactive prompts, the repository the host's own
- * environment may name, and operator git identity/config overrides, and that make bash read `workerBashEnv`.
+ * environment may name, and operator git identity/config overrides, that make bash read `workerBashEnv`, and that make pytest
+ * keep only failing tests' temporary directories.
  */
 export function agentVariables(stateDir: string): Record<string, string | undefined> {
   return {
@@ -89,6 +90,9 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     // DSH runs shell tool commands as `bash -c`, which reads this file first, so a ticket's commands write temporary files in
     // its own directory.
     BASH_ENV: workerBashEnv(stateDir),
+    // pytest otherwise keeps every test's tmp_path from its last three runs in a ticket's temporary directory; this removes
+    // a passing test's when the test ends.
+    PYTEST_ADDOPTS: '-o tmp_path_retention_policy=failed',
   }
 }
 

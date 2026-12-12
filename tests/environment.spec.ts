@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -414,6 +414,21 @@ describe('worker bash startup', () => {
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(await run({})).toBe(host)
     expect(await run({ [TICKET_TMPDIR]: join(dir, 'file', 'temp') })).toBe(host)
+  })
+})
+
+/** python3 has pytest 7.3 or later, the first with `tmp_path_retention_policy`. */
+const pytest = spawnSync('python3', ['-c', 'import pytest, sys; sys.exit(tuple(map(int, pytest.__version__.split(".")[:2])) < (7, 3))']).status === 0
+describe.skipIf(!pytest)('worker pytest', () => {
+  it('removes a passing test\'s tmp_path directory when the test ends and keeps a failing test\'s', async () => {
+    writeFileSync(join(dir, 'test_retention.py'), ['def test_passes(tmp_path):', '    (tmp_path / "out").write_text("")', '',
+      'def test_fails(tmp_path):', '    (tmp_path / "out").write_text("")', '    assert False', ''].join('\n'))
+    const basetemp = join(dir, 'basetemp')
+    const status = await exec('python3', ['-m', 'pytest', '-q', `--basetemp=${basetemp}`, 'test_retention.py'],
+      { cwd: dir, env: workerEnv({ PATH: process.env.PATH, ...agentVariables(dir) }) }).then(() => 0, (error: { code?: number }) => error.code)
+    expect(status).toBe(1)
+    expect(readdirSync(basetemp)).toContain('test_fails0')
+    expect(readdirSync(basetemp)).not.toContain('test_passes0')
   })
 })
 
