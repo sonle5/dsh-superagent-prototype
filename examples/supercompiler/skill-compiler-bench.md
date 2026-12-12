@@ -92,7 +92,7 @@ Price each idea from this session's own costs before you choose it. Another sess
 - **A promotion** (the fast tier finds the forward separably faster): the slow tier's job on the launch at full depth, then turn 0's client, warm-up included, at the short window. If the pair has no warm full-depth engine, one boots first and runs the pair's quality eval.
 - **A setup turn** (no `--forward`): a cold boot at full depth, conformance on a digest's first turn, the pair's quality eval, the slow tier's job, and the scored client with its warm-up.
 - **Idle GPUs**: while any engine is up, every booked GPU that no turn is using is charged.
-- **Waiting**: a boot waits for the scored windows on its node to end, and a window waits for a boot there. The turn's `cost.gate_wait_seconds` is that wait.
+- **Waiting**: a boot waits for the scored windows on its node to end, and a window waits for a boot there. A window also holds its GPUs' CPU socket until it drains: it waits for our other engines' swaps, probes and decodes on that socket, and they wait for it (sonle5/nexus-compiler#635). The turn's `cost.gate_wait_seconds` is that wait.
 
 The measured prices are in the session:
 - `cost` in each turn's feedback;
@@ -141,7 +141,7 @@ Each subagent:
 2. After every turn whose result changes what the others should try (a gain, a dead end, a failure mode, a launch that does not fit), tells them the result in a line or two.
 3. Before each submit, reads `queue` in its latest feedback (depth, seconds queued ahead, job times) and does not add a submit the budget or the queue cannot carry.
 
-The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same pair take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many pairs run at once: the booked GPUs divided by the launch's slice (with a tuned depth, a pair that runs forwards holds two slices of that size, one per tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in).
+The subagents need not agree on one launch layout. Each warm engine holds its own slice of the booked GPUs, sized by its launch command; submits to the same pair take turns, and a launch that does not fit the free GPUs replaces the engine idle the longest. So a launch's GPU count bounds how many pairs run at once: the booked GPUs divided by the launch's slice (with a tuned depth, a pair that runs forwards holds two slices of that size, one per tier). Read that count from SGLang, never from the flags: the number of `gpus` in the launch's last feedback, or, before its first submit, `world_size` from `cb resolve --root "$ROOT" --launch '<argv>' --image "$DIGEST"` (the digest's own image, which the submit resolves in). Windows also take turns per CPU socket, so pairs whose GPUs share a socket measure one at a time, while pairs on the other socket measure in parallel.
 
 Keep one turn in flight per free slice: while the pool holds an engine, every booked GPU no turn is using is charged to the budget as idle (Revision 8 §2). Subagents queued on one pair leave the other slices idle, so give each free slice a turn on another pair.
 
