@@ -265,6 +265,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['A promoted forward gets up to three slow-tier jobs, one at a time', '(`promotion.slow.looks`, one per job), and it banks at the first look that passes', 'at most 0, or a phase separably slower', 'a phase has no verdict, or the turn awaits the baseline', 'a forward runs that pair up to three times']) expect(skill).toContain(rule)
   expect(skill).not.toContain('and its phases pass that rule')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
+  // sonle5/nexus-compiler#635 D's (d): each phase's spread between boots at least its band's level-window noise.
+  expect(skill).toContain("each phase's `spread_pct` one boot's noise, floored at the band's level-window noise")
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // sonle5/nexus-compiler#643 G26: a promoted turn on another image or launch serving a draft is checked at natural acceptance.
   for (const fact of ["`natural acceptance below the stock's at its draft size` (in `promotion.reason`)", '`promotion.natural_acceptance` gives it (`turn`)', 'A drop past the bar is not banked; a rise is recorded, not credited', '`natural acceptance unread` is not banked either', "The check's boots are the turn's own cost"]) expect(skill).toContain(fact)
