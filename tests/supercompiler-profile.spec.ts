@@ -251,6 +251,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toContain('contrast_ms')
   // sonle5/nexus-compiler#646's slot: no pair holds a slow-tier slice of its own.
   expect(skill).not.toContain('holds two slices of that size, one per tier')
+  // sonle5/nexus-compiler#635 D's 2a: a launch on another number of GPUs is read on the GPUs it ran on.
+  for (const rule of ["A launch on another number of GPUs than turn 0's is read on the GPUs it ran on", 'each place counts by its GPUs', "the chips' spread times their share of the larger side's GPUs", '**A launch on another number of GPUs**, at its first judgment', 'its repeats rounded up to whole rounds', 'a launch on more GPUs runs on the slot and GPUs beside it', "each counting by the share of the slot's GPUs it covers"]) expect(skill).toContain(rule)
+  expect(skill.toLowerCase()).not.toContain('a launch the slot cannot hold runs beside it')
   for (const rule of ['`promotion.slow.baseline` holds that comparison in GPU time per token', 'banks only when `net` is `separated`', "not separably faster per GPU than the baseline's band on the slot", 'the image and launch verdicts since the last clean check are void', 'with the highest `promotion.slow.baseline.net.gain_pct`, the earliest on a tie, so rank banked turns by it', 'charged to `slow_overhead` in cost.json', 'A full-depth job also waits for the slot']) expect(skill).toContain(rule)
   expect(skill).not.toContain('read it to rank banked turns')
   // sonle5/nexus-compiler#646 P1: a level per phase on the slot, prefill's at turn 0's prefill load; the setup weighs the phases by the baseline's time.
