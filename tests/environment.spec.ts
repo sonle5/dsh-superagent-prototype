@@ -1,12 +1,12 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, NO_PUSH, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, markReview, reviewTickets, runAsWorker, unmarkReview, verifyDirectory,
-  withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, NO_PUSH, TICKET_TMPDIR, WORKER_MARKER, agentIdentity, agentVariables, credentialHelper, markReview, reviewTickets, runAsWorker, ticketTemp,
+  unmarkReview, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -393,6 +393,27 @@ esac`)
     await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli'])
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
+  })
+})
+
+describe('worker bash startup', () => {
+  it('points TMPDIR of a command that carries its ticket\'s temporary directory at it, creating it, and leaves any other command\'s TMPDIR alone', async () => {
+    await writeEnvironment(testDeployment({ stateDir: dir }), [], [])
+    const temp = ticketTemp(dir, 'fix-title-1a2b3c4d5e6f'), host = join(dir, 'host-tmp')
+    writeFileSync(join(dir, 'file'), '')
+    // DSH runs a shell tool command as `bash -c` with stdin on /dev/null, in the process environment plus that command's DSH_*
+    // variables. A top-level `bash -c` whose stdin is a socket, as `execFile` makes it, reads ~/.bashrc instead of BASH_ENV.
+    const run = (variables: Record<string, string>): Promise<string> => new Promise((resolve, reject) => {
+      const child = spawn('bash', ['-c', 'sh -c \'printf %s "$TMPDIR"\''],
+        { env: workerEnv({ PATH: process.env.PATH, TMPDIR: host, ...agentVariables(dir), ...variables }), stdio: ['ignore', 'pipe', 'inherit'] })
+      let stdout = ''
+      child.stdout.on('data', chunk => { stdout += String(chunk) })
+      child.on('error', reject).on('close', () => resolve(stdout))
+    })
+    expect(await run({ [TICKET_TMPDIR]: temp })).toBe(temp)
+    expect(statSync(temp).isDirectory()).toBe(true)
+    expect(await run({})).toBe(host)
+    expect(await run({ [TICKET_TMPDIR]: join(dir, 'file', 'temp') })).toBe(host)
   })
 })
 
