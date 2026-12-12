@@ -257,6 +257,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['reads `sentinel unreadable` and the cause', "A re-book that moves the session off the slot's GPUs does the same", "stopping the turn's own warm engine there", 'at the first turn on that image or launch whatever its forward', 'When its forward did not separate, the row banked its setup on the stock forward', 'serves it with the stock forward', '`promotion.forward_not_banked` is the sha256 of the forward you submitted, which was not banked', 'submit it again on the same image and launch']) expect(skill).toContain(rule)
   expect(skill).not.toContain('there is no slot and it picks the highest')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
+  // sonle5/nexus-compiler#635 D's (d): each phase's spread between boots at least its band's level-window noise.
+  expect(skill).toContain("with `spread_pct` one boot's noise, at least what the band's boots' level windows put on a boot's level")
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
