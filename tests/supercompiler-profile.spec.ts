@@ -244,6 +244,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // sonle5/nexus-compiler#635 D: each candidate against its own engine's nulls, on both tiers.
   for (const rule of ['`promotion.fast.decode` gives `gain_pct`, how much shorter', '`noise_pct`, that gain', 'It must be `separated`', '(`promotion.slow.decode`, read the same way)', '(`promotion.void` lists them)', '`promotion.awaiting` says it waits for the slow tier']) expect(skill).toContain(rule)
   expect(skill).not.toContain('contrast_ms')
+  for (const rule of ['`promotion.slow.baseline` holds that comparison in GPU time per token', 'banks only when `net` is `separated`', "not separably faster per GPU than the baseline's band on the slot", 'the image and launch verdicts since the last clean check are void', 'with the highest `gain_pct`, the earliest on a tie, so rank banked turns by it', 'charged to `slow_overhead` in cost.json', 'A full-depth job also waits for the slot']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('read it to rank banked turns')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // Subagents have no wait tool: they end their turn and a message wakes them.
