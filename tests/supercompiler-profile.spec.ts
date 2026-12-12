@@ -258,7 +258,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toContain('there is no slot and it picks the highest')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
   // sonle5/nexus-compiler#635 D's (d): each phase's spread between boots at least its band's level-window noise.
-  expect(skill).toContain("with `spread_pct` one boot's noise, at least what the band's boots' level windows put on a boot's level")
+  expect(skill).toContain("each phase's `spread_pct` one boot's noise, floored at the band's level-window noise")
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
