@@ -403,8 +403,8 @@ describe('worker bash startup', () => {
     writeFileSync(join(dir, 'file'), '')
     // DSH runs a shell tool command as `bash -c` with stdin on /dev/null, in the process environment plus that command's DSH_*
     // variables. A top-level `bash -c` whose stdin is a socket, as `execFile` makes it, reads ~/.bashrc instead of BASH_ENV.
-    const run = (variables: Record<string, string>): Promise<string> => new Promise((resolve, reject) => {
-      const child = spawn('bash', ['-c', 'sh -c \'printf %s "$TMPDIR"\''],
+    const run = (variables: Record<string, string>, command = 'sh -c \'printf %s "$TMPDIR"\''): Promise<string> => new Promise((resolve, reject) => {
+      const child = spawn('bash', ['-c', command],
         { env: workerEnv({ PATH: process.env.PATH, TMPDIR: host, ...agentVariables(dir), ...variables }), stdio: ['ignore', 'pipe', 'inherit'] })
       let stdout = ''
       child.stdout.on('data', chunk => { stdout += String(chunk) })
@@ -414,6 +414,8 @@ describe('worker bash startup', () => {
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(await run({})).toBe(host)
     expect(await run({ [TICKET_TMPDIR]: join(dir, 'file', 'temp') })).toBe(host)
+    // A bash that the command starts reads the file too, and keeps the TMPDIR the command gives it.
+    expect(await run({ [TICKET_TMPDIR]: temp }, 'TMPDIR=/given bash -c \'printf %s "$TMPDIR"\'')).toBe('/given')
   })
 })
 
