@@ -643,3 +643,22 @@ it('finish does nothing when a comment names the record final wrote, or when pre
   expect(none.output).toContain('finish: no .compiler-bench.json: prepare started no session')
   expect(none.log()).toBe('')
 })
+
+it('the skill states --profile as facts: no verdict touched, no candidate blamed, every counter field and why one reads null, and names no kernel language', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  const start = skill.indexOf('Add `--profile` to a forward\'s submit')
+  const end = skill.indexOf('- `unavailable`: each field that reads null')
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const profile = skill.slice(start, skill.indexOf('\n', end))
+  expect(profile).toContain('Nothing a profile does changes the job\'s timings, verdict, promotion or banking.')
+  expect(profile).toContain('the job keeps its verdict and the candidate is not blamed (no `engine_crash`, nothing blocked)')
+  expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, or the profiler\'s records state none')
+  for (const field of ['available', 'reason', 'sets', 'not_collected', 'missing_ranks', 'device', 'top', 'path', 'dispatches', 'device_time_ms',
+    'share_pct', 'variants', 'grid', 'workgroup', 'vgpr', 'agpr', 'sgpr', 'lds_bytes', 'scratch_bytes', 'unavailable', 'waves_per_cu', 'matrix_busy_pct', 'vector_busy_pct', 'lds_busy_pct', 'l2_busy_pct', 'read_bytes_per_s',
+    'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'lds_bank_conflict_pct', 'wave_active_pct', 'wave_wait_pct',
+    'wave_issue_wait_pct', 'valu_per_wave', 'mfma_per_wave', 'vmem_read_per_wave', 'vmem_write_per_wave', 'lds_per_wave'])
+    expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))  // one line per field
+  // any kernel, whatever wrote it: the profile's text names no kernel language or library
+  expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
+})
