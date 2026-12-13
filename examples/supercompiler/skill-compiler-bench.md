@@ -107,9 +107,9 @@ Each kernel there is every kernel the engine dispatched while the profiler was a
 - `variants`: one entry per launch shape, most dispatched first, each with its own `dispatches` and these fields, as the profiler's records give them per dispatch; the feedback keeps the first and counts the rest as `{"more": n}`:
   - `grid`: work-items per axis (none for a dispatch only the counter records name: they give only totals).
   - `block`: work-items per axis (likewise).
-  - `vector_registers`: vector registers per work-item.
-  - `accumulation_registers`: accumulation registers per work-item.
-  - `scalar_registers`: scalar registers per subgroup.
+  - `vector_registers`: vector registers the kernel allocates per work-item.
+  - `accumulation_registers`: accumulation registers the kernel allocates per work-item.
+  - `scalar_registers`: scalar registers the kernel allocates per subgroup.
   - `shared_memory_bytes`: the shared memory a block is allocated, in bytes.
   - `scratch_bytes`: scratch per work-item, in bytes.
 - one value per counter field, over all the kernel's dispatches on its rank: a per-dispatch value (a busy share, `occupancy`) is averaged weighted by each dispatch's GPU-busy cycles; a ratio sums each counter first; a rate divides summed bytes by the summed dispatch time of `device_time_ms`:
