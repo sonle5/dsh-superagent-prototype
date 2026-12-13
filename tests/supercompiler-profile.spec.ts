@@ -114,6 +114,22 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
 })
 
+// sonle5/nexus-compiler#643 G1, G5: the concurrency is part of the traffic, the issue's, never guessed; turn 0 takes a
+// published variant's when the issue gives none, and refuses a launch that is none of them.
+it('prepare passes the issue\'s Concurrency to turn 0 only when the issue gives one', { timeout: 60_000 }, () => {
+  const given = runPrepare(issue('2.5', { Concurrency: '32' }))
+  expect(given.status).toBe(0)
+  expect(JSON.parse(given.inputs).concurrency).toBe(32)
+  const empty = runPrepare(issue('2.5', { Concurrency: '_No response_' }))
+  expect(empty.status).toBe(0)
+  expect(JSON.parse(empty.inputs)).not.toHaveProperty('concurrency')
+  for (const value of ['0', '8.5', 'thirty-two']) {
+    const refused = runPrepare(issue('2.5', { Concurrency: value }))
+    expect(refused.status).toBe(1)
+    expect(refused.output).toContain('"Concurrency" must be above 0, or empty when the launch is a published variant')
+  }
+})
+
 it('prepare builds the issue\'s Engine commit in turn 0 and refuses one that is not 40 hex or not on the fork', { timeout: 30_000 }, () => {
   const commit = 'c0ffee'.padEnd(40, '1')
   const run = runPrepare(issue('2.5', { 'Engine commit': commit }), { pushed: false })
