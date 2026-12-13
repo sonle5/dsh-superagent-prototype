@@ -655,6 +655,9 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   expect(profile).toContain('the job keeps its verdict and the candidate is not blamed (no `engine_crash`, nothing blocked)')
   expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, the profiler\'s records state none (for every launch shape, or for some), the profiler counted none of its dispatches, its rank\'s recorded device time is 0 (`share_pct`), or this vendor\'s profile does not measure it')
   expect(profile).toContain('it stops counting before it stops tracing')
+  // the measured cost, and an engine's processes attached once (the coordinator, 2026-12-13)
+  expect(profile).toContain('the attach took about 11.5 s and the profiled job ran about 5.6 s longer than a null job')
+  expect(profile).toContain('an engine\'s first profile attaches with no restart, and each later profile on that engine boots it again first, with fresh nulls')
   expect(profile).toContain('null for a dispatch only the counter records name, since they state only a total, not its axes')
   // the compiler's neutral schema (nexus_compiler/kernel_counters.py RESOURCES and FIELDS), one line per field
   const variant = ['grid', 'block', 'vector_registers', 'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes']
