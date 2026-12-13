@@ -658,7 +658,13 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
     'share_pct', 'variants', 'grid', 'workgroup', 'vgpr', 'agpr', 'sgpr', 'lds_bytes', 'scratch_bytes', 'unavailable', 'waves_per_cu', 'matrix_busy_pct', 'vector_busy_pct', 'lds_busy_pct', 'l2_busy_pct', 'read_bytes_per_s',
     'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'lds_bank_conflict_pct', 'wave_active_pct', 'wave_wait_pct',
     'wave_issue_wait_pct', 'valu_per_wave', 'mfma_per_wave', 'vmem_read_per_wave', 'vmem_write_per_wave', 'lds_per_wave'])
-    expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))  // one line per field
+    expect(profile).toMatch(new RegExp(`^ *- \`${field}\`: `, 'm'))  // one line per field
+  // each launch shape's fields sit under `variants`, each counter field once per kernel (#183 review)
+  for (const field of ['grid', 'workgroup', 'vgpr', 'agpr', 'sgpr', 'lds_bytes', 'scratch_bytes', 'waves_per_cu', 'lds_bank_conflict_pct'])
+    expect(profile).toMatch(new RegExp(`^  - \`${field}\`: `, 'm'))
+  expect(profile).toContain("each one's end minus start timestamp in the profiler's kernel-trace records")
+  expect(profile).toContain('the LDS allocation per workgroup')
+  expect(profile).toContain('of the cycles the LDS unit served indexed operations')
   // any kernel, whatever wrote it: the profile's text names no kernel language or library
   expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
 })
