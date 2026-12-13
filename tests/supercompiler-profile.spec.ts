@@ -653,7 +653,8 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   const profile = skill.slice(start, skill.indexOf('\n', end))
   expect(profile).toContain('Nothing a profile does changes the job\'s timings, verdict, promotion or banking.')
   expect(profile).toContain('the job keeps its verdict and the candidate is not blamed (no `engine_crash`, nothing blocked)')
-  expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, the profiler\'s records state none (for every dispatch or launch shape, or for some), its rank\'s recorded device time is 0 (`share_pct`), or this vendor\'s profile does not measure it')
+  expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, the profiler\'s records state none (for every launch shape, or for some), the profiler counted none of its dispatches, its rank\'s recorded device time is 0 (`share_pct`), or this vendor\'s profile does not measure it')
+  expect(profile).toContain('it stops counting before it stops tracing')
   expect(profile).toContain('null for a dispatch only the counter records name, since they state only a total, not its axes')
   // the compiler's neutral schema (nexus_compiler/kernel_counters.py RESOURCES and FIELDS), one line per field
   const variant = ['grid', 'block', 'vector_registers', 'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes']
@@ -661,7 +662,7 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
     'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'shared_memory_bank_conflict_pct', 'subgroup_active_pct',
     'subgroup_wait_pct', 'subgroup_issue_wait_pct', 'vector_insts_per_subgroup', 'matrix_insts_per_subgroup',
     'memory_read_insts_per_subgroup', 'memory_write_insts_per_subgroup', 'shared_memory_insts_per_subgroup']
-  for (const field of ['available', 'reason', 'sets', 'not_collected', 'missing_ranks', 'device', 'top', 'path', 'dispatches', 'device_time_ms',
+  for (const field of ['available', 'reason', 'sets', 'not_collected', 'missing_ranks', 'device', 'top', 'path', 'dispatches', 'counted_dispatches', 'device_time_ms',
     'share_pct', 'variants', 'unavailable'])
     expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
   // each launch shape's fields sit under `variants`, each counter field once per kernel (#183 review)
