@@ -658,7 +658,8 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   expect(profile).toContain('For a launch shape\'s field: the profiler\'s records state none (for every launch shape, or for some). For `share_pct`: its rank\'s recorded device time is 0.')
   expect(profile).toContain('it stops counting before it stops tracing')
   // the measured cost, and an engine's processes attached once (the coordinator, 2026-12-13)
-  expect(profile).toContain('the attach took about 11.5 s and the profiled job ran about 5.6 s longer than a null job')
+  expect(profile).toContain('Measured once, in #643 G36 trial v6, on a 2-rank fast engine on MI350X: the attach took about 11.5 s and the profiled job ran about 5.6 s longer than a null job')
+  expect(profile).toContain('an engine whose one server serves both phases is profiled once, in the decode window')
   expect(profile).toContain('an engine\'s first profile attaches with no restart, and each later profile on that engine boots it again first, with fresh nulls')
   expect(profile).toContain('null for a dispatch only the counter records name, since they state only a total, not its axes')
   // the compiler's neutral schema (nexus_compiler/kernel_counters.py RESOURCES and FIELDS), one line per field
