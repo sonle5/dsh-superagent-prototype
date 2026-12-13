@@ -653,18 +653,28 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   const profile = skill.slice(start, skill.indexOf('\n', end))
   expect(profile).toContain('Nothing a profile does changes the job\'s timings, verdict, promotion or banking.')
   expect(profile).toContain('the job keeps its verdict and the candidate is not blamed (no `engine_crash`, nothing blocked)')
-  expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, or the profiler\'s records state none')
+  expect(profile).toContain('its rank\'s set does not collect it, its denominator read 0, the device\'s `reason` for a share of its peak, the profiler\'s records state none, or this vendor\'s profile does not measure it')
+  // the compiler's neutral schema (nexus_compiler/kernel_counters.py RESOURCES and FIELDS), one line per field
+  const variant = ['grid', 'block', 'vector_registers', 'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes']
+  const counters = ['occupancy', 'matrix_busy_pct', 'vector_busy_pct', 'shared_memory_busy_pct', 'l2_busy_pct', 'read_bytes_per_s',
+    'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'shared_memory_bank_conflict_pct', 'subgroup_active_pct',
+    'subgroup_wait_pct', 'subgroup_issue_wait_pct', 'vector_insts_per_subgroup', 'matrix_insts_per_subgroup',
+    'memory_read_insts_per_subgroup', 'memory_write_insts_per_subgroup', 'shared_memory_insts_per_subgroup']
   for (const field of ['available', 'reason', 'sets', 'not_collected', 'missing_ranks', 'device', 'top', 'path', 'dispatches', 'device_time_ms',
-    'share_pct', 'variants', 'grid', 'workgroup', 'vgpr', 'agpr', 'sgpr', 'lds_bytes', 'scratch_bytes', 'unavailable', 'waves_per_cu', 'matrix_busy_pct', 'vector_busy_pct', 'lds_busy_pct', 'l2_busy_pct', 'read_bytes_per_s',
-    'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'lds_bank_conflict_pct', 'wave_active_pct', 'wave_wait_pct',
-    'wave_issue_wait_pct', 'valu_per_wave', 'mfma_per_wave', 'vmem_read_per_wave', 'vmem_write_per_wave', 'lds_per_wave'])
-    expect(profile).toMatch(new RegExp(`^ *- \`${field}\`: `, 'm'))  // one line per field
+    'share_pct', 'variants', 'unavailable'])
+    expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
   // each launch shape's fields sit under `variants`, each counter field once per kernel (#183 review)
-  for (const field of ['grid', 'workgroup', 'vgpr', 'agpr', 'sgpr', 'lds_bytes', 'scratch_bytes', 'waves_per_cu', 'lds_bank_conflict_pct'])
+  for (const field of [...variant, ...counters])
     expect(profile).toMatch(new RegExp(`^  - \`${field}\`: `, 'm'))
   expect(profile).toContain("each one's end minus start timestamp in the profiler's kernel-trace records")
-  expect(profile).toContain('the LDS allocation per workgroup')
-  expect(profile).toContain('of the cycles the LDS unit served indexed operations')
+  expect(profile).toContain('the shared memory a block is allocated')
+  expect(profile).toContain('of the cycles the shared-memory unit served indexed operations')
   // any kernel, whatever wrote it: the profile's text names no kernel language or library
   expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
+})
+
+it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // tools of either vendor's profiling stack, their envs, AMD's counters and register names: the vendor file's, never the agent's
+  expect(skill).not.toMatch(/rocprof|rocattach|amd-smi|nvidia-smi|\bnsys\b|\bncu\b|CUPTI|\bROCP_|\bROCPROF|\bGRBM_|\bSQ_[A-Z]|\bTCC_|MfmaUtil|VALUBusy|LdsUtil|FETCH_SIZE|WRITE_SIZE|MeanOccupancyPerCU|\b[vsa]gpr\b|s_waitcnt/i)
 })
