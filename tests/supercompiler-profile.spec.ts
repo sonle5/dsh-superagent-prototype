@@ -244,6 +244,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #525: turn 0 takes its own lock and reports a lock another commit measured; the agent decides whether to re-rank.
   for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
   // #607: turn 0 boots and scores only the baseline and names the cost model's pick beside it, a launch turn to try.
+  for (const read of ['`replay` in turn0.json and `S6.replay` in final.json', 'recorded and never judged; neither is the baseline or a score']) expect(skill).toContain(read)
   for (const read of ['`start` in turn0.json', 'does not boot it (sonle5/nexus-compiler#607)', '`start.differs`', 'submit `start.launch.server_argv` as its `--launch`', '`start.phases.<phase>.scheme` in turn0.json']) expect(skill).toContain(read)
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
