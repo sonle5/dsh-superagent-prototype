@@ -281,6 +281,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // sonle5/nexus-compiler#643 G31: a forward's file may define kernels of its own, in no language the skill names,
   // and the verdict times whole steps, not a kernel's traced time (#635 (b)).
   for (const fact of ['as the stock forward does, and define kernels of its own.', 'is not its cost to the step: the verdict times whole steps']) expect(skill).toContain(fact)
+  // sonle5/nexus-compiler#643 G35: what the adapter does with a forward's file, as facts, with each failure's reason in `error`,
+  // and the kernel report's file holding each rank's top 20.
+  for (const fact of ["It replaces the target model's whole `forward`, the one the model runner calls, not a layer's", '`self._compiler_baseline_forward`', 'speculative verify runs through yours', 'A candidate is one file.', 'Every TP, DP and EP rank runs it', "the control call ends at the adapter's 600 s bound, and the engine is stopped as untrusted", 'by calling your forward at each captured batch size, so its decode path must be capture-safe', 'extend batches run eagerly on ROCm by default', "outside the timed window, in the turn's GPU time", 'refuses the swap; one changed during the capture', 'records what it kept', '`candidate_refused`: the swap was undone on every rank, and the engine serves on', 'the same bytes are refused at submit (`CandidateBlocked`)', 'For each, `error` gives the reason', 'refuses a boot whose capture never called it', "the file at its `path` holds each rank's top 20"]) expect(skill).toContain(fact)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
