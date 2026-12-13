@@ -20,7 +20,10 @@ const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Wr
 export const WORKER_COMMANDS: readonly string[] = ['gh', 'git', 'lark-cli']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
-/** File that each non-interactive `bash` reads before its command, through `BASH_ENV`: it sets `TMPDIR` from `TICKET_TMPDIR`. */
+/**
+ * File that each non-interactive `bash` reads before its command, through `BASH_ENV`: it sets `TMPDIR` from `TICKET_TMPDIR` and
+ * removes that variable, so a bash that the command starts keeps the `TMPDIR` it inherits or is given.
+ */
 export const workerBashEnv = (stateDir: string): string => join(stateDir, 'worker-bash-env')
 /**
  * A ticket's temporary directory, named after its worktree. It lies outside the ticket's directory, so git never lists what it
@@ -521,10 +524,11 @@ export async function writeEnvironment(
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
   // Only the shell commands of a ticket's worker and its subagents carry TICKET_TMPDIR; any other bash keeps its TMPDIR, as
-  // does a command whose directory cannot be created.
+  // does a command whose directory cannot be created. Unsetting it keeps a TMPDIR that the command gives a bash it starts.
   await own(workerBashEnv(stateDir), [
     MARKER,
     `if [ -n "\${${TICKET_TMPDIR}:-}" ] && { [ -d "$${TICKET_TMPDIR}" ] || mkdir -p -- "$${TICKET_TMPDIR}"; }; then export TMPDIR="$${TICKET_TMPDIR}"; fi`,
+    `unset ${TICKET_TMPDIR}`,
   ].join('\n') + '\n')
 }
 
