@@ -295,7 +295,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).toContain("each phase's `spread_pct` one boot's noise, decode's floored at the band's level-window noise")
   // sonle5/nexus-compiler#635 D's margin and cuts (the user, 2026-12-13): a setup change banks at 2% or more over the band;
   // sentinels by time alone; one prefill level window a boot.
-  for (const rule of ["a launch or image change banks only at 2% or more over turn 0's band (`net.gain_pct`)", 'or not 2% faster per GPU than it', 'and again 3 h after its last one there']) expect(skill).toContain(rule)
+  for (const rule of ["a launch or image change banks only at 2% or more over turn 0's band (`net.gain_pct`) and neither phase separably slower", 'or not 2% faster per GPU than it, or names the phase separably slower than it', 'and again 3 h after its last one there']) expect(skill).toContain(rule)
   for (const gone of ['after 4 boots of other engines', "each counting by the share of the slot's GPUs it covers", 'Each of its session nulls also runs a prefill window']) expect(skill).not.toContain(gone)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
   // sonle5/nexus-compiler#643 G26: a promoted turn on another image or launch serving a draft is checked at natural acceptance.
