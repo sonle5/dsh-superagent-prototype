@@ -105,7 +105,7 @@ Each kernel there is every kernel the engine dispatched while the profiler was a
 - `device_time_ms`: the sum, over those dispatches, of each one's end minus start timestamp in the profiler's kernel-trace records (the counter records' own, for a dispatch only they name); taken while the profiler counted, so it is not the fast tier's trace time.
 - `share_pct`: its `device_time_ms` over the sum of every kernel's on its rank, in percent.
 - `variants`: one entry per launch shape, most dispatched first, each with its own `dispatches` and these fields, as the profiler's records give them per dispatch; the feedback keeps the first and counts the rest as `{"more": n}`:
-  - `grid`: work-items per axis (none for a dispatch only the counter records name: they give only totals).
+  - `grid`: work-items per axis; null for a dispatch only the counter records name, since they state only a total, not its axes.
   - `block`: work-items per axis (likewise).
   - `vector_registers`: vector registers the kernel allocates per work-item.
   - `accumulation_registers`: accumulation registers the kernel allocates per work-item.
