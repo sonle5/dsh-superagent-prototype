@@ -7,7 +7,7 @@ import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, pro
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
-import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, workerPrompt } from '../src/app/context.ts'
+import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, teamDefaults, workerPrompt } from '../src/app/context.ts'
 import { promptFile } from '../src/app/skill-files.ts'
 import { packagePath } from '../src/infra/paths.ts'
 import type { Variable } from '../src/app/execution-environment.ts'
@@ -243,6 +243,69 @@ describe('overrides of built-in parts', () => {
     withStore(store => {
       expect(promptsOf(store).compose(defaultPrompts(), 'worker')).toContain('an empty value means that part is not configured here). '
         + `The prepare command of a ticket directory reads the same variables:\n${ENVIRONMENT_LINE}`)
+    })
+  })
+})
+
+describe('team sections and new defaults', () => {
+  /** The key of today's default of a team section, which a section at that default is based on. */
+  const today = (section: keyof typeof teamDefaults) => builtInBase(teamDefaults[section])
+  it('read a section still at the default it was saved against as today\'s, and keep an edited one, listing the default it was edited from', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      // Saved under an earlier version: the delivery requirements at that version's default, the scope edited from its default,
+      // which that version kept when it saved.
+      const earlierDelivery = 'An earlier delivery default.', earlierScope = 'An earlier scope default.'
+      store.set(KV.prompts.builtIn(builtInBase(earlierScope)), earlierScope)
+      store.set(KV.prompts.version(1), { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config: { ...defaultPrompts(),
+        scope: 'Our scope.', delivery: earlierDelivery,
+        bases: { ...defaultPrompts().bases, scope: builtInBase(earlierScope), delivery: builtInBase(earlierDelivery) } } })
+      store.set(KV.prompts.revision, 1)
+      // Nothing is saved: the version reads today's delivery requirements, and the team's scope as written.
+      const current = prompts.current()
+      expect(current).toMatchObject({ revision: 1, config: { delivery: teamDefaults.delivery, scope: 'Our scope.',
+        bases: { delivery: today('delivery'), scope: builtInBase(earlierScope) } } })
+      const worker = prompts.compose(current.config, 'worker')
+      expect(worker).toContain(`## Delivery requirements\n${teamDefaults.delivery}`)
+      expect(worker).toContain('## Ticket scope\nOur scope.')
+      expect(prompts.defaultChanged(current.config)).toEqual([{ part: 'scope', base: builtInBase(earlierScope), previous: earlierScope }])
+      // Keeping the team's scope re-bases it, which the history names; the delivery requirements changed in no save.
+      const kept = prompts.save({ ...current.config, bases: { ...current.config.bases, scope: today('scope') } }, 1, 'panel')
+      expect(prompts.defaultChanged(prompts.current().config)).toEqual([])
+      expect(prompts.history(0, 1).revisions[0]).toMatchObject({ revision: kept.revision, changed: ['scope'] })
+    })
+  })
+  it('read a version saved before sections recorded their default against revision 0, the defaults kept at the first save', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const first = { communication: teamDefaults.communication, scope: 'The scope default at the first save.',
+        delivery: 'The delivery default at the first save.', skills: {} }
+      store.set(KV.prompts.version(0), { revision: 0, previousRevision: null, savedAt: '', source: 'defaults', config: first })
+      store.set(KV.prompts.version(1), { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config: { ...first, scope: 'Our scope.' } })
+      store.set(KV.prompts.revision, 1)
+      // The delivery requirements, still revision 0's, follow today's default; the scope, edited from revision 0's, stays.
+      const { config } = prompts.current()
+      expect(config).toMatchObject({ delivery: teamDefaults.delivery, scope: 'Our scope.',
+        bases: { delivery: today('delivery'), scope: builtInBase(first.scope) } })
+      expect(prompts.defaultChanged(config)).toEqual([{ part: 'scope', base: builtInBase(first.scope), previous: first.scope }])
+      expect(prompts.history(0, 1).revisions[0]).toMatchObject({ revision: 1, changed: ['scope'] })
+      expect(prompts.version(0).config).toEqual(defaultPrompts())
+    })
+  })
+  it('record today\'s default for a section at it or changed by a save, keep the base of one a save leaves, and keep today\'s defaults', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const first = prompts.save({ ...defaultPrompts(), scope: 'Ours.', bases: { scope: 'earlier' } }, 0, 'panel')
+      expect(first.config.bases).toEqual({ communication: today('communication'), scope: 'earlier', delivery: today('delivery') })
+      // The defaults it was saved against, kept to show what a later upgrade changed in them.
+      expect(store.get(KV.prompts.builtIn(today('delivery')))).toBe(teamDefaults.delivery)
+      expect(store.get(KV.prompts.builtIn('earlier'))).toBeUndefined()
+      // A save that omits the bases keeps the scope's while it leaves the text, and takes today's once it changes it.
+      const { bases: _omitted, ...read } = first.config
+      expect(prompts.validate(read).bases!.scope).toBe('earlier')
+      expect(prompts.validate({ ...read, scope: 'Ours, edited.' }).bases!.scope).toBe(today('scope'))
+      // A section at today's default is based on it, whatever base was given.
+      expect(prompts.validate({ ...read, scope: teamDefaults.scope, bases: { scope: 'earlier' } }).bases!.scope).toBe(today('scope'))
     })
   })
 })
