@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { SKILL_NAME, defaultPrompts } from '../src/app/prompts.ts'
-import { changedSections, lineDiff, partText, partWith, sectionText, skillNameFree, withOverride, withOverrides, withSection, withoutSkill }
-  from '../src/client/prompt-config.ts'
+import { changedSections, lineDiff, partText, partWith, sectionText, sectionUpdated, skillNameFree, withOverride, withOverrides, withSection,
+  withSectionBase, withoutSkill } from '../src/client/prompt-config.ts'
 
 it('reads and writes a configuration by section, and lists the sections two configurations differ in', () => {
   const config = withSection(defaultPrompts(), 'skill/testing', 'Run the tests.')
@@ -35,4 +35,15 @@ it('overrides a built-in part, keeping the built-in text it was edited from unti
   // The editor keeps no overrides as an empty map, which the host stores as none.
   expect(withOverride(edited, part, 'Built in.')).toEqual(withOverrides(defaultPrompts()))
   expect(withOverride(edited, part, undefined)).toEqual({ ...defaultPrompts(), overrides: {} })
+})
+
+it('marks a team section edited from a default that changed since, until re-based or back at today\'s default, and lists a re-base as a change', () => {
+  const defaults = defaultPrompts()
+  expect(sectionText(defaults, 'bases')).toBeUndefined()
+  const earlier = withSectionBase(withSection(defaults, 'scope', 'Ours.'), 'scope', 'earlier')
+  expect(sectionUpdated(earlier, defaults, 'scope')).toBe(true)
+  const kept = withSectionBase(earlier, 'scope', defaults.bases!.scope)
+  expect(sectionUpdated(kept, defaults, 'scope')).toBe(false)
+  expect(changedSections(kept, earlier)).toEqual(['scope'])
+  expect(sectionUpdated(withSection(earlier, 'scope', defaults.scope), defaults, 'scope')).toBe(false)
 })
