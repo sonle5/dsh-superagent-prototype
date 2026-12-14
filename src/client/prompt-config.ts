@@ -2,18 +2,31 @@
 import type { PromptConfig, PromptsView } from './api.ts'
 import { valueLabel, type T } from './text.ts'
 
-type TeamSection = PromptsView['sections'][number]
+export type TeamSection = PromptsView['sections'][number]
 export type BuiltInPart = PromptsView['parts'][number]
 export const isSkill = (name: string): name is `skill/${string}` => name.startsWith('skill/')
 /** A built-in part, which the editor names `part/<key>`, apart from the team skills (`skill/<name>`). */
 export const isPart = (name: string): name is `part/${string}` => name.startsWith('part/')
 export const partKey = (name: `part/${string}`): string => name.slice(5)
-export const sections = (config: PromptConfig): string[] => [...Object.keys(config).filter(name => name !== 'skills' && name !== 'overrides'),
+/** Configuration fields that are not sections: the skills, the overrides, and the default each team section was saved against. */
+const NOT_SECTIONS: readonly string[] = ['skills', 'overrides', 'bases']
+export const sections = (config: PromptConfig): string[] => [...Object.keys(config).filter(name => !NOT_SECTIONS.includes(name)),
   ...Object.keys(config.skills).map(name => `skill/${name}`), ...Object.keys(config.overrides ?? {}).map(key => `part/${key}`)]
 /** Returns a team section or team skill's text, a built-in part's override, or `undefined` for one the team did not write. */
 export const sectionText = (config: PromptConfig, name: string): string | undefined => isPart(name) ? config.overrides?.[partKey(name)]?.text
   : isSkill(name) ? config.skills[name.slice(6)]
-  : name !== 'skills' && name !== 'overrides' && Object.hasOwn(config, name) ? config[name as TeamSection] : undefined
+  : !NOT_SECTIONS.includes(name) && Object.hasOwn(config, name) ? config[name as TeamSection] : undefined
+/**
+ * Whether a team section was edited from a default that changed since: its base is not that of today's default, which
+ * `defaults` holds, and its text is not that default.
+ */
+export const sectionUpdated = (config: PromptConfig, defaults: PromptConfig, name: TeamSection): boolean => {
+  const base = config.bases?.[name]
+  return base !== undefined && base !== defaults.bases?.[name] && config[name] !== defaults[name]
+}
+/** A team section recorded as saved against the default `base`: keeping the team's text after an upgrade re-bases it. */
+export const withSectionBase = (config: PromptConfig, name: TeamSection, base: string | undefined): PromptConfig =>
+  ({ ...config, bases: { ...config.bases, [name]: base } })
 /**
  * A configuration with its overrides, none as an empty map, as the editor keeps it: a draft and the version it moves onto then
  * merge override by override, as a host stores no overrides as none. With `parts`, only the overrides of those parts stay, as
@@ -39,11 +52,12 @@ export function withoutSkill(config: PromptConfig, name: string): PromptConfig {
   const { [name.slice(6)]: _removed, ...skills } = config.skills
   return { ...config, skills }
 }
-/** The sections, skills and overrides of a draft that differ from the saved version; an override re-based counts too. */
+/** The sections, skills and overrides of a draft that differ from the saved version; an override or section re-based counts too. */
 export const changedSections = (config: PromptConfig, saved: PromptConfig): string[] =>
   [...new Set([...sections(config), ...sections(saved)])].filter(name => isPart(name)
     ? JSON.stringify(config.overrides?.[partKey(name)]) !== JSON.stringify(saved.overrides?.[partKey(name)])
-    : sectionText(config, name) !== sectionText(saved, name))
+    : sectionText(config, name) !== sectionText(saved, name)
+      || (!isSkill(name) && config.bases?.[name as TeamSection] !== saved.bases?.[name as TeamSection]))
 export const sectionLabel = (t: T, view: Pick<PromptsView, 'skillPrefix'>, name: string): string =>
   isPart(name) ? valueLabel(t, 'promptPart', partKey(name)) : isSkill(name) ? `${view.skillPrefix}${name.slice(6)}` : valueLabel(t, 'promptPart', name)
 export const skillNameFree = (name: string, config: PromptConfig, view: Pick<PromptsView, 'skillName' | 'builtin'>): boolean =>

@@ -298,7 +298,8 @@ it('writes the removed auto-merge threshold and member identities into the promp
 })
 
 it('reads a current prompt version that does not read as the one before it, keeping what it said', () => {
-  const config = { ...defaultPrompts(), delivery: 'Deliver PRs.' }
+  // A schema 10 version, saved before team sections recorded the default each was saved against.
+  const { bases: _bases, ...config } = { ...defaultPrompts(), delivery: 'Deliver PRs.' }
   const store = opened({ 'prompt-revision': 2, 'prompt-settings-text': 1,
     'prompt-version:1': { revision: 1, previousRevision: 0, savedAt: '', source: 'web', config },
     'prompt-version:2': { revision: 2, previousRevision: 1, savedAt: '', source: 'web', config: { delivery: ['not text'] } } })
