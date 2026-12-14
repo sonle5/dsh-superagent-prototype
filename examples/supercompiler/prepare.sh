@@ -21,7 +21,8 @@ budget_gpu_hours:(c("GPU-hour budget";"([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][
 budget_tokens:((c("Token budget";"(input [1-9][0-9]* / output [1-9][0-9]*)?";"input N / output M, or empty for no limit")|select(.>"")|[scan("[0-9]+")|tonumber]|{input:.[0],output:.[1]})//null),
 engine_commit:(c("Engine commit";"([0-9a-f]{40})?";"40 hex")|select(.>"")//null),lock:c("Lock";"[A-Za-z0-9_./-]*";"a plain path"),
 at:($x[0]|map(select(.state=="connected")) as $k|first($k[]|select(any(.chips[];.==$h) and ($l==""or .name==$l)))//e("no connected \"Cluster\"\(" "+$l|rtrimstr(" ")) has the \"Hardware\" \($h); connected: \($k|map("\(.name) (\(.chips|join(" ")))")|join(", "))")|
-  {cluster:.name,context,namespace}|if any(.[];(strings|test("^[a-z0-9./-]+$"))//false|not) then e("clusters.json: bad entry") end)}') || exit 1
+  {cluster:.name,context,namespace}|if any(.[];(strings|test("^[a-z0-9./-]+$"))//false|not) then e("clusters.json: bad entry") end)}+
+((c("Concurrency";"([1-9][0-9]*)?";"above 0, or empty when the launch is a published variant")|select(.>"")|{concurrency:tonumber})//{})') || exit 1
 g() { printf %s "$IN" | jq "$@"; }
 eval "$(g -r '.at+.|@sh "B=\(.budget_gpu_hours) EC=\(.engine_commit//"") LOCK=\(.lock) HW=\(.hardware) CL=\(.cluster) CTX=\(.context) NS=\(.namespace)"')"
 REF=refs/dsh-superagent/$DSH_SUPERAGENT_TICKET U=https://github.com/$R.git

@@ -114,6 +114,22 @@ it('prepare reads the issue\'s fields, creates the Ticket worktree and starts tu
   expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
 })
 
+// sonle5/nexus-compiler#643 G1, G5: the concurrency is part of the traffic, the issue's, never guessed; turn 0 takes a
+// published variant's when the issue gives none, and refuses a launch that is none of them.
+it('prepare passes the issue\'s Concurrency to turn 0 only when the issue gives one', { timeout: 60_000 }, () => {
+  const given = runPrepare(issue('2.5', { Concurrency: '32' }))
+  expect(given.status).toBe(0)
+  expect(JSON.parse(given.inputs).concurrency).toBe(32)
+  const empty = runPrepare(issue('2.5', { Concurrency: '_No response_' }))
+  expect(empty.status).toBe(0)
+  expect(JSON.parse(empty.inputs)).not.toHaveProperty('concurrency')
+  for (const value of ['0', '8.5', 'thirty-two']) {
+    const refused = runPrepare(issue('2.5', { Concurrency: value }))
+    expect(refused.status).toBe(1)
+    expect(refused.output).toContain('"Concurrency" must be above 0, or empty when the launch is a published variant')
+  }
+})
+
 it('prepare builds the issue\'s Engine commit in turn 0 and refuses one that is not 40 hex or not on the fork', { timeout: 30_000 }, () => {
   const commit = 'c0ffee'.padEnd(40, '1')
   const run = runPrepare(issue('2.5', { 'Engine commit': commit }), { pushed: false })
@@ -212,7 +228,7 @@ it('a retried prepare keeps the start commit and inputs turn 0 is building when 
 it('the skill keeps every turn type with the agent and names compiler-bench build everywhere the profile lists its commands', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   expect(skill).toContain('cb build --root "$ROOT"')
-  // A failed short baseline leaves turn0.json behind, so failure is read from zero.log alone, and it reruns without a build.
+  // A failed rerun can leave an earlier turn0.json behind, so failure is read from zero.log alone.
   expect(skill).toContain('zero.log ends in an `error:` message, whether or not turn0.json exists')
   // #497: the log tail follows the error: line; #536: a restated launch reruns turn 0 through --launch and --launch-source.
   expect(skill).toContain('the lines after `error:` are part of it')
@@ -228,37 +244,101 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // #525: turn 0 takes its own lock and reports a lock another commit measured; the agent decides whether to re-rank.
   for (const read of ['session/lock_source.json', '`found`, `reused` or `built`', 'rebuild it with no --lock (#525)', 'turn 0 never overwrites a lock (#378)', 'note: the lock was measured by nexus-compiler', '`commit_differs: true`', 'cb cost-model --root "$ROOT"', 'phases.aggregated.chosen', "the lock's `start.layout`", 'A rerun never passes `--lock`']) expect(skill).toContain(read)
   // #607: turn 0 boots and scores only the baseline and names the cost model's pick beside it, a launch turn to try.
+  for (const read of ['`replay` in turn0.json and `S6.replay` in final.json', 'recorded and never judged; neither is the baseline or a score']) expect(skill).toContain(read)
   for (const read of ['`start` in turn0.json', 'does not boot it (sonle5/nexus-compiler#607)', '`start.differs`', 'submit `start.launch.server_argv` as its `--launch`', '`start.phases.<phase>.scheme` in turn0.json']) expect(skill).toContain(read)
   for (const removed of ['--launch needs N GPUs', 'outside the scheme (#465)', 'fit one node', 'always yours to fix', 'H = 3 ×', 'was removed in SGLang 1.0']) expect(skill).not.toContain(removed)
   // PR A's lessons: SGLang's recorded and resolved values decide, never the flags or a hand formula.
   for (const read of ['never read from the flags', "Compare every field of the published layout and the restatement's", 'reproduction.published_launch.server_argv', 'never rebuilt from the recipe by hand', '--image "$DIGEST"', 'note it on the issue as a #507 hit', 'report blocked on #507', 'never compute it yourself']) expect(skill).toContain(read)
   // nexus-compiler#635: InferenceX's forced variables stay on top of a restated or launch-turn env; one set to another value is refused, and the agent leaves it out, never reruns it as it was.
   for (const read of ['recorded as `reproduction.overrides` in lock.json', 'need no carrying over', "InferenceX's scored protocol sets '<value>'", 'Leave that variable out and rerun with the same restated launch', 'a submit whose `env` sets one to another value is refused']) expect(skill).toContain(read)
+  // nexus-compiler#635 (the user's ruling (a)): each launch scores at InferenceX's acceptance for its own draft size, a size it has no table for is refused as a gap in its tables, a launch without speculative decoding runs as it is, a draft on a row InferenceX scores without one runs at natural acceptance, and DSpark needs SGLang's verify-all schedule.
+  for (const read of ['boots with the ones InferenceX forces for its own launch', 'so the draft size is a launch lever', "only the turn's slow-tier run sets its score", 'No golden acceptance for', "That is a gap in InferenceX's tables, not a limit on the lever", "A launch at any draft size with a table runs at that size's acceptance", 'A launch without speculative decoding runs its tiers as is', 'at natural acceptance on a row InferenceX scores without it', 'SGLANG_SIMULATE_ACC_LEN>1.0 with DSpark requires a verify-all schedule']) expect(skill).toContain(read)
   // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
   // sonle5/sglang#25: an engine or adapter fault is the agent's to fix and rerun, never a blocker to wait on.
   for (const rule of ['A fault in the engine or the compiler adapter', 'is yours, as for a commit that does not build', 'Do not wait for a person, and never patch nexus-compiler']) expect(skill).toContain(rule)
   // sonle5/nexus-compiler#516: a pod that refused below its node's ephemeral port range is the platform's; the agent reports blocked and never reruns it.
   for (const rule of ["do not sit below node <node>'s ephemeral port range", "It is the platform's, not the commit's or the launch's, and a rerun fails the same way", 'so it is never a restatement', 'never the ephemeral port range line below', 'report blocked, without resubmitting']) expect(skill).toContain(rule)
-  expect(skill).toMatch(/compiler-bench zero "\$@".*\n  --root "\$ROOT" --budget-gpu-hours "\$BUDGET"\n```/)
-  expect(skill).toContain('`controls.verdict` must be separable and faster (`contrast_ms` below 0)')
+  // sonle5/nexus-compiler#631, #632 option 2: no short-window baseline and no turn score; each phase in its unit, the slow tier
+  // promotes and banks on the two-phase rule and a positive net, a prefill window on --prefill, and a regime refusal is not judged.
+  for (const rule of ['Add `--prefill` to a forward\'s submit when the change touches code that runs in prefill', 'or when you are working on a prefill gain', 'A candidate is promoted when one phase is `separated` and neither is `slower`; there is no combined score', 'The slow tier promotes and banks', 'a launch-only turn has no phases to read there.', 'A turn with no forward pass to time on the fast tier (a launch-only change) is promoted without it: only its slow-tier run judges it (see "Order of turns")', 'has that run refused (`regime_refused`, below) and is not banked', 'those steps fill `per_second` times `steps_ms`, its median step on the slow engine\'s nulls, of each second', 'the fast engine stops for it, it stops after the promotion, and the pair\'s next forward boots the fast engine again', 'a pair\'s fast-tier engine holds one slice, and the slow tier runs on turn 0\'s GPUs, the slot, one engine at a time', '`promotion.slow.net` is set once a forward\'s run passes (null otherwise, as for a launch alone): it gives that net\'s `gain_pct`', 'If it separates in either phase, that engine has drifted', 'a banked turn with no forward on turn 0\'s image and launch has no gain to rank and is not picked', 'decode in ms per decode pass, prefill in sends per second', 'the slow tier\'s net as a weighted phase-time gain, never a score (never a bare "tok/s")', 'No turn predicts the score from the net', 'On a prefill+decode engine the time is a request\'s latency in turn 0\'s windows instead', '`shares_source` says which', 'Each phase\'s change saves `saved_ms`, its gain times its nulls\' mean as the client timed them', 'The net assumes the client\'s time outside a step is the same for a candidate and its nulls', 'The net is a weighted phase-time gain (`label`), never a score', '`regime_refused` (in `promotion.reason`, or a job\'s error)', 'it is neither faster nor slower', 'records no aligned steps to weigh the slow tier\'s net by (#631 answer 3, amended)', 'A prefill+decode launch (its `--launch` each server\'s `role`, `server_argv` and `env`, in order) is measured the same way, each phase on its own server', 'The prefill window sends its one-token requests to the prefill server alone, with no decode peer', 'its regime is read from the decode server\'s series, and its prefill shape and passes from the prefill server\'s']) expect(skill).toContain(rule)
+  for (const removed of ['short-window', 'vs_baseline_in_noise', 'score_gpu_hours', '`zero_short`', 'with the scored client', 'end_to_end.predicted', 'labelled predicted', 'serves a layers delta', 'each phase\'s gain weighted by its `shares`']) expect(skill).not.toContain(removed)
+  // sonle5/nexus-compiler#643 G33: the prefill window's per-pass figures are reports. #631 answer 3, amended: the net and the setup
+  // save each phase's change in turn 0's aligned steps of it a second, of each second, never per DP rank's pass.
+  for (const fact of ['as reports `sends_per_pass`, its sends per pure prefill pass, and `prefill_pass_ms`, ms per send times that', 'for prefill, ms per send times `sends_per_pass`, the slow engine\'s nulls\' median sends in one aligned prefill step', "in each of turn 0's aligned steps of that phase a second (`per_second`", 'one holding both phases is a prefill step', 'the rest of the second saves nothing', "the time the phases' changes save of each second of turn 0's windows' wall time", "on one server, turn 0's aligned steps a second times the band's median steps, of each second"]) expect(skill).toContain(fact)
+  for (const removed of ['sends_per_rank_pass', "turn 0's passes times the band's median steps", 'over the engine time those windows spent']) expect(skill).not.toContain(removed)
+  expect(skill).not.toContain('(ms per decode pass, ms per prefill send)')
+  // sonle5/nexus-compiler#635 D: each candidate against its own engine's nulls, on both tiers.
+  for (const rule of ['`promotion.fast.decode` gives `gain_pct`, how much shorter', '`noise_pct`, that gain', '(`promotion.slow.decode` and `promotion.slow.prefill`, read the same way)', '(`promotion.void` lists them)', '`promotion.awaiting` says it waits for the slow tier']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('contrast_ms')
+  // sonle5/nexus-compiler#646's slot: no pair holds a slow-tier slice of its own.
+  expect(skill).not.toContain('holds two slices of that size, one per tier')
+  // sonle5/nexus-compiler#635 D's 2a: a launch on another number of GPUs is read on the GPUs it ran on.
+  for (const rule of ["A launch on another number of GPUs than turn 0's is read on the GPUs it ran on", 'each place counts by its GPUs', "the chips' spread times their share of the larger side's GPUs", '**A launch on another number of GPUs**, at its first judgment', 'its repeats rounded up to whole rounds', 'a launch on more GPUs runs on the slot and GPUs beside it']) expect(skill).toContain(rule)
+  expect(skill.toLowerCase()).not.toContain('a launch the slot cannot hold runs beside it')
+  for (const rule of ['`promotion.slow.baseline` holds that comparison in GPU time per token', 'banks only when `net` is `separated`', "not separably faster per GPU than the baseline's band on the slot", 'the image and launch verdicts since the last clean check are void', 'with the highest `promotion.slow.baseline.net.gain_pct`, the earliest on a tie, so rank banked turns by it', 'charged to `slow_overhead` in cost.json', 'A full-depth job also waits for the slot']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('read it to rank banked turns')
+  // sonle5/nexus-compiler#646 P1: a level per phase on the slot, prefill's at turn 0's prefill load; the setup weighs the phases by the baseline's time.
+  for (const rule of ['each boot has a level per GPU in each phase from its nulls there', "prefill's the input tokens per second (cached and fresh) of a prefill window that holds turn 0's prefill load", "its full windows' mean number of requests prefilling at once, rounded", '`phases` gives this engine\'s boots against each phase\'s `band`', '`setup` weighs the two by the time the baseline spends in each phase (`shares`)', '`net` stacks the forward\'s `promotion.slow.net` on `setup`', 'One that separates in either phase means the GPUs drifted', 'Its first session null also runs a prefill window at turn 0\'s prefill load']) expect(skill).toContain(rule)
+  expect(skill).not.toContain("its setup's part decode only")
+  for (const rule of ['reads `sentinel unreadable` and the cause', "A re-book that moves the session off the slot's GPUs does the same", "stopping the turn's own warm engine there", 'at the first turn on that image or launch whatever its forward', 'When its forward did not separate, the row banked its setup on the stock forward', 'serves it with the stock forward', '`promotion.forward_not_banked` is the sha256 of the forward you submitted, which was not banked', 'submit it again on the same image and launch']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('there is no slot and it picks the highest')
+  // sonle5/nexus-compiler#635 D, K: a promoted forward's slow-tier jobs one at a time, up to three, until a look passes or one stops it.
+  for (const rule of ['A promoted forward gets up to three slow-tier jobs, one at a time', '(`promotion.slow.looks`, one per job), and it banks at the first look that passes', 'at most 0, or a phase separably slower', 'a phase has no verdict, or the turn awaits the baseline', 'a forward runs that pair up to three times']) expect(skill).toContain(rule)
+  expect(skill).not.toContain('and its phases pass that rule')
   for (const retry of ["the booking's other engines are mid-submit: submit again once they end", 'running submit(s) end: submit again then']) expect(skill).toContain(retry)
+  // sonle5/nexus-compiler#635 D's blocks: an awaiting row, its judged row in `judged`, the pick on the judged row.
+  expect(skill).toContain("`promotion.awaiting` gives the `block`, when it `opens_at`, and the `ticket`")
+  expect(skill).toContain("carries the rows judged since the last one in `judged`, each once")
+  expect(skill).toContain("A turn banks on its judged row, and `final` first judges the turns still queued")
+  expect(skill).toContain("A judged row can still await the baseline's comparison, as above, and then its `promotion.awaiting` and `not_banked` say so")
+  // sonle5/nexus-compiler#635 D's (d): each phase's spread between boots at least its band's level-window noise.
+  expect(skill).toContain("each phase's `spread_pct` one boot's noise, decode's floored at the band's level-window noise")
+  // sonle5/nexus-compiler#635 D's margin and cuts (the user, 2026-12-13): a setup change banks at 2% or more over the band;
+  // sentinels by time alone; one prefill level window a boot.
+  for (const rule of ["a launch or image change banks only at 2% or more over turn 0's band (`net.gain_pct`) and neither phase separably slower", 'or not 2% faster per GPU than it, or names the phase separably slower than it', 'and again 3 h after its last one there']) expect(skill).toContain(rule)
+  for (const gone of ['after 4 boots of other engines', "each counting by the share of the slot's GPUs it covers", 'Each of its session nulls also runs a prefill window']) expect(skill).not.toContain(gone)
   for (const field of ['not_produced', 'decode_pass_ms', 'compiler_adapter/rust_image/', 'Cargo.lock']) expect(skill).toContain(field)
+  // sonle5/nexus-compiler#643 G26: a promoted turn on another image or launch serving a draft is checked at natural acceptance.
+  for (const fact of ["`natural acceptance below the stock's at its draft size` (in `promotion.reason`)", '`promotion.natural_acceptance` gives it (`turn`)', 'A drop past the bar is not banked; a rise is recorded, not credited', '`natural acceptance unread` is not banked either', "The check's boots are the turn's own cost"]) expect(skill).toContain(fact)
+  // sonle5/nexus-compiler#643 G31: a forward's file may define kernels of its own, in no language the skill names,
+  // and the verdict times whole steps, not a kernel's traced time (#635 (b)).
+  for (const fact of ['as the stock forward does, and define kernels of its own.', 'is not its cost to the step: the verdict times whole steps']) expect(skill).toContain(fact)
+  // sonle5/nexus-compiler#643 G35: what the adapter does with a forward's file, as facts, with each failure's reason in `error`,
+  // and the kernel report's file holding each rank's top 20.
+  for (const fact of ["It replaces the target model's whole `forward`, the one the model runner calls, not a layer's", '`self._compiler_baseline_forward`', 'speculative verify runs through yours', 'A candidate is one file.', 'Every TP, DP and EP rank runs it', "the control call ends at the adapter's 600 s bound, and the compiler stops the engine as untrusted", 'by calling your forward at each captured batch size, so its decode path must be capture-safe', 'extend batches run eagerly on ROCm by default', "The file's module code runs at the swap, on every rank", "outside the timed window, in the turn's GPU time", 'is undone on every rank: `candidate_refused`, and the engine serves on, unless a parameter or torch flag the file changed is still changed after the undo', "A parameter the capture's calls move, or a KV pool that is not the same object, storage and size after the capture, stops the engine", 'records what it kept; a torch flag or parameter still changed then fails the restore, and the engine is untrusted', '`engine_untrusted`: the compiler stops the engine', 'the same bytes are refused at submit (`CandidateBlocked`)', 'For these and `candidate_refused`, `error` gives the reason', 'refuses a boot whose capture never called it', "the file at its `path` holds each rank's top 20"]) expect(skill).toContain(fact)
   // Subagents have no wait tool: they end their turn and a message wakes them.
   expect(skill).not.toContain('wait_agent')
   expect(skill).toMatch(/compiler-bench zero "\$@".*\n.*--commit "\$FIX" --start-commit "\$START_COMMIT" --inputs "\$ROOT\/inputs.json"/)
   for (const refusal of ['--hours is needed', 'rerun zero with --inputs', 'GPU-hour budget is recorded', 'past turn 0']) expect(skill).toContain(refusal)
   expect(skill).toContain('promotion')
-  // #127 (sonle5/sglang#26): settle a setup, run forwards on its warm engine, revisit and stack; a hint, not a gate.
-  for (const step of ['## Order of turns', 'Nothing enforces an order', 'Run forward candidates on that setup\'s warm engine', 'stack the setup changes already banked', 'submit the stacked triple of your banked wins']) expect(skill).toContain(step)
-  // #138 (sonle5/sglang#36): price each idea from the session's own costs, split the budget, write forwards, keep subagents for the whole session; recommended, never refused.
-  for (const text of ['## What a turn costs', 'Price each idea from this session\'s own costs', 'spend at most a third of it on setup turns, and keep at least half for forwards', 'Nothing refuses a turn past these shares', '## Writing a forward', 'defines a function named `forward`', '--forward - < candidate.py', 'a subagent is a worker, not one idea', '"No idea left" includes forwards']) expect(skill).toContain(text)
+  // #127 (sonle5/sglang#26), sonle5/nexus-compiler#643 G32: the facts the order rested on, and no order (l.746-760, l.2582-2587):
+  // setup turns take the slot one at a time while forwards run beside them, forwards move to a better setup, and the stacked triple banks before final.
+  for (const fact of ['## Order of turns', 'Nothing enforces an order.', 'while one setup turn is measured, a second waits for the slot', 'so builds run meanwhile', 'forwards can run from right after turn 0, beside setup turns', 'So once a better setup banks, forwards move to it', 'the stacked triple of the banked wins']) expect(skill).toContain(fact)
+  for (const removed of ['Settle a setup', 'this one gets the most out of the budget', 'run the steps side by side', 'give it forwards on the best setup', 'before chasing throughput', 'before anything else', 'keep exploring launches']) expect(skill).not.toContain(removed)
+  for (const gate of ['A turn that fails conformance, quality or correctness is not banked, however fast it is', 'A forward that fails `correctness` is not banked, however fast it is', 'Launches that fit the booking still run']) expect(skill).toContain(gate)
+  // sonle5/nexus-compiler#643 G32: identical subagents with the one goal and no strategy (l.754-757), enough that no measuring engine waits (l.358-359, l.2611-2614).
+  for (const rule of ['enough of them that a measuring engine never waits for a candidate', 'with the session\'s one goal: make the served model as fast as possible on the issue\'s traffic and hardware', 'Give no subagent a strategy, a focus or a kind of turn of its own', '"What a turn costs", "Order of turns", the scope']) expect(skill).toContain(rule)
+  // #138 (sonle5/sglang#36): each kind's price, the session's own; split the budget, write forwards, keep subagents for the whole session; recommended, never refused.
+  // sonle5/nexus-compiler#643 G32: the prices stay as facts, with no procedure for choosing by them (App. C.2's Cost Model strategy, l.2573-2579).
+  for (const removed of ['Price each idea', 'before you choose it', 'Price it after its first turn']) expect(skill).not.toContain(removed)
+  for (const text of ['## What a turn costs', 'The kinds of turn differ in cost by as much as a cold boot and a quality eval', 'another session\'s figures don\'t carry over', 'A kind has no price until its first turn', 'spend at most a third of it on setup turns, and keep at least half for forwards', 'Nothing refuses a turn past these shares', '## Writing a forward', 'defines a function named `forward`', '--forward - < candidate.py', 'a subagent is a worker, not one idea', '"No idea left" includes forwards']) expect(skill).toContain(text)
   // #127 L10, L12, L13: a turn on every free slice; final detached into final.log, never through cb; a watcher subagent, not a shell job, waits.
   for (const rule of ['Keep one turn in flight per free slice', 'charged to the budget as idle (Revision 8 §2)', 'never in a pipe nobody reads', 'Wait for it with a watcher subagent', 'killed 30 minutes after your turn ends']) expect(skill).toContain(rule)
+  // sonle5/nexus-compiler#635: a window holds its GPUs' CPU socket, so windows on one socket take turns and wait in cost.gate_wait_seconds.
+  for (const text of ['A window also holds its GPUs\' CPU socket until it drains', 'and they wait for it (sonle5/nexus-compiler#635)', 'pairs whose GPUs share a socket measure one at a time']) expect(skill).toContain(text)
+  // sonle5/nexus-compiler#635 C: a void window runs again, and not_isolated is the platform's, so the agent submits again or reruns turn 0.
+  for (const text of ['`not_isolated` (in `not_banked`', 'waits until the socket\'s other GPUs read quiet for 30 s', 'as does a socket still busy when those 10 minutes run out', 'or a booking with too little time left for its next step (below)', 'It is the platform\'s, not your candidate\'s', 'is not banked, so submit it again', 'did not run isolated on their CPU socket …` or `error: no busy reading for 60 s …` failed for the same reason: rerun it', '`isolation` says `isolation unverified: the runner reads no busy`: the window was judged only against our own engines\' work on its socket']) expect(skill).toContain(text)
+  // sonle5/nexus-compiler#664: no step of ours runs past its booking; one the booking cannot hold does not start, and that is the platform's.
+  for (const text of ['`not_isolated: engine \'…\' stops: its booking holds … s, short of the … s its next step needs` (in `not_banked`)', 'A step starts only while the booking holds it to its timeouts, then the engine\'s stop and 10 s more', 'a job whose next step the booking cannot hold fails, and one it cannot claim stays queued; either way that engine stops', 'on the session\'s booking your next submit books again (R20) once no other submit runs', 'Turn 0 and the final stop instead: a step their booking cannot hold does not start, everything they started stops and their booking is released', 'A final that stopped so names the shortfall in `S6.failed`']) expect(skill).toContain(text)
+  // sonle5/nexus-compiler#635: the final waits for turn 0's GPUs while another workload claims one, and final.log names them each minute.
+  for (const text of ['the rest of their CPU socket, and while another workload claims one of them it waits', 'final.log says each minute which GPUs are claimed and for how long', 'That wait is not a fault: keep waiting.']) expect(skill).toContain(text)
+  // sonle5/nexus-compiler#635 D's 2b-3: with blocks, the final's GPUs are reserved from the end of the session's booking, behind any block that runs past it (sonle5/nexus-compiler#597).
+  expect(skill).toContain("those GPUs are also reserved for the final from the end of the session's booking, behind any block that runs past it, for three boots' time, and a submit that books the session again moves the reservation to its new end: a final run in that window finds them held for it; one run before or after books them as above.")
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
   expect(skill).toMatch(/compiler-bench final "\$@" >final\.log 2>&1 <\/dev\/null & echo \$! >pid; }' sh "\$ROOT" \\\n  --root "\$ROOT"\n```/)
   // #127 L21: turn 0 and final, each detached, record their pid in one file, and the watcher reports either one that died writing neither line (no pgrep in the pod).
-  expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
+  expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(1)
   for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'If turn 0 itself is killed (out of memory, a pod restart), it writes neither', 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)', 'The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check', 'a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
   // The spend final records is the proxy's, read through the deployment right before final starts (sonle5/nexus-compiler#482).
@@ -269,7 +349,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['Each (setup image, launch command) pair has its own engines', 'a hot reload into the warm fast-tier engine of its pair', 'When the pair has none, the forward is a restart that boots it first', 'boots one engine, the launch at full depth', 'submits to the same pair take turns', 'how many pairs run at once', 'give each free slice a turn on another pair', 'rather than restarting them (sonle5/nexus-compiler#595)']) expect(skill).toContain(rule)
   for (const removed of ['Keep one launch per digest', 'how many digests run at once', 'pays a cold boot and is scored only by the slow tier', 'a turn on another digest']) expect(skill).not.toContain(removed)
   // #127 L22: a turn's cost is its own; the session's spend, idle included, is read from cost.json, and the final comment's from S2.
-  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s (`zero_short`, `zero_failed`)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
+  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s (`zero_failed`)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
   expect(skill).not.toContain('`cost` is what the session has spent')
   // #127 L17 (sonle5/nexus-compiler#603, #599 C): the change's own tests run through cb test, on CPU and with no --root; test/ is
   // the commit's only when its Containerfile copies it (#605); a test that cannot run there is reported as not run.

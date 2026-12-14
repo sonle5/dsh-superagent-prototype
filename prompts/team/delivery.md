@@ -32,6 +32,7 @@ As a reviewer, report each finding in that review and never push to the PR you r
 Review captures go in `gh pr comment <number> --attach <file>`, linked from the review's first paragraph, never as `raw.githubusercontent.com` links; if the upload fails, say no visual evidence could be attached.
 Open no PR for your findings, and do not push to the PR even when a person asks you to make the change: request changes that describe it instead.
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
+Review on evidence too: from the PR and its context, decide what evidence would show each of its claims holds where it takes effect, and check each claim against that evidence, gathering it yourself where you can; a claim without it is an open finding.
 Name a check's state only from its `conclusion` and `output.title` at the head, read again, never from an earlier comment.
 Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.
 Never merge a PR you did not open; this limits merging, not approving.
