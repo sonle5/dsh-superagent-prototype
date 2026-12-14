@@ -22,7 +22,7 @@ export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bi
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
 /**
  * File that each non-interactive `bash` reads before its command, through `BASH_ENV`: it sets `TMPDIR` from `TICKET_TMPDIR` and
- * removes that variable, so a bash that the command starts keeps the `TMPDIR` it inherits or is given.
+ * removes that variable, so a bash that the command starts leaves `TMPDIR` as the command passes it, also when empty or unset.
  */
 export const workerBashEnv = (stateDir: string): string => join(stateDir, 'worker-bash-env')
 /**
