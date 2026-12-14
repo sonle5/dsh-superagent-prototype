@@ -30,7 +30,10 @@ export const KV = {
     version: family<SettingsVersion, [revision: number]>('settings-version:') },
   /** Prompts: current revision and saved prompt versions. */
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
-    /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
+    /**
+     * The built-in text of a prompt part an override was edited from, or the default a team section was saved against, by its
+     * `base`, which shows what an upgrade changed.
+     */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID, and the latest model provider cooldown, whose later ones belong to the same outage until a day passed or a call succeeded. */
   runtime: { masterId: record<string>('master-id'), modelCooldown: record<ProviderCooldown>('model-cooldown') },
