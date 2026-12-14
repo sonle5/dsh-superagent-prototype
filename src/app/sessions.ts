@@ -319,8 +319,8 @@ export class Sessions {
       await applyAgentRoleModel(ctx, agent, probeRole(route))
       await this.prompt(sessionId, requestId, text, 'steer', undefined, () => { entry.accepted = true })
     } catch (error) {
+      // The error is this call's own result: no turn started, so nothing awaits `done`, and rejecting it would crash the process.
       if (this.probing.get(sessionId) === entry) this.probing.delete(sessionId)
-      entry.done.reject(error)
       throw error
     }
     await entry.done.promise

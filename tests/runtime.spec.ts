@@ -1524,6 +1524,29 @@ it('writes a metered ticket\'s spend so far through the spend command when its w
   await expect(runTool(other.sessionId, 'orchestrator_token_spend', {})).rejects.toThrow('This ticket has no meter key: only a ticket with a token budget has one')
 })
 
+it('ends the holds on a metered ticket\'s profile once a launch keys it on the provider the settings switched to', async () => {
+  meterTickets()
+  const { ticket, sessionId } = await meteredTicket(feishu('40', '@bot 修这个'))
+  const profile = `dsh-ticket-${ticket.id}`
+  // The settings switch the Executor to another provider: the keyed ticket keeps its key, and its route, until a launch.
+  const executor = runtime.store.settings().executor
+  await runtime.settings.save('executor', { ...executor, model: { provider: 'claude-direct', model: 'direct/claude-opus-5-5' } },
+    runtime.store.blockRevision('executor'), 'panel')
+  // Its next call, still on the old route, fails a shared limit and holds that route; another route is held as well.
+  const cooldown = () => Object.assign(new Error('429 model_cooldown'), { status: 429 })
+  runtime.limits.holdModel({ provider: profile, model: 'claude-opus-5-5' }, cooldown())
+  runtime.limits.holdModel({ provider: 'one-nexus', model: 'dsv41f' }, cooldown())
+  // A restart launches the ticket again, which asks for a key on the provider the settings name now.
+  runtime.executor.resume()
+  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'key', limit: BUDGET_LIMIT,
+    provider: 'claude-direct' }] }))
+  expect(runtime.limits.list()).toHaveLength(2)
+  await meterApi('PUT', `meter/${ticket.id}`, { provider: profile })
+  // The new key leaves no hold on the profile's old route, which it no longer serves; the other route stays held.
+  await vi.waitFor(() => expect(runtime.limits.list().map(hold => hold.provider)).toEqual(['one-nexus']))
+  await vi.waitFor(() => expect(selections(sessionId).at(-1)).toEqual({ provider: profile, model: 'direct/claude-opus-5-5' }))
+})
+
 it('ends a metered ticket the meter refused at its budget, rather than holding its route, and keys it again when a person resumes it', async () => {
   meterTickets()
   const { ticket, sessionId } = await meteredTicket(feishu('30', '@bot 修这个'))
