@@ -169,22 +169,24 @@ export class Sessions {
     // hands a Session its own events from the Session's scope, which a listener on every Session hears here.
     ctx.on('session/event', (session, event) => this.cooldown(session.id, event))
     ctx.on('session/event', (session, event) => {
+      // The turn that carried a probe ends here with what its route did, also in a spare probe Session, which runs no Ticket
+      // and so has no binding. DSH says the Session's turn ended before other messages reach it, so the first end after a
+      // delivered probe is that probe's turn.
+      const probe = event.type === 'turn/end' && this.probing.get(session.id)?.accepted === true ? this.probing.get(session.id) : undefined
+      if (probe) {
+        this.probing.delete(session.id)
+        clearTimeout(probe.ceiling)
+        const data = event.data as { reason?: { kind?: unknown; error?: unknown } }
+        const failure = data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined
+        this.host.limits.probeEnded(failure)
+        if (failure === undefined) probe.done.resolve()
+        else probe.done.reject(failure)
+      }
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-      // The turn that carried a probe ends here with what its route did. DSH says the Session's turn ended before other
-      // messages reach it, so the first end after a delivered probe is that probe's turn.
-      if (event.type !== 'turn/end' || this.probing.get(session.id)?.accepted !== true) return
-      const data = event.data as { reason?: { kind?: unknown; error?: unknown } }
-      const probe = this.probing.get(session.id)!
-      this.probing.delete(session.id)
-      clearTimeout(probe.ceiling)
-      const failure = data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined
-      this.host.limits.probeEnded(failure)
-      if (failure === undefined) probe.done.resolve()
-      else probe.done.reject(failure)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Each shell command of a ticket's worker, and of the subagents under it, carries the ticket's temporary directory, which
@@ -313,6 +315,8 @@ export class Sessions {
     const entry = { route: { ...route }, requestId, accepted: false, done: Promise.withResolvers<void>(),
       ceiling: setTimeout(() => { if (this.probing.get(sessionId) === entry) this.probing.delete(sessionId) }, PROBE_CEILING_MS) }
     ;(entry.ceiling as { unref?: () => void }).unref?.()
+    // The probe's turn can end, and fail, before this call reaches `await entry.done.promise` below, which still rethrows it.
+    entry.done.promise.catch(() => { /* Awaited below; this only keeps an early failure from counting as unhandled. */ })
     // One spare turn per Session: a probe still out, such as one DSH never reported the end of, gives up its place first.
     this.probing.set(sessionId, entry)
     try {
