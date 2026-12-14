@@ -30,16 +30,21 @@ const OverrideSchema = z.object({ text: z.string(),
   base: z.string().optional().describe('Key of the built-in text it was edited from; copy as read, or omit.') }).strict()
 /**
  * A configuration, whose overrides may name a part a later version no longer has, which `Prompts.validate` drops when the
- * saved version holds it and refuses otherwise.
+ * saved version holds it and refuses otherwise. `bases` records, per team section, the key of the default text it was saved
+ * against: while the section's text is that default, it follows new defaults (`Prompts.current`).
  */
 export const PromptConfigSchema = z.object({ communication: z.string(), scope: z.string(), delivery: z.string(),
+  bases: z.object({ communication: z.string(), scope: z.string(), delivery: z.string() }).partial().strict().optional()
+    .describe('Key of the default text each team section was saved against; copy as read, or omit.'),
   skills: z.record(SkillNameSchema, z.string()), overrides: z.record(z.string(), OverrideSchema).optional()
     .describe('Text in place of a built-in part, by its key in prompts/defaults; a part not named follows its built-in text.') }).strict()
 export type PromptConfig = z.infer<typeof PromptConfigSchema>
 export interface PromptVersion { revision: number; previousRevision: number | null; savedAt: string; source: string; config: PromptConfig;
   /** Original unmigrated config preserved when differences cannot be compared across schema versions. */
   legacy?: { config: unknown } }
-export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults, skills: {} })
+/** The default configuration: each team section at its default, based on it. */
+export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults,
+  bases: Object.fromEntries(TEAM_SECTIONS.map(section => [section, builtInBase(teamDefaults[section])])), skills: {} })
 
 const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:'
 const POLICY_HEAD = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
@@ -69,7 +74,7 @@ export const builtInParts = (): Readonly<Record<PartKey, BuiltInPart>> => parts 
   'skill/github': { roles: BOTH, text: `${sourceSkills.github}\n\n## CLI usage\n${cliNotes}` },
   'skill/code-writing': { roles: BOTH, text: sourceSkills['code-writing'] },
 }
-/** The key of a built-in text, which an override's `base` records. */
+/** The key of a built-in text, which an override's `base` records, or of a team section's default, which its base records. */
 export const builtInBase = (text: string): string => key('prompt-built-in', text)
 /** The built-in part a key names, if any; a name an object's prototype has names none. */
 export const builtInPart = (part: string): BuiltInPart | undefined =>
@@ -122,7 +127,10 @@ export function composeSkill(config: PromptConfig, name: string): string {
   return name === 'feishu' || name === 'github' || name === 'code-writing' ? builtIn(config, `skill/${name}`) : config.skills[name] ?? ''
 }
 
-/** An override whose built-in text changed since its `base`, with that text when kept, or whose part this version no longer has. */
+/**
+ * An override whose built-in text changed since its `base`, with that text when kept, or whose part this version no longer has;
+ * or a team section edited from a default that changed since (`part` names the section).
+ */
 export interface DefaultChange { part: string; base?: string; previous?: string; removed?: true }
 /**
  * Indicates an optimistic concurrency conflict when saving a prompt configuration against a stale base revision.
@@ -151,11 +159,39 @@ export class Prompts {
     const revision = this.versions.revision()
     return revision ? this.version(revision) : { revision: 0, previousRevision: null, savedAt: '', source: 'defaults', config: defaultPrompts() }
   }
-  /** Reads a revision by number; revision 0 resolves to built-in defaults before the first save persists it. */
+  /**
+   * Reads a revision by number, as Sessions read it (`followed`); revision 0 resolves to built-in defaults before the first save
+   * persists it.
+   */
   version(revision: number): PromptVersion {
-    const version = this.versions.get(revision) ?? (revision === 0 && this.versions.revision() === 0 ? this.current() : undefined)
+    const stored = this.versions.get(revision)
+    const version = stored ? this.followed(stored) : revision === 0 && this.versions.revision() === 0 ? this.current() : undefined
     if (!version) throw new UserError('unknownPromptRevision', { revision: String(revision) })
     return version
+  }
+  /**
+   * A stored version as it reads: a team section whose text is still the default it was saved against reads as today's
+   * default, based on it, as a built-in part without an override follows its built-in text; an edited one stays as written.
+   */
+  private followed(version: PromptVersion): PromptVersion {
+    const config: PromptConfig = { ...version.config }, bases: NonNullable<PromptConfig['bases']> = {}
+    for (const section of TEAM_SECTIONS) {
+      const base = this.savedBase(version.config, section), now = teamDefaults[section]
+      if (version.config[section] === now || (base !== undefined && builtInBase(version.config[section]) === base)) {
+        config[section] = now
+        bases[section] = builtInBase(now)
+      } else if (base !== undefined) bases[section] = base
+    }
+    return { ...version, config: { ...config, bases } }
+  }
+  /**
+   * The key of the default a stored team section was saved against: the one it recorded, else, saved before sections recorded
+   * one, that of revision 0's text, the defaults this installation kept at its first save.
+   */
+  private savedBase(config: PromptConfig, section: TeamSection): string | undefined {
+    if (config.bases?.[section] !== undefined) return config.bases[section]
+    const first = this.versions.get(0)?.config[section]
+    return first === undefined ? undefined : builtInBase(first)
   }
   /**
    * Parse a configuration: an override names a built-in part, holds text and keeps its template's placeholders, and records the
@@ -163,8 +199,15 @@ export class Prompts {
    * the built-in text again, and so does one of a part this version no longer has, which the saved version holds.
    */
   validate(value: unknown): PromptConfig {
-    const { overrides, ...config } = PromptConfigSchema.parse(value)
-    const saved = this.current().config.overrides ?? {}
+    const { overrides, bases: given, ...config } = PromptConfigSchema.parse(value)
+    const current = this.current().config, saved = current.overrides ?? {}
+    // A team section at today's default is based on it; another keeps the base it was given, else, unchanged, the one it was
+    // saved with; changed with none given, it was written against today's default.
+    const bases = Object.fromEntries(TEAM_SECTIONS.map(section => {
+      const now = builtInBase(teamDefaults[section]), text = config[section]
+      return [section, text === teamDefaults[section] ? now
+        : given?.[section] ?? (text === current[section] ? current.bases?.[section] : undefined) ?? now]
+    }))
     const kept = Object.entries(overrides ?? {}).flatMap(([name, override]) => {
       const part = builtInPart(name)
       if (!part && Object.hasOwn(saved, name)) return []
@@ -175,7 +218,7 @@ export class Prompts {
       const base = override.base ?? (Object.hasOwn(saved, name) ? saved[name]!.base : undefined) ?? builtInBase(part.text)
       return override.text === part.text ? [] : [[name, { text: override.text, base }] as const]
     })
-    const result: PromptConfig = { ...config, ...kept.length ? { overrides: Object.fromEntries(kept) } : {} }
+    const result: PromptConfig = { ...config, bases, ...kept.length ? { overrides: Object.fromEntries(kept) } : {} }
     const limit = this.maxChars()
     if (JSON.stringify(result).length > limit) throw new UserError('promptTooLong', { limit: String(limit) })
     return result
@@ -185,13 +228,21 @@ export class Prompts {
    * with the built-in text of that base when this installation kept it, and those of a part this version no longer has.
    */
   defaultChanged(config: PromptConfig): DefaultChange[] {
-    return Object.entries(config.overrides ?? {}).flatMap(([part, { base }]): DefaultChange[] => {
+    // A team section edited from a default that changed since, with that default when kept or revision 0 holds it.
+    const sections = TEAM_SECTIONS.flatMap((section): DefaultChange[] => {
+      const base = config.bases?.[section]
+      if (base === undefined || base === builtInBase(teamDefaults[section]) || config[section] === teamDefaults[section]) return []
+      const first = this.versions.get(0)?.config[section]
+      const previous = this.store.get(KV.prompts.builtIn(base)) ?? (first !== undefined && builtInBase(first) === base ? first : undefined)
+      return [{ part: section, base, ...previous === undefined ? {} : { previous } }]
+    })
+    return [...sections, ...Object.entries(config.overrides ?? {}).flatMap(([part, { base }]): DefaultChange[] => {
       const now = builtInPart(part)
       if (!now) return [{ part, ...base === undefined ? {} : { base }, removed: true as const }]
       if (base === undefined || base === builtInBase(now.text)) return []
       const previous = this.store.get(KV.prompts.builtIn(base))
       return [{ part, base, ...previous === undefined ? {} : { previous } }]
-    })
+    })]
   }
   preview(value: unknown) {
     const config = this.validate(value)
@@ -212,6 +263,11 @@ export class Prompts {
         const text = builtInParts()[part as PartKey].text
         if (base === builtInBase(text) && this.store.get(KV.prompts.builtIn(base)) === undefined) this.store.set(KV.prompts.builtIn(base), text)
       }
+      // So is the default each team section was saved against.
+      for (const section of TEAM_SECTIONS) {
+        const text = teamDefaults[section], base = config.bases?.[section]
+        if (base === builtInBase(text) && this.store.get(KV.prompts.builtIn(base)) === undefined) this.store.set(KV.prompts.builtIn(base), text)
+      }
       return this.versions.save(revision => ({ revision, previousRevision: previous.revision, savedAt: new Date().toISOString(), source, config }))
     })
   }
@@ -220,11 +276,15 @@ export class Prompts {
     const revisions = Array.from({ length: Math.min(limit, Math.max(0, current.revision + 1 - offset)) }, (_, i) => {
       const version = current.revision - offset - i === 0 && current.revision === 0 ? current : this.version(current.revision - offset - i)
       const { config, ...summary } = version
-      const previous = version.previousRevision === null ? undefined : this.versions.get(version.previousRevision)?.config
+      // Both as they read now, so a section that follows a new default changed in neither.
+      const stored = version.previousRevision === null ? undefined : this.versions.get(version.previousRevision)
+      const previous = stored && this.followed(stored).config
       // Pre-team-section revisions are not comparable field-by-field.
       const legacy = version.legacy || (version.previousRevision !== null && this.versions.get(version.previousRevision)?.legacy)
       if (legacy) return { ...summary, changed: ['legacy'] }
-      const entries = (value: PromptConfig) => ({ communication: value.communication, scope: value.scope, delivery: value.delivery,
+      // A team section changes with its text or with the default it was saved against, as an override does.
+      const entries = (value: PromptConfig) => ({
+        ...Object.fromEntries(TEAM_SECTIONS.map(section => [section, JSON.stringify([value[section], value.bases?.[section]])])),
         ...Object.fromEntries(Object.entries(value.skills).map(([name, text]) => ['skill/' + name, text])),
         // An override changes with its text or with the built-in text it was edited from.
         ...Object.fromEntries(Object.entries(value.overrides ?? {}).map(([part, override]) => [part, JSON.stringify(override)])) })
