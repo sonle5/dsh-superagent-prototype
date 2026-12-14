@@ -32,7 +32,7 @@ it('asks the gateway for a key with the budget as limits and routes the Ticket t
   // An answer naming another Ticket's profile is no answer for this one.
   expect(meters.answer(TICKET, { provider: ticketProviderId(OTHER) })).toBe(false)
   expect(meters.answer(TICKET, { provider: ticketProviderId(TICKET) })).toBe(true)
-  await keyed
+  await expect(keyed).resolves.toBe(true)
   expect(meters.wants()).toEqual([])
   expect(meters.route(TICKET, ROUTE)).toEqual({ ...ROUTE, provider: `dsh-ticket-${TICKET}` })
   // A model the settings name on the same provider, or one a subagent inherited from the Ticket's own profile, keeps its
@@ -46,13 +46,13 @@ it('asks the gateway for a key with the budget as limits and routes the Ticket t
   // Another Ticket runs on the route it is given.
   expect(meters.route(OTHER, ROUTE)).toBe(ROUTE)
   // A launch with the same budget on the same provider keeps the key and asks for nothing.
-  await meters.key(TICKET, LIMIT, { provider: 'claude-proxy', model: 'claude-sonnet-5-5' }, signal())
+  expect(await meters.key(TICKET, LIMIT, { provider: 'claude-proxy', model: 'claude-sonnet-5-5' }, signal())).toBe(false)
   expect(meters.wants()).toEqual([])
   // Another budget asks for a key again.
   const again = meters.key(TICKET, { ...LIMIT, outputTokens: 3_000_000 }, ROUTE, signal())
   expect(meters.wants()).toEqual([{ ticket: TICKET, want: 'key', limit: { ...LIMIT, outputTokens: 3_000_000 }, provider: 'claude-proxy' }])
   meters.answer(TICKET, { provider: ticketProviderId(TICKET) })
-  await again
+  await expect(again).resolves.toBe(true)
 })
 
 it('fails a key the gateway could not give with its reason and asks again only on the next launch', async () => {

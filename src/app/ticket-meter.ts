@@ -124,19 +124,21 @@ export class TicketMeters {
   /**
    * Give `ticket` a key with limits `limit` for `route`, and wait until the gateway set the Ticket's profile. A Ticket keyed
    * with the same limits on the same provider keeps its key and takes `route`'s model.
+   * @returns true when the gateway gave the Ticket a new key, false when it kept the key it had.
    * @throws Error with the gateway's reason when it could not key the Ticket, or the abort reason of `signal`.
    */
-  async key(ticket: string, limit: TicketLimit, route: RoleModel, signal: AbortSignal): Promise<void> {
+  async key(ticket: string, limit: TicketLimit, route: RoleModel, signal: AbortSignal): Promise<boolean> {
     const current = this.store.get(KV.meters.ticket(ticket))
     if (current?.keyed && !current.end && current.route.provider === route.provider
       && current.limit.inputTokens === limit.inputTokens && current.limit.outputTokens === limit.outputTokens) {
       this.store.set(KV.meters.ticket(ticket), { ...current, route })
-      return
+      return false
     }
     const answer = this.next(ticket, signal, answer => !('usage' in answer))
     this.store.set(KV.meters.ticket(ticket), { limit, route })
     const result = await answer
     if ('error' in result) throw new Error(`The gateway could not give the Ticket a meter key: ${result.error}`)
+    return true
   }
 
   /**

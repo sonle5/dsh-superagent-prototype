@@ -1296,4 +1296,23 @@ describe('a spent shared limit', () => {
       && call.text.includes('the model route it waited for works again'))).toBe(true))
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
   })
+  it('fails a probe it cannot start, such as one of a model the provider no longer serves, and the process goes on', async () => {
+    const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
+    const gone = Object.assign(new Error('pi-ai provider "dsh-ticket-1" has no configured model "onenexus13/claude-opus-5-5"'),
+      { code: 'UNKNOWN_MODEL' })
+    llm.resolveCallConfig.mockImplementation(async (value: { model?: string }) => {
+      if (value.model === 'onenexus13/claude-opus-5-5') throw gone
+      return value
+    })
+    const unhandled: unknown[] = []
+    const record = (reason: unknown) => { unhandled.push(reason) }
+    process.on('unhandledRejection', record)
+    try {
+      await expect(h.runtime.sessions.probe('probe-model-gone', { provider: 'dsh-ticket-1', model: 'onenexus13/claude-opus-5-5' },
+        'spare turn')).rejects.toBe(gone)
+      // A rejection no one handles surfaces once the event loop turns.
+      for (let tick = 0; tick < 3; tick++) await new Promise<void>(resolve => setImmediate(resolve))
+    } finally { process.off('unhandledRejection', record) }
+    expect(unhandled).toEqual([])
+  })
 })
