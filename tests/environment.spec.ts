@@ -414,7 +414,8 @@ describe('worker bash startup', () => {
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(await run({})).toBe(host)
     expect(await run({ [TICKET_TMPDIR]: join(dir, 'file', 'temp') })).toBe(host)
-    // A bash that the command starts reads the file too, and keeps the TMPDIR the command gives it.
+    // A bash that the command starts reads the file too, and keeps the ticket's TMPDIR or the one the command gives it.
+    expect(await run({ [TICKET_TMPDIR]: temp }, 'bash -c \'printf %s "$TMPDIR"\'')).toBe(temp)
     expect(await run({ [TICKET_TMPDIR]: temp }, 'TMPDIR=/given bash -c \'printf %s "$TMPDIR"\'')).toBe('/given')
   })
 })
