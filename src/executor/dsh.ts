@@ -21,7 +21,7 @@ import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice }
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
-import { readBudget, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
+import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -236,7 +236,7 @@ export interface ExecutorHost {
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
   /** The model routes and GitHub tokens whose latest call failed a shared limit, which keep the tickets that need them waiting. */
-  readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel'>
+  readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel' | 'ticketKeyed'>
   /** The meter keys of tickets with a token budget (`executor.tokenBudget`): their launch keys them, and their end ends them. */
   readonly meters: Pick<TicketMeters, 'key' | 'read' | 'end'>
 }
@@ -953,7 +953,8 @@ export class DshExecutor implements Executor {
   /**
    * Gives a ticket whose directory states a token budget (`executor.tokenBudget`) a meter key with that budget as its
    * limits, and waits until its worker's route goes through the Ticket meter with it. A ticket keyed before with the same
-   * budget keeps its key.
+   * budget on the same provider keeps its key; a new key ends the holds on the ticket's profile, whose earlier route it no
+   * longer serves.
    * @throws Error when the directory states no budget, no Executor model is set, or the gateway gives no key in time.
    */
   private async meter(ticket: Ticket, workspace: string): Promise<void> {
@@ -961,8 +962,9 @@ export class DshExecutor implements Executor {
     if (!tokenBudget) return
     const limit = await readBudget(join(workspace, tokenBudget))
     if (!model) throw new Error('A token budget needs the Executor model, whose provider the ticket\'s meter key goes through')
-    await this.host.meters.key(ticket.id, limit, model, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
-      .catch(meterTimeout('No gateway gave the ticket a meter key'))
+    const keyed = await this.host.meters.key(ticket.id, limit, model,
+      AbortSignal.any([this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)])).catch(meterTimeout('No gateway gave the ticket a meter key'))
+    if (keyed) this.host.limits.ticketKeyed(ticketProviderId(ticket.id))
   }
   /**
    * Looks at a running Assignment every `executor.silenceMinutes` minutes while it runs, and fails its ticket once its worker
