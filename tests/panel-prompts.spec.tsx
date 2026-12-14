@@ -171,6 +171,33 @@ it('marks an override whose built-in text an upgrade changed, shows how it chang
   expect(server.prompts.current.config.overrides).toEqual({ 'runtime/dispatch': { text: '## dispatch\nOur routing.', base: builtInBase(dispatch.text) } })
 })
 
+it('marks a team section whose default an upgrade changed, shows how it changed, and keeps the team\'s text or takes the new default', async () => {
+  const earlier = 'An earlier delivery default.', defaults = defaultPrompts()
+  server.prompts.revision = 1
+  server.prompts.current = promptVersion(1, { ...defaults, delivery: 'Our delivery.', bases: { ...defaults.bases, delivery: builtInBase(earlier) } })
+  server.prompts.defaultChanged = [{ part: 'delivery', base: builtInBase(earlier), previous: earlier }]
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  expect(all('.dt-prompt-nav .dt-updated-tag').map(tag => tag.closest('.dt-nav-item')!.querySelector('span')!.firstChild?.textContent))
+    .toEqual([zh['promptPart.delivery']])
+  await click(builtInItem(zh['promptPart.delivery']))
+  const box = () => document.querySelector(`section[aria-label="${zh.promptDefaultUpdated}"]`)
+  expect(box()!.textContent).toContain('下面是默认内容的变化。')
+  expect([...box()!.querySelectorAll('del')].map(line => line.textContent)).toEqual([`${earlier}\n`])
+  expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe('Our delivery.')
+  // Taking the new default puts it in place of the team's text.
+  await click(zh.promptTakeDefault)
+  expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe(defaults.delivery)
+  expect(all('.dt-default-updated')).toHaveLength(0)
+  await click(zh.discard)
+  await click(builtInItem(zh['promptPart.delivery']))
+  // Keeping the team's text records today's default as the one it was saved against.
+  await click(zh.promptKeepMine)
+  expect(all('.dt-default-updated')).toHaveLength(0)
+  await click(zh.save)
+  expect(server.prompts.current.config).toMatchObject({ delivery: 'Our delivery.', bases: { delivery: defaults.bases!.delivery } })
+})
+
 it('shows the team\'s text against the new default when the default it was edited from is not known, or is another one', async () => {
   const dispatch = builtInParts()['runtime/dispatch']!
   // The override was restored from an older version: its base is not the one the changed default was found for.

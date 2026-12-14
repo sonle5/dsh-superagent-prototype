@@ -158,8 +158,8 @@ const ROUTES: readonly Route[] = [
   ['prompts', read => {
     const host = main(read), current = host.prompts.current(), status = host.sessions.status()
     const history = host.prompts.history(read.offset, Math.min(read.limit ?? 20, 50)), skills = host.prompts.skills(current.config).map(([name]) => name)
-    // The built-in parts whose text changed since the team overrode them, and those this version no longer has, which the
-    // panel shows and the next save drops.
+    // The built-in parts whose text changed since the team overrode them, and the team sections whose default changed since the
+    // team edited them; and the parts this version no longer has, which the panel shows and the next save drops.
     const changes = host.prompts.defaultChanged(current.config)
     const changed = changes.filter(item => !item.removed).map(item => item.part)
     const removed = changes.filter(item => item.removed).map(item => item.part)
