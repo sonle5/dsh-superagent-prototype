@@ -159,8 +159,9 @@ export interface LimitHoldsHost {
 /**
  * Keeps the stored record of model routes and GitHub tokens whose latest call failed a shared limit and probes a held route
  * on its backoff, at a stated reset and when a person resumes it. A hold ends on whichever comes first: a probe turn that
- * works, a settings change that names another provider or model for the route, or a person's Resume now, which lifts every
- * hold. Once it ends, the tickets that waited on the route go on by themselves, on whatever route the settings name then.
+ * works, a settings change that names another provider or model for the route, a new meter key for the Ticket whose profile
+ * the route is on, or a person's Resume now, which lifts every hold. Once it ends, the tickets that waited on the route go
+ * on by themselves, on whatever route the settings name then.
  */
 export class LimitHolds {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -242,6 +243,16 @@ export class LimitHolds {
     // A deployment that names no route leaves its holds to their probes: no settings route can be the one they failed on.
     const routes = [settings.executor.model, settings.eval.model].filter((route): route is { provider: string; model: string } => !!route)
     const stale = this.list().filter(hold => !this.named(hold, routes))
+    if (stale.length) this.clear(...stale)
+  }
+  /**
+   * A Ticket keyed again: its meter profile `provider` now copies the provider it was keyed for, so a route held on the
+   * profile before is one it no longer serves, and a probe of it could never work. Those holds end, as a settings switch
+   * away from them would end them.
+   * @param provider - The Ticket's meter profile, as `ticketProviderId` names it.
+   */
+  ticketKeyed(provider: string): void {
+    const stale = this.list().filter(hold => hold.kind === 'model' && hold.provider === provider)
     if (stale.length) this.clear(...stale)
   }
   /** Whether the deployment still names the model `hold` failed on, through the same provider. */

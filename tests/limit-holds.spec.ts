@@ -124,6 +124,23 @@ it('keeps the turn that failed a hold, and backs off, until a later probe works'
   expect(probes).toHaveLength(2)
 })
 
+it('counts a probe it could not start as a failed check and checks again on the backoff, until a later probe works', async () => {
+  hardTimers()
+  limits.holdModel(route, failure(), new Date().toISOString())
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  // The probe failed before its turn started: the hold keeps the route's own failure and counts the check.
+  probes[0]!.done.reject(new Error('pi-ai provider "one-nexus" has no configured model "dsv41f"'))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(limits.list()[0]).toMatchObject({ probes: 1, error: expect.stringContaining('429 model_cooldown') })
+  // The next check still goes out, and a route that works again ends the hold.
+  await settleTurn()
+  expect(probes).toHaveLength(2)
+  probes[1]!.done.resolve()
+  limits.probeEnded()
+  expect(limits.list()).toEqual([])
+})
+
 it('probes the Eval route from an idle main Session, and a turn DSH never ends is no result', async () => {
   hardTimers()
   // The Eval route, which the main Session runs on, failed: while that Session is idle, its own spare turn probes it.
