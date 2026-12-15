@@ -128,9 +128,10 @@ export class Sessions {
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
   /**
-   * The probe turn each Session runs, until DSH reports the end of a turn: the route it probes, and whether the Session took
-   * the message that carries it. The turn's end needs no turn number, which a merged steer or a person's own message would
-   * make ambiguous; a turn that was already running when the probe arrived ends first, and is no probe's.
+   * The probe turn each Session runs, until a turn of that Session completes or fails: the route it probes, and whether the
+   * Session took the message that carries it. The turn's end needs no turn number, which a merged steer or a person's own
+   * message would make ambiguous. Another end proves nothing of the route, such as that of the turn `spare` cancels, which
+   * can end after the probe arrived; DSH then runs the probe as a turn of its own.
    */
   private readonly probing = new Map<string, { route: RouteIdentity; requestId: string; accepted: boolean; done: PromiseWithResolvers<void>
     ceiling: ReturnType<typeof setTimeout> }>()
@@ -169,22 +170,23 @@ export class Sessions {
     // hands a Session its own events from the Session's scope, which a listener on every Session hears here.
     ctx.on('session/event', (session, event) => this.cooldown(session.id, event))
     ctx.on('session/event', (session, event) => {
+      // The turn that carried a probe ends here with what its route did, also in a spare probe Session, which runs no Ticket
+      // and so has no binding. Only a turn that completed or failed shows that: the probe waits through any other end.
+      const probe = event.type === 'turn/end' && this.probing.get(session.id)?.accepted === true ? this.probing.get(session.id) : undefined
+      const reason = probe && (event.data as { reason?: { kind?: unknown; error?: unknown } }).reason
+      if (probe && (reason?.kind === 'completed' || reason?.kind === 'error')) {
+        this.probing.delete(session.id)
+        clearTimeout(probe.ceiling)
+        const failure = reason.kind === 'error' ? reason.error ?? new Error('The probe turn failed') : undefined
+        this.host.limits.probeEnded(session.id, failure)
+        if (failure === undefined) probe.done.resolve()
+        else probe.done.reject(failure)
+      }
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-      // The turn that carried a probe ends here with what its route did. DSH says the Session's turn ended before other
-      // messages reach it, so the first end after a delivered probe is that probe's turn.
-      if (event.type !== 'turn/end' || this.probing.get(session.id)?.accepted !== true) return
-      const data = event.data as { reason?: { kind?: unknown; error?: unknown } }
-      const probe = this.probing.get(session.id)!
-      this.probing.delete(session.id)
-      clearTimeout(probe.ceiling)
-      const failure = data.reason?.kind === 'error' ? data.reason.error ?? new Error('The probe turn failed') : undefined
-      this.host.limits.probeEnded(failure)
-      if (failure === undefined) probe.done.resolve()
-      else probe.done.reject(failure)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Each shell command of a ticket's worker, and of the subagents under it, carries the ticket's temporary directory, which
@@ -298,8 +300,9 @@ export class Sessions {
   }
   /**
    * Probes `route` with one spare turn of `sessionId`: the turn runs on that route, whatever the Session ran on before, and
-   * the promise resolves when the turn ends. It rejects with the error the turn ended on, so a route that still fails settles
-   * as failed, or with the error of starting the probe, which settles no turn.
+   * the promise resolves when the turn completes. It rejects with the error the turn failed on, so a route that still fails
+   * settles as failed, or with the error of starting the probe, which settles no turn. A turn that ends otherwise, such as a
+   * cancelled one, settles nothing.
    */
   async probe(sessionId: string, route: RouteIdentity, text: string): Promise<void> {
     const { context: ctx, masterId } = this.host
@@ -308,11 +311,14 @@ export class Sessions {
       ? await this.resolved(sessionId)
       : await this.spare(sessionId)
     const requestId = `probe:${new Date().toISOString()}`
-    // A turn DSH never reports the end of frees the Session's place for the next probe after a conservative while: an hour
-    // is longer than a spare turn takes, and the route's own hold keeps the ticket waiting meanwhile.
+    // A probe no turn completes or fails, such as one DSH never reports the end of, frees the Session's place for the next
+    // probe after a conservative while: an hour is longer than a spare turn takes, and the route's own hold keeps the ticket
+    // waiting meanwhile.
     const entry = { route: { ...route }, requestId, accepted: false, done: Promise.withResolvers<void>(),
       ceiling: setTimeout(() => { if (this.probing.get(sessionId) === entry) this.probing.delete(sessionId) }, PROBE_CEILING_MS) }
     ;(entry.ceiling as { unref?: () => void }).unref?.()
+    // The probe's turn can end, and fail, before this call reaches `await entry.done.promise` below, which still rethrows it.
+    entry.done.promise.catch(() => { /* Awaited below; this only keeps an early failure from counting as unhandled. */ })
     // One spare turn per Session: a probe still out, such as one DSH never reported the end of, gives up its place first.
     this.probing.set(sessionId, entry)
     try {
