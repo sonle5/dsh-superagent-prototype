@@ -701,7 +701,11 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   // sampling, not counting (nexus-compiler#643 G36 trial v12 and probes 3-5): its cost and what a share is
   expect(profile).toContain('Sampling holds no kernel back.')
   expect(profile).toContain('runs until that engine stops, which slows that engine alone')
-  expect(profile).toContain('Hardware counters (busy shares, bytes per second, cache hits) are not collected')
+  expect(profile).toContain('Per-kernel hardware counters (busy shares, bytes per second, cache hits) are not collected')
+  expect(profile).toContain('These are totals for the whole GPU, never per kernel.')
+  // every decode window asks to count; a later profile of the same engine is refused, not skipped (#197 review)
+  expect(profile).toContain('A later profile of the same engine is refused, and its `rates` read unavailable with that reason.')
+  expect(profile).not.toContain('carry no rates')
   expect(profile).toContain('this is a share of sampled compute-unit time, not of device time')
   expect(profile).toContain('(`the profiler\'s records state none`)')
   // the compiler's neutral sampling schema (nexus_compiler/kernel_counters.py sampled() and RESOURCES), one line per field
@@ -719,6 +723,30 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   expect(profile).not.toMatch(/occupancy|_busy_pct|read_bytes_per_s|write_bytes_per_s|_peak_pct|l2_hit_pct|bank_conflict|_insts_per_subgroup|device_time_ms|counted_dispatches/)
   // any kernel, whatever wrote it: the profile's text names no kernel language or library
   expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
+})
+
+it('the skill states the decode window\'s counted rates as facts: whole-GPU totals, per window and per busy second, and why each reads null (nexus-compiler#643 G36)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  const start = skill.indexOf('`kernel_report.counters.rates` gives:')
+  const end = skill.indexOf('`prefill_kernel_report.counters.rates` reads')
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const rates = skill.slice(start, skill.indexOf('\n', end))
+  // the compiler's neutral fields (kernel_counters RATE_FIELDS and rates_record), one line each
+  for (const field of ['available', 'reason', 'passes', 'missing_ranks', 'ranks'])
+    expect(rates).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
+  for (const field of ['total', 'seconds', 'busy_pct', 'per_s', 'per_busy_s', 'peak_pct', 'busy_reason'])
+    expect(rates).toMatch(new RegExp(`^  - \`${field}\`: `, 'm'))
+  for (const field of ['read_bytes', 'write_bytes', 'matrix_flops', 'vector_flops'])
+    expect(rates).toContain(`\`${field}\``)
+  // its reasons, as the compiler words them
+  expect(rates).toContain('sampling has run on this engine since its first window')
+  expect(rates).toContain('`the device states no peak for it`')
+  expect(rates).toContain('`counted under the decode load only`')
+  expect(rates).toContain('`the decode window counted none:`')
+  // what the busy rate tells apart, as a fact; no counter or tool named
+  expect(rates).toContain('the GPU sat idle between kernels for part of the count, rather than running slowly')
+  expect(rates).not.toMatch(/GRBM|FETCH_SIZE|WRITE_SIZE|MFMA|MOPS|kc_count|amd-smi|rocprof/i)
 })
 
 it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
