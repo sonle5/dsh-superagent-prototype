@@ -679,7 +679,7 @@ it('finish does nothing when a comment names the record final wrote, or when pre
   expect(none.log()).toBe('')
 })
 
-it('the skill states --profile as facts: no verdict touched, no candidate blamed, every counter field and why one reads null, and names no kernel language', () => {
+it('the skill states --profile as facts: no verdict touched, no candidate blamed, every sampling field and why one reads null, and names no kernel language', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   const start = skill.indexOf('Add `--profile` to a forward\'s submit')
   const end = skill.indexOf('- `unavailable`: each field that reads null')
@@ -689,31 +689,27 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   expect(profile).toContain('never on an engine that times anything')
   expect(profile).toContain('Nothing a profile does changes the turn\'s timings, verdicts, promotion or banking.')
   expect(profile).toContain('the candidate is not blamed (no `engine_crash`, nothing blocked)')
-  // each null's reason by its field's kind (#183 review note)
-  expect(profile).toContain('For a counter field: its rank\'s set does not collect it, the profiler counted none of its dispatches, its denominator read 0, the device\'s `reason` for a share of its peak, or this vendor\'s profile does not measure it.')
-  expect(profile).toContain('For a launch shape\'s field: the profiler\'s records state none (for every launch shape, or for some). For `share_pct`: its rank\'s recorded device time is 0.')
   // the profiling engine's GPUs, bound and cost (the coordinator, 2026-12-14)
   expect(profile).toContain('on GPUs of the session\'s booking that no other engine holds')
   expect(profile).toContain('A turn whose engines need its GPUs stops it')
   expect(profile).toContain('the turn waits for its profile at most 180 s')
   expect(profile).toContain('A profile\'s GPU time, its engine\'s boot included, is the turn\'s')
   expect(profile).not.toMatch(/attach/)
-  expect(profile).toContain('null for a dispatch only the counter records name, since they state only a total, not its axes')
-  // the compiler's neutral schema (nexus_compiler/kernel_counters.py RESOURCES and FIELDS), one line per field
-  const variant = ['grid', 'block', 'vector_registers', 'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes']
-  const counters = ['occupancy', 'matrix_busy_pct', 'vector_busy_pct', 'shared_memory_busy_pct', 'l2_busy_pct', 'read_bytes_per_s',
-    'write_bytes_per_s', 'read_peak_pct', 'write_peak_pct', 'l2_hit_pct', 'shared_memory_bank_conflict_pct', 'subgroup_active_pct',
-    'subgroup_wait_pct', 'subgroup_issue_wait_pct', 'vector_insts_per_subgroup', 'matrix_insts_per_subgroup',
-    'memory_read_insts_per_subgroup', 'memory_write_insts_per_subgroup', 'shared_memory_insts_per_subgroup']
-  for (const field of ['available', 'reason', 'sets', 'not_collected', 'missing_ranks', 'device', 'top', 'path', 'dispatches', 'counted_dispatches', 'device_time_ms',
-    'share_pct', 'variants', 'unavailable'])
+  // sampling, not counting (nexus-compiler#643 G36 trial v12 and probes 3-5): its cost and what a share is
+  expect(profile).toContain('Sampling holds no kernel back.')
+  expect(profile).toContain('runs until that engine stops, which slows that engine alone')
+  expect(profile).toContain('Hardware counters (busy shares, bytes per second, cache hits) are not collected')
+  expect(profile).toContain('this is a share of sampled compute-unit time, not of device time')
+  expect(profile).toContain('(`the profiler\'s records state none`)')
+  // the compiler's neutral sampling schema (nexus_compiler/kernel_counters.py sampled() and RESOURCES), one line per field
+  for (const field of ['available', 'reason', 'sets', 'missing_ranks', 'device', 'top', 'path', 'samples', 'unattributed', 'invalid',
+    'kernels', 'dispatches', 'interval', 'window', 'share_pct', 'issue_pct', 'instruction_pct', 'not_issued_pct', 'vector_registers',
+    'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes', 'unavailable'])
     expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
-  // each launch shape's fields sit under `variants`, each counter field once per kernel (#183 review)
-  for (const field of [...variant, ...counters])
-    expect(profile).toMatch(new RegExp(`^  - \`${field}\`: `, 'm'))
-  expect(profile).toContain("each one's end minus start timestamp in the profiler's kernel-trace records")
-  expect(profile).toContain('the shared memory a block is allocated')
-  expect(profile).toContain('of the cycles the shared-memory unit served indexed operations')
+  for (const field of ['without_symbol', 'over_cap', 'sampling_from_window'])
+    expect(profile).toContain(`\`${field}\`: `)
+  // no counter field the sampling profile does not produce
+  expect(profile).not.toMatch(/occupancy|_busy_pct|read_bytes_per_s|write_bytes_per_s|_peak_pct|l2_hit_pct|bank_conflict|_insts_per_subgroup|device_time_ms|counted_dispatches/)
   // any kernel, whatever wrote it: the profile's text names no kernel language or library
   expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
 })
