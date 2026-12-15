@@ -599,7 +599,7 @@ describe('a worker whose work runs in the background', () => {
     h.jobs.end(job); idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
   })
-  it('gives each idle of a worker its own 30 minutes, not counting the turns that ends of its background work wake it for', async () => {
+  it('gives each idle of a worker its own 60 minutes, not counting the turns that ends of its background work wake it for', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     const first = h.jobs.run(one.sessionId)
@@ -613,8 +613,8 @@ describe('a worker whose work runs in the background', () => {
       second = h.jobs.run(one.sessionId)
       await minutes(5)
       idle(one.sessionId)
-      // 35 minutes after the first idle, 10 after the second.
-      await minutes(10)
+      // 65 minutes after the first idle, 40 after the second.
+      await minutes(40)
       expect(h.jobs.service.kill).not.toHaveBeenCalled()
       expect(latestAssignment(ticket())?.report).toBeUndefined()
       await minutes(20)
@@ -623,7 +623,7 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(expect.objectContaining({ sessionId: one.sessionId, mode: 'queue',
       text: expect.stringContaining(`were killed: ${second}`) })))
   })
-  it('kills the jobs that run 30 minutes after the turn ended, leaving its subagents, and wakes the worker once with the killed jobs', async () => {
+  it('kills the jobs that run 60 minutes after the turn ended, leaving its subagents, and wakes the worker once with the killed jobs', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     said(one.sessionId, 'The tests run in the background.')
@@ -631,11 +631,11 @@ describe('a worker whose work runs in the background', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       idle(one.sessionId)
-      await minutes(29)
+      await minutes(59)
       expect(latestAssignment(ticket())?.report).toBeUndefined()
       await minutes(1)
     } finally { vi.useRealTimers() }
-    const wake = expect.objectContaining({ sessionId: one.sessionId, mode: 'queue', text: `Your background jobs ran 30 minutes after your turn `
+    const wake = expect.objectContaining({ sessionId: one.sessionId, mode: 'queue', text: `Your background jobs ran 60 minutes after your turn `
       + `ended and were killed: ${job} (pnpm test). Check what they were doing and continue the assignment.` })
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(wake))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
@@ -659,30 +659,30 @@ describe('a worker whose work runs in the background', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       idle(one.sessionId)
-      await minutes(30)
+      await minutes(60)
       await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(expect.objectContaining({ mode: 'queue',
         text: expect.stringContaining(`were killed: ${first}`) })))
       // The woken worker starts another watcher and ends its turn; that watcher also runs past the limit.
       second = h.jobs.run(one.sessionId, 'gh run watch 2')
       idle(one.sessionId)
-      await minutes(30)
+      await minutes(60)
     } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'waiting', summary: 'Watching CI.\n\n'
-      + `Background jobs ran 30 minutes after the worker's turn ended and were killed: ${second} (gh run watch 2).` }))
+      + `Background jobs ran 60 minutes after the worker's turn ended and were killed: ${second} (gh run watch 2).` }))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(second, one.sessionId, expect.any(String))
     // The second kill is told at the worker's next turn, without waking it.
     expect(h.deliveries.mock.calls.filter(([call]) => call.mode === 'queue' && call.text.includes('were killed'))).toHaveLength(1)
     expect(h.agents.get(one.sessionId)!.inject).toHaveBeenCalledWith(expect.objectContaining({ content: [expect.objectContaining({
-      text: `Your background jobs ran 30 minutes after your turn ended and were killed: ${second} (gh run watch 2).` })] }))
+      text: `Your background jobs ran 60 minutes after your turn ended and were killed: ${second} (gh run watch 2).` })] }))
     expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'waiting' })
   })
-  it('says a worker\'s subagents still run when only they ran 30 minutes after the turn ended', async () => {
+  it('says a worker\'s subagents still run when only they ran 60 minutes after the turn ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.subagents.spawn(one.sessionId)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try { idle(one.sessionId); await minutes(30) } finally { vi.useRealTimers() }
+    try { idle(one.sessionId); await minutes(60) } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toMatchObject({ state: 'waiting',
-      summary: 'Subagents still ran 30 minutes after the worker\'s turn ended.' }))
+      summary: 'Subagents still ran 60 minutes after the worker\'s turn ended.' }))
   })
   it('holds a delivery that reached a worker while a hand-off stopped its subagents until the stop ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
