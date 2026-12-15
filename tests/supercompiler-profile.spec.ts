@@ -678,3 +678,48 @@ it('finish does nothing when a comment names the record final wrote, or when pre
   expect(none.output).toContain('finish: no .compiler-bench.json: prepare started no session')
   expect(none.log()).toBe('')
 })
+
+it('the skill states --profile as facts: no verdict touched, no candidate blamed, every sampling field and why one reads null, and names no kernel language', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  const start = skill.indexOf('Add `--profile` to a forward\'s submit')
+  const end = skill.indexOf('- `unavailable`: each field that reads null')
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const profile = skill.slice(start, skill.indexOf('\n', end))
+  expect(profile).toContain('never on an engine that times anything')
+  expect(profile).toContain('Nothing a profile does changes the turn\'s timings, verdicts, promotion or banking.')
+  expect(profile).toContain('the candidate is not blamed (no `engine_crash`, nothing blocked)')
+  // the profiling engine's GPUs, bound and cost (the coordinator, 2026-12-14)
+  expect(profile).toContain('on GPUs of the session\'s booking that no other engine holds')
+  expect(profile).toContain('A turn whose engines need its GPUs stops it')
+  expect(profile).toContain('the turn waits for its profile at most 180 s')
+  expect(profile).toContain('A profile\'s GPU time, its engine\'s boot included, is the turn\'s')
+  expect(profile).not.toMatch(/attach/)
+  // sampling, not counting (nexus-compiler#643 G36 trial v12 and probes 3-5): its cost and what a share is
+  expect(profile).toContain('Sampling holds no kernel back.')
+  expect(profile).toContain('runs until that engine stops, which slows that engine alone')
+  expect(profile).toContain('Hardware counters (busy shares, bytes per second, cache hits) are not collected')
+  expect(profile).toContain('this is a share of sampled compute-unit time, not of device time')
+  expect(profile).toContain('(`the profiler\'s records state none`)')
+  // the compiler's neutral sampling schema (nexus_compiler/kernel_counters.py sampled() and RESOURCES), one line per field
+  for (const field of ['available', 'reason', 'sets', 'missing_ranks', 'device', 'top', 'path', 'samples', 'unattributed', 'invalid',
+    'kernels', 'dispatches', 'interval', 'window', 'share_pct', 'issue_pct', 'instruction_pct', 'not_issued_pct', 'vector_registers',
+    'accumulation_registers', 'scalar_registers', 'shared_memory_bytes', 'scratch_bytes', 'unavailable'])
+    expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
+  for (const field of ['without_symbol', 'over_cap', 'sampling_from_window'])
+    expect(profile).toContain(`\`${field}\`: `)
+  // the window's fields are the tool's summary counts, never lists (#183 review at 34f702e)
+  expect(profile).toContain('`without_symbol`: how many of those the tool never saw load (a count;')
+  expect(profile).toContain('`over_cap`: how many came past the tool\'s cap (a count)')
+  expect(profile).not.toMatch(/named by their id|`over_cap`: those past/)
+  // no counter field the sampling profile does not produce
+  expect(profile).not.toMatch(/occupancy|_busy_pct|read_bytes_per_s|write_bytes_per_s|_peak_pct|l2_hit_pct|bank_conflict|_insts_per_subgroup|device_time_ms|counted_dispatches/)
+  // any kernel, whatever wrote it: the profile's text names no kernel language or library
+  expect(profile).not.toMatch(/\b(Triton|triton|HIP|CUDA|Composable Kernel|CK|hipBLASLt|rocBLAS|aiter|assembly|asm)\b/)
+})
+
+it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // tools of either vendor's profiling stack, their envs, AMD's counters and register names: the vendor file's, never the agent's
+  expect(skill).not.toMatch(/rocprof|rocattach|amd-smi|nvidia-smi|\bnsys\b|\bncu\b|CUPTI|\bROCP_|\bROCPROF|\bGRBM_|\bSQ_[A-Z]|\bTCC_|MfmaUtil|VALUBusy|LdsUtil|FETCH_SIZE|WRITE_SIZE|MeanOccupancyPerCU|\b[vsa]gpr\b|s_waitcnt/i)
+})
