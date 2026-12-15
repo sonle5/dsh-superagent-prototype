@@ -708,6 +708,10 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
     expect(profile).toMatch(new RegExp(`^- \`${field}\`: `, 'm'))
   for (const field of ['without_symbol', 'over_cap', 'sampling_from_window'])
     expect(profile).toContain(`\`${field}\`: `)
+  // the window's fields are the tool's summary counts, never lists (#183 review at 34f702e)
+  expect(profile).toContain('`without_symbol`: how many of those the tool never saw load (a count;')
+  expect(profile).toContain('`over_cap`: how many came past the tool\'s cap (a count)')
+  expect(profile).not.toMatch(/named by their id|`over_cap`: those past/)
   // no counter field the sampling profile does not produce
   expect(profile).not.toMatch(/occupancy|_busy_pct|read_bytes_per_s|write_bytes_per_s|_peak_pct|l2_hit_pct|bank_conflict|_insts_per_subgroup|device_time_ms|counted_dispatches/)
   // any kernel, whatever wrote it: the profile's text names no kernel language or library

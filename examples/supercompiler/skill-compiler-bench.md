@@ -105,8 +105,8 @@ Each rank's `window` gives:
 - `samples`: the samples of the subgroups its window's dispatches ran, those that arrived after the window closed included.
 - `unattributed`: those whose dispatch the window could not tie to a kernel; they count in `samples` but in no kernel.
 - `invalid`: samples the hardware marked invalid, in none of the above.
-- `kernels`: how many kernels have samples; `without_symbol`: how many of those the tool never saw load, named by their id.
-- `dispatches`: the dispatches the window tied to their kernels; `over_cap`: those past the tool's cap, whose samples count as unattributed.
+- `kernels`: how many kernels have samples; `without_symbol`: how many of those the tool never saw load (a count; each such kernel's own row is named `kernel` and its id).
+- `dispatches`: how many of the window's dispatches it tied to their kernels; `over_cap`: how many came past the tool's cap (a count), whose samples count as unattributed.
 - `interval`: the sampling interval in GPU cycles.
 - `window`: its number on that engine since it booted; `sampling_from_window`: the window that started the sampling, which has run since.
 
