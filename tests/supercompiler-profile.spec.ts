@@ -703,6 +703,9 @@ it('the skill states --profile as facts: no verdict touched, no candidate blamed
   expect(profile).toContain('runs until that engine stops, which slows that engine alone')
   expect(profile).toContain('Per-kernel hardware counters (busy shares, bytes per second, cache hits) are not collected')
   expect(profile).toContain('These are totals for the whole GPU, never per kernel.')
+  // every decode window asks to count; a later profile of the same engine is refused, not skipped (#197 review)
+  expect(profile).toContain('A later profile of the same engine is refused, and its `rates` read unavailable with that reason.')
+  expect(profile).not.toContain('carry no rates')
   expect(profile).toContain('this is a share of sampled compute-unit time, not of device time')
   expect(profile).toContain('(`the profiler\'s records state none`)')
   // the compiler's neutral sampling schema (nexus_compiler/kernel_counters.py sampled() and RESOURCES), one line per field
