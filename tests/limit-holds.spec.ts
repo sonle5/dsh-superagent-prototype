@@ -123,6 +123,17 @@ it('keeps the turn that failed a hold, and backs off, until a later probe works'
   await settleTurns(3)
   expect(probes).toHaveLength(2)
 })
+it('keeps the message of a probe turn that failed as DSH reports it, a plain failure rather than an Error', async () => {
+  hardTimers()
+  limits.holdModel(route, failure(), new Date().toISOString())
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  // A turn's end carries its failure as facts, a message and a code, with no Error around them.
+  const failureOfTurn = { message: '429 rate_limit_error: still cooling down', code: 'UNKNOWN', status: 429 }
+  probes[0]!.done.reject(failureOfTurn)
+  limits.probeEnded(probes[0]!.sessionId, failureOfTurn)
+  expect(limits.list()[0]).toMatchObject({ probes: 1, error: '429 rate_limit_error: still cooling down' })
+})
 
 it('settles a probe only by a turn of the Session it runs in', async () => {
   hardTimers()
