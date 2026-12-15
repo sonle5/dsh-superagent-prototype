@@ -1296,6 +1296,45 @@ describe('a spent shared limit', () => {
       await vi.waitFor(() => expect(h.runtime.limits.list()).toEqual([]))
     } finally { vi.useRealTimers() }
   })
+  it('keeps a hold through a turn of the probe Session that neither completes nor fails, until the probe\'s own turn does', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      h.runtime.limits.holdModel({ provider: 'held-provider', model: 'held-model' }, Object.assign(new Error('429 Too Many Requests'), { status: 429 }))
+      const spare = probeSessionId(h.runtime.limits.list()[0]!.key)
+      await vi.advanceTimersByTimeAsync(2 * 60_000)
+      await vi.waitFor(() => expect(h.deliveries.mock.calls.filter(([call]) => call.sessionId === spare)).toHaveLength(1))
+      // The turn the probe cancelled can end after the probe arrived, and says nothing of the route: the hold stays.
+      h.ctx.emit('session/event', h.session(spare) as never, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } } as never)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(h.runtime.limits.list()).toMatchObject([{ probes: 0 }])
+      // DSH then runs the probe as a turn of its own, which completes: the route works again, and the hold ends.
+      h.ctx.emit('session/event', h.session(spare) as never, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } } as never)
+      await vi.waitFor(() => expect(h.runtime.limits.list()).toEqual([]))
+    } finally { vi.useRealTimers() }
+  })
+  it('counts a probe turn that fails before the probe waits for it as a failed check, with no unhandled rejection', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      h.runtime.limits.holdModel({ provider: 'held-provider', model: 'held-model' }, Object.assign(new Error('429 Too Many Requests'), { status: 429 }))
+      const spare = probeSessionId(h.runtime.limits.list()[0]!.key)
+      // The probe's turn fails while its delivery is still being flushed, which takes the process past one event-loop turn.
+      const { flush } = (h.ctx as unknown as { sessionPersistence: { flush: ReturnType<typeof vi.fn> } }).sessionPersistence
+      let failed = false
+      flush.mockImplementation(async () => {
+        if (failed || !h.deliveries.mock.calls.some(([call]) => call.sessionId === spare)) return
+        failed = true
+        h.ctx.emit('session/event', h.session(spare) as never,
+          { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { message: '429 Too Many Requests', code: 'UNKNOWN' } } } } as never)
+        await new Promise<void>(resolve => setImmediate(resolve))
+      })
+      await vi.advanceTimersByTimeAsync(2 * 60_000)
+      await vi.waitFor(() => expect(h.runtime.limits.list()).toMatchObject([{ probes: 1 }]))
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally { process.off('unhandledRejection', unhandled); vi.useRealTimers() }
+  })
   it('Resume now lifts every hold at once', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     route(one.sessionId, 'one-nexus', 'dsv41f')
