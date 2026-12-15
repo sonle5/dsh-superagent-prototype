@@ -71,7 +71,7 @@ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
  */
 const COOLDOWN_TRIES = 12, COOLDOWN_BACKOFF_MS = 15_000, COOLDOWN_BACKOFF_LIMIT_MS = 5 * 60_000
 /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
-const BACKGROUND_LIMIT_MS = 30 * 60_000
+const BACKGROUND_LIMIT_MS = 60 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
