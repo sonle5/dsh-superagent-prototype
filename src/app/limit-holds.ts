@@ -340,7 +340,9 @@ export class LimitHolds {
   /** The error a hold keeps: one line, at most 300 characters, with anything that looks like a secret taken out. */
   private shown(error: unknown): string {
     const name = error instanceof Error && error.name !== 'Error' ? `${error.name}: ` : ''
-    return `${name}${error instanceof Error ? error.message : String(error)}`.replace(/\s+/g, ' ').trim().slice(0, 300)
+    // The failure a turn's end carries is a plain object with its own message, not an Error.
+    const message = error instanceof Error ? error.message : record(error) && typeof error.message === 'string' ? error.message : String(error)
+    return `${name}${message}`.replace(/\s+/g, ' ').trim().slice(0, 300)
   }
   /**
    * Schedules the next probe of a held route on its backoff, and one more at a stated reset beyond it. Each wait is one
