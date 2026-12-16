@@ -799,6 +799,7 @@ it('names whose each error is, restates a launch past N, reports a block\'s outc
   for (const feature of ['decode_rows', 'window_ranks', 'repeat_host_ms', 'error_owner', 'past_n_restated', 'block_outcome', 'gateway_faults', 'null_reruns', 'void_sources', 'turn_errors', 'lock_steps', 'boot_logs']) expect(skill).toContain(`feature \`${feature}\``)
   // sonle5/nexus-compiler#728's follow-up: a submit's other steps under the lock wait on none; a fault defers the step, counted.
   expect(skill).toContain('the boot before\'s logs (`server_final.log`, `engine_serve.log`) and its nulls move to `engines/<id>/boots/<that boot\'s id>/`')
+  expect(skill).toContain('its row\'s `judged_in` is `parked` and its `not_banked` `withdrawn while parked, no block booked for it`')
   for (const fact of ['A submit\'s other steps there wait on none either (sonle5/nexus-compiler#728; feature `lock_steps`)', 'has `promotion.awaiting.block` null, its ticket queued again at the next submit', '`deferred`, the steps a fault deferred']) expect(skill).toContain(fact)
   // sonle5/nexus-compiler#728's scope add: a crashed engine's row names its log's last exception, every turn row its error's owner; and
   // #589's reuse by content key, --lock among the recorded reproductions.
