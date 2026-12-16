@@ -69,7 +69,7 @@ Every turn submits exactly three things: the setup image by digest, the launch c
 Anything that makes the served model faster on the issue's traffic and hardware is in scope, judged by the same tiers and gates. Each kind of change has its part of the triple:
 - the candidate, a forward, for anything its file can express;
 - the setup image, a build, for compiled kernels, engine or scheduler features, the model loader and dependency versions;
-- the launch, for parallelism, the KV cache's dtype and speculative settings, and the server's other startup settings (captured batch sizes, running-request and chunked-prefill limits, memory fraction, backends, page size, environment).
+- the launch, for parallelism, the KV cache's dtype and speculative settings, and the server's other startup settings (captured batch sizes, chunked-prefill limits, memory fraction, backends, page size, environment).
 
 Correctness is a band, not an exact match, so a change of precision is judged like any other.
 
