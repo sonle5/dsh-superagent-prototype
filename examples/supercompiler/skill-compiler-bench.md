@@ -276,7 +276,7 @@ Four submit errors mean retry later, not a failure: the same triple runs once th
 - `error: the booking is booked again (R20) once block <id>, which runs inside it, ends: submit again then (#690)`
 - `error: the launch's shape … is not booked (…)` whose parentheses read `another workload claims …, on every CPU socket that could hold it now (#731)`, the session's GPUs then booked again or booked again by the next submit: other workloads' claims on the sockets that launch needs; the booking holds what was free (sonle5/nexus-compiler#731; feature `socket_booking`)
 
-A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and you post the comment. A subagent runs `cb build` for its own commits itself and tells the others the image when it is done. Only you run `final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request.
+A subagent's shell runs a long command in the background, and its jobs are killed when it ends, so it stays until its submit's JSON is back. The issue stays yours: a subagent sends you each turn's feedback line and you post the comment. A subagent runs `cb build` for its own commits itself and tells the others the image when it is done. Only you run `final`, after every subagent has stopped, and the best banked commit goes onto `agent/$DSH_SUPERAGENT_NAME` for the engine pull request. Subagents stopping does not end the session (Budget and the end).
 
 ## Clusters
 
@@ -294,6 +294,8 @@ The session may run turns on every connected cluster in `$DSH_SUPERAGENT_CLUSTER
 ## Budget and the end
 
 When the budget is spent, submit refuses with `error: the GPU-hour budget is spent: X of B (R20); run compiler-bench final`. Then run `final` (below). Each submit reads the spend before its own turn is charged, so submits made at the same moment can each run one turn past the budget, and the tickets queued in blocks are judged even once the budget is spent. To stop before the budget is spent (no idea left, a blocker, or a person asks), run it with `--ended "<one-line reason>"`. Add `--hand-fix "<text>"` once for each step a person took during the session, and `--previous <path>` when the issue names a previous best final.json. Never submit after final.
+
+The session ends only so: when its budget is spent, or when you run `final --ended`. Every subagent's turns spend that one budget, and so do the booked GPUs no turn uses; a subagent that stops, or every one of them, ends nothing: one that has finished frees its slot, and you may start another at any time (Parallel agents). An image change is a turn of this session like a launch change or a forward (R17): `cb build` builds its commit into a setup image (A turn: the triple). It costs the build, on the builder, while the booked GPUs no turn uses are charged as idle; a cold boot of the image on its first submit, with the digest's conformance, the pair's quality eval and its nulls; and, on an image other than turn 0's, the slot's own baseline band: turn 0's launch booted with its nulls on the slot until the band holds 3 boots, each charged to `slow_overhead` (What a turn costs).
 
 "No idea left" includes forwards. Stop early only once one of these holds:
 - forwards on the best setup have stopped gaining;
