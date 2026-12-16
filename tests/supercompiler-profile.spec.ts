@@ -789,7 +789,7 @@ it('names whose each error is, restates a launch past N, reports a block\'s outc
   // ⚑1 (the user, 2026-12-16): a launch past the issue's N is restated within N, from the refusal turn 0 records, never a person's.
   for (const fact of ['Turn 0 recorded it in `$ROOT/session/launch_refusal.json`, as it records a parser refusal', 'take the closest one the parser accepts and SGLang serves within the issue\'s GPUs', 'ask on the issue only when you cannot reach a launch the start image parses and SGLang serves within the issue\'s GPUs', 'and SGLang serves it on at most the issue\'s GPUs, prefill+decode servers summed']) expect(skill).toContain(fact)
   // Item 3: a block says why and where it rolled, and how it ended.
-  for (const fact of ['the ticket in line (`in_line`', '(`needs`) against the seconds the block held then (`holds`)', '(`next_opens`)', "each ticket's next block and when it opens (`to`)", 'A block that ended records its `outcome`', '`foreign` another workload\'s load on the socket, `phases` our own engines there, `gaps` a stretch with no fresh busy reading', '`final_from`', 'and each ended block with its `outcome`']) expect(skill).toContain(fact)
+  for (const fact of ['the ticket in line (`in_line`', '(`needs`) against the seconds the block held then (`holds`)', '(`next_opens`)', "each ticket's next block and when it opens (`to`)", 'A block that opened records its `outcome` when it ends, and so does one that rolled because its runner was gone; a block revoked before it opened records none', '`foreign` another workload\'s load on the socket, `phases` our own engines there, `gaps` a stretch with no fresh busy reading', '`final_from`', 'and each block that recorded an `outcome`, with it']) expect(skill).toContain(fact)
   // Item 4: each cluster's compiler and the features this skill marks.
   for (const fact of ["that cluster's compiler (`compiler`: its `commit`, `image` and `features`)", 'A passage marked with a feature (`feature x`) holds only on a cluster whose `cb status` lists `x` in `compiler.features`']) expect(skill).toContain(fact)
   for (const feature of ['decode_rows', 'window_ranks', 'repeat_host_ms', 'error_owner', 'past_n_restated', 'block_outcome']) expect(skill).toContain(`feature \`${feature}\``)
@@ -830,7 +830,9 @@ function compilerCheckout(): string | undefined {
   if (process.env.NEXUS_COMPILER_DIR) return process.env.NEXUS_COMPILER_DIR
   const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: join(import.meta.dirname, '..'), encoding: 'utf8' }).trim()
   const beside = join(common, '..', '..', 'nexus-compiler')
-  return existsSync(join(beside, '.git')) ? beside : undefined
+  if (existsSync(join(beside, '.git'))) return beside
+  console.warn(`no nexus-compiler checkout at ${beside} and no NEXUS_COMPILER_DIR: the skill's quoted errors go unchecked (nexus-compiler#729)`)
+  return undefined
 }
 const COMPILER = compilerCheckout()
 
@@ -840,7 +842,7 @@ it.skipIf(COMPILER === undefined)('quotes only errors nexus-compiler prints, at 
   // longer prints sends the agent on a route nothing takes (sonle5/sglang#48's stall, the principle audit's items 1 and 2).
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8').replace(/```[\s\S]*?```/g, '')
   const literals: string[] = JSON.parse(execFileSync('python3', ['-c', LITERALS, COMPILER!, process.env.NEXUS_COMPILER_REF ?? 'origin/main'], { encoding: 'utf8', maxBuffer: 1 << 28 }))
-  const quoted = [...skill.matchAll(/`(error: [^`\n]+)`/g)].map(match => match[1])
+  const quoted = [...skill.matchAll(/`(error: [^`\n]+)`/g)].map(match => match[1]!)
   expect(quoted.length).toBeGreaterThan(30)
   const placeholder = /…|'?<[^<>]*>'?|\b[A-Z]\b|(?<![#\w.])\d+(?:\.\d+)?(?!\w)/
   const missing = quoted.flatMap(quote => quote.slice('error: '.length).split(placeholder)
