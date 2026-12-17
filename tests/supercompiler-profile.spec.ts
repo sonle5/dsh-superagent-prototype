@@ -664,7 +664,7 @@ it('the skill states the issue as the agent\'s context, the inputs it passes and
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   for (const fact of ['the prepare command read nothing else from the issue, picked no cluster and started no turn 0',
     'The issue is the session\'s initial context: free text under headings, and the comments people add are more context',
-    '## The inputs', 'schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `inputs_v2`)',
+    '## The inputs', 'schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `concurrency_points`)',
     'You pass each field; the fixed parts derive none of them from the issue',
     '`budget_tokens`: `.compiler-bench.json`\'s. It is the limit of the Ticket\'s meter key, which the deployment read from the issue\'s Token budget part before your first model call',
     '`engine_commit`: the fork commit turn 0 builds, 40 hex, which `--commit` repeats',
@@ -848,6 +848,20 @@ it('the skill states the decode window\'s counted rates as facts: whole-GPU tota
   // what the busy rate tells apart, as a fact; no counter or tool named
   expect(rates).toContain('the GPU sat idle between kernels for part of the count, rather than running slowly')
   expect(rates).not.toMatch(/GRBM|FETCH_SIZE|WRITE_SIZE|MFMA|MOPS|kc_count|amd-smi|rocprof/i)
+})
+
+// sonle5/nexus-compiler#751, #758 (the user's rulings of 2026-12-17): turn 0 and the final measure the session's launch at the points
+// the agent passes, the main ones the final's verdict reads, InferenceX's published points facts that add none; the per-batch-size
+// breakdown and the --batch-sizes lever are context no verdict reads.
+it('the skill states the session\'s points, the verdict over them, the breakdown and the batch-size lever as facts (nexus-compiler#751)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  for (const fact of ["Turn 0 measures the session's launch at each point the inputs' `points` name", 'the first is the primary',
+    "not InferenceX's published configuration at that point", '`baseline.points.published`', 'They add no point to what turn 0 measures',
+    "A reproduction reused from another session's lock still measures the other points in this session",
+    '`S6.score.curve` is `gain` only when every main point\'s verdict is `gain`', 'unless `final --main N[,M]` names others',
+    '`--batch-sizes N[,M…]` on a forward\'s submit', "the stock's job over every size right before yours",
+    'No verdict, promotion or banking reads them', 'its `batch_sizes` gives `skipped` and why', '`window.by_rows`', '`window.nulls_by_rows`',
+    'No verdict reads them']) expect(skill).toContain(fact)
 })
 
 it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
