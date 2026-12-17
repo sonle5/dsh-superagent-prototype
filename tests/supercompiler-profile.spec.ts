@@ -664,7 +664,7 @@ it('the skill states the issue as the agent\'s context, the inputs it passes and
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   for (const fact of ['the prepare command read nothing else from the issue, picked no cluster and started no turn 0',
     'The issue is the session\'s initial context: free text under headings, and the comments people add are more context',
-    '## The inputs', 'schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `inputs_v2`)',
+    '## The inputs', 'schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `concurrency_points`)',
     'You pass each field; the fixed parts derive none of them from the issue',
     '`budget_tokens`: `.compiler-bench.json`\'s. It is the limit of the Ticket\'s meter key, which the deployment read from the issue\'s Token budget part before your first model call',
     '`engine_commit`: the fork commit turn 0 builds, 40 hex, which `--commit` repeats',

@@ -14,7 +14,7 @@ pod() { kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- "$@"; }
 
 ## The inputs
 
-`compiler-bench zero --inputs` takes the session's inputs as one JSON file, schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `inputs_v2`). Turn 0's start (below) writes it from `.compiler-bench.json`'s `inputs`. You pass each field; the fixed parts derive none of them from the issue:
+`compiler-bench zero --inputs` takes the session's inputs as one JSON file, schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `concurrency_points`). Turn 0's start (below) writes it from `.compiler-bench.json`'s `inputs`. You pass each field; the fixed parts derive none of them from the issue:
 - `issue`: `.compiler-bench.json`'s `issue`, as prepare recorded it: what the inputs were distilled from.
 - `launch`: the baseline's server command line, one line. Turn 0 checks it with its start image's SGLang parser before it books anything; when it is one of the variants InferenceX publishes for its model and chip, turn 0 reproduces that variant by InferenceX's own protocol.
 - `traffic`: `{"url": …, "sha256": …}`. Turn 0 fetches the url and refuses a body whose sha256 differs.
