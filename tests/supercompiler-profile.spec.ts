@@ -548,14 +548,13 @@ it('spend writes the spend the deployment read where final reads it, verbatim an
 })
 
 /**
- * The skill's turn 0 start (sonle5/nexus-compiler#757, #758) as the agent runs it on cluster `name`, with its inputs in the marker
- * (`inputs`), and its optional `[--first]` and `[--lock "$LOCK"]` given or left out.
+ * The skill's turn 0 start (sonle5/nexus-compiler#757, #758), run exactly as the skill writes it, on cluster `name` of the index, with
+ * its inputs in the marker (`inputs`) and `FIRST` and `LOCK` set or left unset, as the skill says.
  */
 function startTurn0(name: string, { first = false, lock = undefined as string | undefined } = {}): string {
-  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('jq -c .inputs "$CB" | pod sh -c')
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('eval "$(jq -r --arg name "$NAME"')
   expect(at).toBeGreaterThan(0)
-  return `CTX=${name} NS=supercompiler NAME=${name} LOCK=${lock ?? ''}\nBUDGET=$(jq -r .inputs.budget_gpu_hours "$CB") COMMIT=$(jq -r .inputs.engine_commit "$CB")\n`
-    + skill.slice(at, skill.indexOf('```', at)).replace(' [--first]', first ? ' --first' : '').replace(' [--lock "$LOCK"]', lock ? ' --lock "$LOCK"' : '')
+  return `NAME=${name}\n${first ? 'FIRST=1\n' : ''}${lock ? `LOCK=${lock}\n` : ''}${skill.slice(at, skill.indexOf('```', at))}`
 }
 
 /** The agent's inputs, distilled from the issue, written as `inputs` beside what prepare recorded in the Ticket's marker. */
@@ -576,6 +575,9 @@ function runAgent(ticket: string, pod: string, script: string, env: Record<strin
   writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\nshift 8; script=$3; shift 5\nsh -c "$script; wait" sh "${pod}" "$@"\n`)
   writeFileSync(join(bin, 'setsid'), `#!/bin/sh\necho "setsid $*" >> "${log}"\n`)
   for (const name of ['kubectl', 'setsid']) chmodSync(join(bin, name), 0o755)
+  // The cluster index the agent reads, at its default path under HOME.
+  mkdirSync(join(root, '.kube'))
+  writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify([cluster('ric1-rd', ['mi350x', 'mi355x']), cluster('ric2-rd', ['mi350x'])]))
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('```sh\n') + 6
   const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
   try {
@@ -611,9 +613,14 @@ it('the skill\'s turn 0 start writes the agent\'s inputs, starts zero detached o
   expect(again.status).toBe(1)
   expect(again.output).toContain(`${pod}: turn 0 started`)
   expect(again.log).not.toMatch(/^setsid /m)
-  // Without --first, zero counts this turn 0 against the budget (sonle5/nexus-compiler#758).
+  // Without --first, zero counts this turn 0 against the budget (sonle5/nexus-compiler#758). As written, the block runs with FIRST
+  // and LOCK unset, under `set -u` too, and passes neither flag.
   const other = mkdtempSync(join(tmpdir(), 'supercompiler-pod-'))
-  expect(runAgent(run.ticket, other, startTurn0('ric2-rd')).log).toMatch(/--budget-gpu-hours 2\.5 --commit [0-9a-f]{40}\n/)
+  const counted = runAgent(run.ticket, other, `set -u\n${startTurn0('ric2-rd')}`)
+  expect(counted.status).toBe(0)
+  expect(counted.log).toMatch(/^kubectl exec -i --context ric2-rd -n supercompiler nexus-compiler -- sh -c /m)
+  expect(counted.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root /data/sc-run/supercompiler/tune-1 --inputs '
+    + `/data/sc-run/supercompiler/tune-1/inputs.json --budget-gpu-hours 2.5 --commit ${START_COMMIT}\n`)
 })
 
 // sonle5/nexus-compiler#757's replay: sonle5/sglang#51's body as posted at 2026-12-17T06:18:52Z (`gh issue view 51 -R sonle5/sglang
