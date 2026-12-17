@@ -3,7 +3,8 @@ set -eu
 # running final from the fixed side when there is none.
 M=$DSH_SUPERAGENT_DIR/.compiler-bench.json
 [ -f "$M" ] || { echo "finish: no .compiler-bench.json: prepare started no session"; exit 0; }
-eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context) NS=\(.namespace) N=\(.issue)"' "$M")"
+eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") N=\(.issue)"' "$M")"
+[ -n "$CTX" ] && [ -n "$NS" ] || { echo "finish: .compiler-bench.json names no cluster: no turn 0 was started"; exit 0; }
 export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters} R=$DSH_SUPERAGENT_GITHUB_REPOSITORY ROOT CTX NS N
 # In the pod: done once final wrote its record, running while turn 0's or final's pid is compiler-bench, else idle.
 export LOOK='cd "$1" || exit 1; if [ -e session/final.json ]; then echo done

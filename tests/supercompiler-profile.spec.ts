@@ -38,42 +38,40 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
 })
 
-/** Runs prepare.sh with stub `gh`, `git` and `kubectl` that log their arguments, on an issue body and a cluster index. */
+/** Runs prepare.sh with stub `gh`, `git`, `kubectl` and `setsid` that log their arguments, on an issue body and a cluster index. */
 const START_COMMIT = '64beae2f9f'.padEnd(40, '0')
 type Cluster = { name: string; context: string; namespace: string; chips: string[]; state: string; expiresAt: string }
 const cluster = (name: string, chips: string[], state = 'connected', namespace = 'supercompiler'): Cluster =>
   ({ name, context: namespace === 'supercompiler' ? name : `${name}/${namespace}`, namespace, chips, state, expiresAt: '2026-12-05T00:00:00Z' })
 const CLUSTERS = [cluster('mem1', ['mi350x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
-function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, started = undefined as string | undefined, clusters = CLUSTERS, commitFound = true } = {}): { status: number; output: string; log: string; marker: string; recorded: string; inputs: string; pid: string } {
+function runPrepare(body: string, { pushed = true, fetchError = undefined as string | undefined, startRef = undefined as string | undefined, clusters = CLUSTERS as Cluster[] | null, commitFound = true,
+  env = {} as Record<string, string> } = {}): { status: number; output: string; log: string; marker: string; ticket: string } {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-'))
-  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
+  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), fetched = join(root, 'fetched')
   mkdirSync(bin); mkdirSync(join(root, 'work'))
   writeFileSync(join(root, 'body'), body)
-  // The default index and kubeconfig paths, under HOME.
-  mkdirSync(join(root, '.kube')); writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify(clusters))
+  // The default index path, under HOME. prepare reads no index (sonle5/nexus-compiler#757); with `clusters` null there is none.
+  mkdirSync(join(root, '.kube')); if (clusters) writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify(clusters))
   const stub = (name: string, script: string) => { writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${log}"\n${script}\n`); chmodSync(join(bin, name), 0o755) }
   stub('gh', `jq -n --rawfile body "${join(root, 'body')}" '{$body}'`)
   // Without `pushed`, the fork has no Ticket branch yet, so fetching it fails as git does for a missing ref; `fetchError`
-  // fails it for another reason. `rev-parse --verify` resolves the fetched start ref: HEAD to START_COMMIT, an Engine commit to itself;
-  // without `commitFound` the fork has no such commit.
+  // fails it for another reason. `startRef` is the start commit an earlier prepare of the Ticket kept in the clone's start ref.
+  // `rev-parse --verify` resolves that ref once kept or fetched, HEAD to START_COMMIT and an Engine commit to itself, and fails
+  // before; without `commitFound` the fork has no such commit.
+  if (startRef !== undefined) writeFileSync(fetched, startRef)
   const agentFetch = pushed ? 'true' : `echo "fatal: ${fetchError ?? "couldn't find remote ref refs/heads/agent/tune-1"}" >&2; exit 128`
-  stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"rev-parse --verify"*) s=$(cat "${join(root, 'fetched')}"); [ "$s" = HEAD ] && s=${START_COMMIT}; echo "$s";; *"-start"*) ${commitFound ? 'for a; do s=${a#+}; done; echo "${s%%:*}" >"' + join(root, 'fetched') + '"' : 'echo "fatal: remote error: upload-pack: not our ref" >&2; exit 128'};; *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
-  // The pod runs prepare's script on a local session root (setsid only logs); `started` is the start commit an earlier
-  // prepare recorded there with its zero.log ('' for an empty record). setsid is stubbed: turn 0 itself never runs.
-  const pod = join(root, 'pod')
-  mkdirSync(pod)
-  if (started !== undefined) { writeFileSync(join(pod, 'zero.log'), ''); writeFileSync(join(pod, 'start_commit'), started && `${started}\n`) }
+  stub('git', `case "$*" in *"refs/heads/agent/"*) ${agentFetch};; *"rev-parse"*"--verify"*) [ -s "${fetched}" ] || exit 1; s=$(cat "${fetched}"); [ "$s" = HEAD ] && s=${START_COMMIT}; echo "$s";; *"-start"*) ${commitFound ? 'for a; do s=${a#+}; done; echo "${s%%:*}" >"' + fetched + '"' : 'echo "fatal: remote error: upload-pack: not our ref" >&2; exit 128'};; *"worktree add"*) mkdir -p "${ticket}";; *rev-parse*) echo "${join(root, 'exclude')}";; esac`)
+  // Turn 0 is the agent's to start (sonle5/nexus-compiler#757): any pod command prepare ran would show in the log.
   stub('setsid', '')
-  stub('kubectl', `echo "KUBECONFIG=$KUBECONFIG" >> "${log}"; shift 8; script=$3; shift 5; sh -c "$script" sh "${pod}" "$@"`)
+  stub('kubectl', '')
   try {
     const output = execFileSync('sh', ['-c', prepare], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env: { PATH: `${bin}:/usr/bin:/bin:/sbin`,
       HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_NAME: 'tune-1', DSH_SUPERAGENT_TICKET: 't1', DSH_SUPERAGENT_GITHUB_NUMBER: '7',
-      DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang' } })
-    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), recorded: readFileSync(join(pod, 'start_commit'), 'utf8'), inputs: existsSync(join(pod, 'inputs.json')) ? readFileSync(join(pod, 'inputs.json'), 'utf8') : '',
-      pid: existsSync(join(pod, 'pid')) ? readFileSync(join(pod, 'pid'), 'utf8') : '' }
+      DSH_SUPERAGENT_GITHUB_REPOSITORY: 'sonle5/sglang', ...env } })
+    return { status: 0, output, log: readFileSync(log, 'utf8'), marker: readFileSync(join(ticket, '.compiler-bench.json'), 'utf8'), ticket }
   } catch (error) {
     const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', recorded: '', inputs: '', pid: '' }
+    return { status: failed.status, output: failed.stderr, log: readFileSync(log, 'utf8'), marker: '', ticket }
   }
 }
 const LAUNCH = 'python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-V4-Flash --tp 4'
@@ -86,111 +84,36 @@ const issue = (budget: string, fields: Record<string, string> = {}) => Object.en
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 
 // Each run starts a shell and its stubs, which a loaded test machine can take seconds for.
-it('prepare reads the issue\'s fields, creates the Ticket worktree and starts turn 0 on the inputs file', { timeout: 30_000 }, () => {
+it('prepare records the issue and its Token budget, creates the Ticket worktree, and derives nothing else from the issue', { timeout: 30_000 }, () => {
   const body = issue('2.5')
   const run = runPrepare(body)
   expect(run.status).toBe(0)
   expect(run.log).toContain('gh issue view 7 -R sonle5/sglang --json body')
   expect(run.log).toMatch(/git -C \S+sglang-fork worktree add -B agent\/tune-1 \S+tune-1 refs\/dsh-superagent\/t1/)
-  expect(run.log).toMatch(/^KUBECONFIG=\/\S+\/\.kube\/clusters$/m)
-  expect(run.log).toMatch(new RegExp(String.raw`kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c .* sh \/data\/sc-run\/supercompiler\/tune-1 2.5 ${START_COMMIT}$`, 'ms'))
-  expect(run.log).toContain('--inputs "$1/inputs.json" --budget-gpu-hours "$2" --commit "$3" ${4:+--lock "$4"}')
-  for (const removed of ['--start-root', '--task', 'task.json']) expect(run.log).not.toContain(removed)
-  // Detached in the pod: prepare returns while turn 0 runs on, and the exec ending does not stop it.
-  expect(run.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root "$1"')
-  // #127 L21: turn 0's pid, for the watcher's check that it still runs.
-  expect(run.pid).toMatch(/^\d+\n$/)
-  // The platform books the GPUs in turn 0 itself; the issue names no allocation.
-  expect(run.log).not.toContain('--allocation')
-  // The inputs file holds the checked fields and the body's sha256 as fetched, never the lock or cluster.
-  expect(JSON.parse(run.inputs)).toEqual({ schema: 'nexus-compiler/session-inputs/v1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
-    launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA }, hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5,
-    budget_tokens: { input: 40_000_000, output: 2_000_000 }, engine_commit: null })
-  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
-    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc',
-    chip: 'mi355x', engine_commit: null })
-  expect(run.recorded).toBe(`${START_COMMIT}\n`)
-  // #525: with no "Lock" field, turn 0 takes the session root's lock or runs the lock CPU pass itself.
-  expect(run.log).toMatch(new RegExp(String.raw`${START_COMMIT}$`, 'm'))
+  // sonle5/nexus-compiler#758: the issue is the agent's initial context. prepare picks no cluster and starts no turn 0.
+  expect(run.log).not.toMatch(/^(kubectl|setsid) /m)
+  expect(run.output).toBe(`prepare: #7 recorded, body sha256 ${sha256(body)}; agent/tune-1 starts at its pushed head; the agent distills the inputs and starts turn 0\n`)
+  for (const removed of ['--start-root', '--task', 'task.json', '--allocation']) expect(run.log).not.toContain(removed)
+  expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
+    budget_tokens: { input: 40_000_000, output: 2_000_000 } })
 })
 
-// sonle5/nexus-compiler#643 G1, G5: the concurrency is part of the traffic, the issue's, never guessed; turn 0 takes a
-// published variant's when the issue gives none, and refuses a launch that is none of them.
-it('prepare passes the issue\'s Concurrency to turn 0 only when the issue gives one', { timeout: 60_000 }, () => {
-  const given = runPrepare(issue('2.5', { Concurrency: '32' }))
-  expect(given.status).toBe(0)
-  expect(JSON.parse(given.inputs).concurrency).toBe(32)
-  const empty = runPrepare(issue('2.5', { Concurrency: '_No response_' }))
-  expect(empty.status).toBe(0)
-  expect(JSON.parse(empty.inputs)).not.toHaveProperty('concurrency')
-  for (const value of ['0', '8.5', 'thirty-two']) {
-    const refused = runPrepare(issue('2.5', { Concurrency: value }))
-    expect(refused.status).toBe(1)
-    expect(refused.output).toContain('"Concurrency" must be above 0, or empty when the launch is a published variant')
+it('prepare reads no part of the issue but the Token budget: any text elsewhere passes, and none of it reaches the marker', { timeout: 90_000 }, () => {
+  // sonle5/nexus-compiler#758: each of these failed the Ticket, or set a value, before. The agent distills them now.
+  const index = [cluster('down1', ['mi355x'], 'tunnel-down'), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
+  for (const [fields, clusters] of [[{ Concurrency: 'c32 and c64, c64 main' }, index], [{ 'Engine commit': 'c0ffee'.padEnd(40, '1') }, index],
+    [{ Traffic: 'the AgentX traces on Hugging Face' }, index], [{ Lock: '/data/lock.json; rm -rf /' }, index], [{ 'GPU-hour budget': 'two' }, index],
+    [{ GPUs: 'eight, on one node' }, index], [{ Hardware: 'MI355X' }, index], [{ Cluster: 'ric2-rd if it has free GPUs, else any' }, index],
+    [{ 'Launch command': `${LAUNCH}\nor --tp 8 if it fits` }, null], [{ 'Launch command': '_No response_', 'GPU-hour budget': '_No response_' }, null]] as const) {
+    const body = issue('2.5', fields)
+    const run = runPrepare(body, { clusters })
+    expect(run.status).toBe(0)
+    expect(JSON.parse(run.marker)).toEqual({ root: '/data/sc-run/supercompiler/tune-1', issue: { repository: 'sonle5/sglang', number: 7, body_sha256: sha256(body) },
+      budget_tokens: { input: 40_000_000, output: 2_000_000 } })
+    expect(run.log).not.toMatch(/^(kubectl|setsid) /m)
+    // The Ticket starts at the fork's default-branch head, whatever commit the issue names.
+    expect(run.log).toMatch(/ fetch --no-tags \S+ \+HEAD:refs\/dsh-superagent\/t1-start$/m)
   }
-})
-
-it('prepare builds the issue\'s Engine commit in turn 0 and refuses one that is not 40 hex or not on the fork', { timeout: 30_000 }, () => {
-  const commit = 'c0ffee'.padEnd(40, '1')
-  const run = runPrepare(issue('2.5', { 'Engine commit': commit }), { pushed: false })
-  expect(run.status).toBe(0)
-  expect(run.log).toMatch(new RegExp(String.raw` fetch --no-tags https:\/\/github.com\/sonle5\/sglang.git \+${commit}:refs\/dsh-superagent\/t1-start$`, 'm'))
-  expect(run.log).toContain('rev-parse --verify refs/dsh-superagent/t1-start^{commit}')
-  expect(run.log).toMatch(new RegExp(String.raw`sh \/data\/sc-run\/supercompiler\/tune-1 2.5 ${commit}$`, 'm'))
-  expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${commit}`)
-  expect(JSON.parse(run.inputs).engine_commit).toBe(commit)
-  expect(JSON.parse(run.marker)).toMatchObject({ engine_commit: commit, start_commit: commit })
-  for (const bad of [commit.slice(0, 12), commit.toUpperCase(), `${commit}; id`, 'main']) {
-    const refused = runPrepare(issue('2.5', { 'Engine commit': bad }))
-    expect(refused.status).toBe(1)
-    expect(refused.output).toContain('"Engine commit" must be 40 hex')
-    expect(refused.log).not.toMatch(/^(git|kubectl) /m)
-  }
-  const missing = runPrepare(issue('2.5', { 'Engine commit': commit }), { commitFound: false })
-  expect(missing.status).toBe(1)
-  expect(missing.output).toContain(`no ${commit} on the fork`)
-  expect(missing.log).not.toMatch(/worktree add|^kubectl /m)
-})
-
-it('prepare refuses Traffic unless it is exactly the url and sha256 lines, and a one-line field with more lines', { timeout: 90_000 }, () => {
-  for (const bad of [`url: ${TRACES}`, `sha256: ${TRACES_SHA}\nurl: ${TRACES}`, `url: http://example.com/t.jsonl\nsha256: ${TRACES_SHA}`,
-    `url: ${TRACES}$(id)\nsha256: ${TRACES_SHA}`, `url: ${TRACES}?a=1&b=2\nsha256: ${TRACES_SHA}`, `url: ${TRACES}\nsha256: ${TRACES_SHA.slice(1)}`,
-    `url: ${TRACES}\nsha256: ${TRACES_SHA.toUpperCase()}`, 'url: https://\nsha256: x', '_No response_']) {
-    const run = runPrepare(issue('2.5', { Traffic: bad }))
-    expect(run.status).toBe(1)
-    expect(run.output).toContain('"Traffic" must be url: https://<plain URL>, sha256: <64 hex>')
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
-  const third = runPrepare(issue('2.5', { Traffic: `${traffic}\nextra` }))
-  expect(third.output).toContain('"Traffic" has too many lines')
-  for (const [label, value] of [['Hardware', 'mi355x\nmi350x'], ['GPU-hour budget', '2.5\n3'], ['Launch command', `${LAUNCH}\nrm -rf /`]] as const) {
-    const run = runPrepare(issue('2.5', { [label]: value }))
-    expect(run.status).toBe(1)
-    expect(run.output).toContain(`"${label}" has too many lines`)
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
-  expect(runPrepare(issue('2.5', { 'Launch command': '_No response_' })).output).toContain('"Launch command" must be given')
-  // GPUs is the issue's N (sonle5/nexus-compiler#507): turn 0 books exactly that many.
-  for (const bad of ['0', '-4', '4.5', '04', 'four', '_No response_']) {
-    const run = runPrepare(issue('2.5', { GPUs: bad }))
-    expect(run.status).toBe(1)
-    expect(run.output).toContain('"GPUs" must be above 0')
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
-  // Windows line ends and padding around a value are not lines of their own.
-  expect(runPrepare(issue('2.5').replace(/\n/g, '\r\n').replace('mi355x', '  mi355x  ')).status).toBe(0)
-})
-
-it('prepare passes the issue\'s optional lock to turn 0 and refuses one that is not a plain path', { timeout: 30_000 }, () => {
-  const lock = '/data/sc-run/locks/dsv41flash/lock.json'
-  const run = runPrepare(issue('2.5', { Lock: lock }))
-  expect(run.status).toBe(0)
-  expect(run.log).toMatch(new RegExp(String.raw`2.5 ${START_COMMIT} ${lock}$`, 'm'))
-  expect(JSON.parse(run.inputs)).not.toHaveProperty('lock')
-  const bad = runPrepare(issue('2.5', { Lock: '/data/lock.json; rm -rf /' }))
-  expect(bad.status).toBe(1)
-  expect(bad.output).toContain('"Lock" must be a plain path')
-  expect(bad.log).not.toMatch(/^(git|kubectl) /m)
 })
 
 it('prepare resumes a Ticket on its pushed branch, starts a new one from the fork\'s default branch, and stops on other fetch errors', { timeout: 30_000 }, () => {
@@ -210,19 +133,15 @@ it('prepare resumes a Ticket on its pushed branch, starts a new one from the for
   expect(broken.log).not.toMatch(/worktree add|^kubectl /m)
 })
 
-it('a retried prepare keeps the start commit and inputs turn 0 is building when the fork\'s default branch moved', { timeout: 30_000 }, () => {
+it('a retried prepare keeps the fork head it took first when the fork\'s default branch moved', { timeout: 30_000 }, () => {
+  // sonle5/nexus-compiler#758: prepare reads no pod and no Engine commit, so the head it took first stays in the clone's start ref.
   const earlier = 'a1b2c3d4e5'.padEnd(40, '0')
-  const run = runPrepare(issue('2.5'), { pushed: false, started: earlier })
+  const run = runPrepare(issue('2.5', { 'Engine commit': 'c0ffee'.padEnd(40, '1') }), { pushed: false, startRef: earlier })
   expect(run.status).toBe(0)
+  expect(run.log).not.toMatch(/ fetch .*-start$/m)
   expect(run.log).toContain(`update-ref refs/dsh-superagent/t1 ${earlier}`)
-  expect(JSON.parse(run.marker).start_commit).toBe(earlier)
-  // No second turn 0: the pod writes no new inputs.json or pid.
-  expect(run.inputs).toBe('')
-  expect(run.pid).toBe('')
-  const bad = runPrepare(issue('2.5'), { started: '' })
-  expect(bad.status).toBe(1)
-  expect(bad.output).toContain('pod start commit:')
-  expect(bad.log).not.toContain('worktree add')
+  expect(run.output).toContain(`agent/tune-1 starts at ${earlier};`)
+  expect(run.log).not.toMatch(/^(kubectl|setsid) /m)
 })
 
 it('the skill keeps every turn type with the agent and names compiler-bench build everywhere the profile lists its commands', () => {
@@ -256,7 +175,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // nexus-compiler#635 (the user's ruling (a)): each launch scores at InferenceX's acceptance for its own draft size, a size it has no table for is refused as a gap in its tables, a launch without speculative decoding runs as it is, a draft on a row InferenceX scores without one runs at natural acceptance, and DSpark needs SGLang's verify-all schedule.
   for (const read of ['boots with the ones InferenceX forces for its own launch', 'so the draft size is a launch lever', "only the turn's slow-tier run sets its score", 'No golden acceptance for', "That is a gap in InferenceX's tables, not a limit on the lever", "A launch at any draft size with a table runs at that size's acceptance", 'A launch without speculative decoding runs its tiers as is', 'at natural acceptance on a row InferenceX scores without it', 'SGLANG_SIMULATE_ACC_LEN>1.0 with DSpark requires a verify-all schedule']) expect(skill).toContain(read)
   // sonle5/nexus-compiler#692: turn 0 measures, once, each listed size InferenceX's table lacks (a turn 0 whose launch SGLang refuses measures nothing, and the restated rerun does), its GPU time turn 0's outside the budget; a launch at a measured size runs at that acceptance; any other is refused naming why none was measured; a failed measurement never stops turn 0.
-  for (const fact of ['gets one measured at turn 0 (sonle5/nexus-compiler#692)', 'before it takes its lock', "at each draft size InferenceX's acceptance-collection workflow lists that the table lacks", 'at the thinking mode InferenceX scores', "fresh boot of turn 0's image and launch at that size at natural acceptance", 'a size another session root beside `$ROOT` measured for the same checkpoint and procedure is reused instead', "Its GPU time is turn 0's, outside the budget (`zero_golden` in cost.json, `zero_failed` for a run that fails; on another cluster, see Clusters)", 'Turn 0 measures once, on its first run whose launch SGLang accepts', 'where there are sizes to measure, a run whose launch SGLang refuses at startup (`error: SGLang refuses the argv in image …`, above) measures nothing and writes no record', 'so the rerun with the restated launch (`--launch`) measures them;', 'once a record is written, every rerun keeps it, `pod cat "$ROOT/golden.json"`', '(`cells`), the sizes the workflow lists (`lengths`), and why nothing was measured (`refused`)', 'A failed measurement never stops turn 0', 'one at a size turn 0 measured runs at that measured acceptance, as at a size with a table', 'followed by why none was measured: a size the workflow does not list, one the engine served none at or SGLang refused, or a measurement that failed or measured nothing', 'when its size has neither a table nor a measured acceptance']) expect(skill).toContain(fact)
+  for (const fact of ['gets one measured at turn 0 (sonle5/nexus-compiler#692)', 'before it takes its lock', "at each draft size InferenceX's acceptance-collection workflow lists that the table lacks", 'at the thinking mode InferenceX scores', "fresh boot of turn 0's image and launch at that size at natural acceptance", 'a size another session root beside `$ROOT` measured for the same checkpoint and procedure is reused instead', "Its GPU time is turn 0's, outside the budget (`zero_golden` in cost.json, `zero_failed` for a run that fails; on a turn 0 that is not the session\'s first, see Clusters)", 'Turn 0 measures once, on its first run whose launch SGLang accepts', 'where there are sizes to measure, a run whose launch SGLang refuses at startup (`error: SGLang refuses the argv in image …`, above) measures nothing and writes no record', 'so the rerun with the restated launch (`--launch`) measures them;', 'once a record is written, every rerun keeps it, `pod cat "$ROOT/golden.json"`', '(`cells`), the sizes the workflow lists (`lengths`), and why nothing was measured (`refused`)', 'A failed measurement never stops turn 0', 'one at a size turn 0 measured runs at that measured acceptance, as at a size with a table', 'followed by why none was measured: a size the workflow does not list, one the engine served none at or SGLang refused, or a measurement that failed or measured nothing', 'when its size has neither a table nor a measured acceptance']) expect(skill).toContain(fact)
   expect(skill).not.toContain('any DSpark block above 5')
   // #536's rules: the agent restates from the recorded refusal without asking; no engine change re-accepts a removed flag; a person's launch is the steered fallback, from an allow-listed person only.
   for (const rule of ['session/launch_refusal.json', 'do not ask first', '--launch-source refusal', 'Never change the engine so it accepts a removed or renamed flag again', 'An engine fix that makes the start commit boot at all is allowed', 'marks the run steered (R12)', 'A rejection with no launch is not a go: report blocked', 'do not rerun it or change it', 'Only an allow-listed person, sonle5', 'never propose a restated launch for it']) expect(skill).toContain(rule)
@@ -324,7 +243,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toMatch(/(replace (it|a boot|one|that boot)|`cb band --replace[^`]*`) (when|if|once|after|before|unless) /)
   // sonle5/nexus-compiler#691 (the user's design of 2026-12-14): turns on every connected cluster with the issue's chip, each cluster with its own
   // session; `cb status` reads each; turn 0 elsewhere confirms a carried lock, else reproduces, and counts against the one budget pool.
-  for (const fact of ['## Clusters', 'never touch another pod, namespace or context than a connected cluster\'s nexus-compiler pod (see Clusters)', 'stay on that cluster unless you start another (see Clusters)', 'A rerun never passes `--lock`, except one on another cluster (see Clusters)', 'whose chips list the issue\'s Hardware chip', 'its verdict is judged there against that cluster\'s own baseline', 'raw scores never do', '`cb status --root "$ROOT"` on that cluster prints one JSON line and books nothing', '`held` by a reservation until `until`', 'the GPUs another workload keeps busy (`loaded`)', '(`blocks`, `queued_seconds`)', 'with the budget, commits and inputs of the rerun above and `--lock` naming the lock of a cluster where turn 0 ran', 'Before turn 0 has run on any cluster, `zero` there without `--lock` is that cluster\'s first turn 0, as on the cluster `.compiler-bench.json` names, with only `inputs.json` copied', 'with the request set file the lock names (`request_set.path`) beside it in a folder of their own under the new root', 'Turn 0 refuses that lock copied as the root\'s own `lock.json`', 'without its request set beside it, `zero` refuses before building anything', 'within R23\'s two-sample band it reuses that lock\'s repeats', 'otherwise it reproduces the baseline in full there', '`lock_source.json` says which: `how` reads `reused`, or `reuse_dropped` or `reuse_refused` says why not', 'holds the carried lock\'s path and sha256 (`carried`)', 'counts against the budget, as the `zero_elsewhere` kind', 'A `zero` without `--lock`, a rerun\'s too, is a first cluster\'s turn 0: it does not count', 'each cluster\'s compiler sees only its own spend, refusing submits once that reaches the whole pool', 'with the work still queued in their blocks, reaches the pool', 'picks only among that cluster\'s banked turns (above); its record\'s `S2` holds that cluster\'s spend alone']) expect(skill).toContain(fact)
+  for (const fact of ['## Clusters', 'never touch another pod, namespace or context than a connected cluster\'s nexus-compiler pod (see Clusters)', 'stay on that cluster unless you start another (see Clusters)', 'A rerun never passes `--lock`, except one on another cluster (see Clusters)', 'whose chips list your inputs\' `hardware`', 'its verdict is judged there against that cluster\'s own baseline', 'raw scores never do', '`cb status --root "$ROOT"` on that cluster prints one JSON line and books nothing', '`held` by a reservation until `until`', 'the GPUs another workload keeps busy (`loaded`)', '(`blocks`, `queued_seconds`)', 'with the budget, commits and inputs of the rerun above and `--lock` naming the lock of a cluster where turn 0 ran', 'Before turn 0 has run on any cluster, the turn 0 you start there with `--first` and no carried lock is the session\'s first, started as above (Turn 0)', 'with the request set file the lock names (`request_set.path`) beside it in a folder of their own under the new root', 'Turn 0 refuses that lock copied as the root\'s own `lock.json`', 'without its request set beside it, `zero` refuses before building anything', 'within R23\'s two-sample band it reuses that lock\'s repeats', 'otherwise it reproduces the baseline in full there', '`lock_source.json` says which: `how` reads `reused`, or `reuse_dropped` or `reuse_refused` says why not', 'holds the carried lock\'s path and sha256 (`carried`)', 'counts against the budget, as the `zero_elsewhere` kind', 'each cluster\'s compiler sees only its own spend, refusing submits once that reaches the whole pool', 'with the work still queued in their blocks, reaches the pool', 'picks only among that cluster\'s banked turns (above); its record\'s `S2` holds that cluster\'s spend alone']) expect(skill).toContain(fact)
   expect(skill).not.toContain('never touch another pod, namespace or context;')
   // sonle5/nexus-compiler#716 (after #718, the user's direction): `cb status` reads every GPU the session holds now as `ours`, never
   // `loaded`, and gives each GPU another workload's claim and reservations; a submit names its block's GPUs with --on, refused as stated.
@@ -421,7 +340,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // sonle5/nexus-compiler#716: a window starts only on a socket where no other workload's GPU reads busy, waiting as a void window does; turn 0's reproduction and measure book off loaded sockets; a node's GPU layout that drifts from its record fails loud.
   for (const text of ['A window also starts only on a socket where no other workload\'s GPU reads busy', 'it first waits the same way, that wait counting in the job\'s 10 minutes', 'fails the job before the window runs, with no void window (sonle5/nexus-compiler#716)', 'Turn 0\'s reproduction and its measure book their GPUs\' whole CPU socket or sockets, those free soonest where no other workload claims a GPU', 'counts as one socket there (sonle5/nexus-compiler#716, #720)', 'the cluster\'s record of that node\'s GPU layout no longer matches the node (sonle5/nexus-compiler#716)']) expect(skill).toContain(text)
   // sonle5/nexus-compiler#720: turn 0's steps that time throughput hold their GPUs' whole CPU socket and wait for one free of claims; other workloads' claims and load are never a fault, so their not-isolated errors are the agent's to rerun, and the outside-the-commit stop names cluster and platform setup errors only.
-  for (const text of ['Turn 0 may wait for GPUs, from minutes to hours, before a step that times throughput: its reproduction with InferenceX\'s replay after it, its measure, and a reused lock\'s confirmation (sonle5/nexus-compiler#720)', 'Each step holds its GPUs\' whole CPU socket or sockets, so no other workload\'s load lands beside the windows that time the baseline, its noise floor and the measure', '`[booking] waiting for GPUs another workload claims, each claimed so far: <node>/<GPU> <N> min, … (#635)`, with `at least` before the minutes where the node does not say when the claim began, and nothing is booked or spent', 'A turn 0 that waits for GPUs another workload claims (below) is not gone: its pid reads alive and zero.log gains its `[booking]` lines, and that wait is not a fault.', '`error: 3 windows in a row did not run isolated on their CPU socket, the last with …`, each ending `: the platform\'s, not the candidate\'s (#635)`', 'That wait is not a fault: turn 0 is neither done nor failed, so keep waiting.', '`cb status` reads them `ours` while turn 0 holds them', 'so a launch on half a socket\'s GPUs about doubles turn 0\'s GPU time: outside the budget on a first turn 0, against it on another cluster (Clusters, below). The wait costs time and no GPU time.', '`error: the booking needs N GPUs …; the nodes hold <node>: M GPUs (#720)`', 'Another workload\'s claims and load are the normal state of shared nodes, never a fault (sonle5/nexus-compiler#720)', '`error: its booking holds … s, short of the … s its next step needs …`', 'rerun turn 0 (the rerun, below), on this cluster or on another connected cluster (Clusters, below)', 'Never report blocked for them, and never wait for a person to free or reserve GPUs.', 'A fault outside the commit, a cluster or platform setup error (a node or its record, the builder, the pod)', 'Other workloads\' claims and load are not such faults.', 'They never stop you and never go to a person: rerun as above.', 'waiting while every socket that could hold them has one', 'It charges its whole held socket to the budget, the idle GPUs included, so a 2-GPU launch on a 4-GPU socket charges about twice its own GPUs\' time (sonle5/nexus-compiler#720).']) expect(skill).toContain(text)
+  for (const text of ['Turn 0 may wait for GPUs, from minutes to hours, before a step that times throughput: its reproduction with InferenceX\'s replay after it, its measure, and a reused lock\'s confirmation (sonle5/nexus-compiler#720)', 'Each step holds its GPUs\' whole CPU socket or sockets, so no other workload\'s load lands beside the windows that time the baseline, its noise floor and the measure', '`[booking] waiting for GPUs another workload claims, each claimed so far: <node>/<GPU> <N> min, … (#635)`, with `at least` before the minutes where the node does not say when the claim began, and nothing is booked or spent', 'A turn 0 that waits for GPUs another workload claims (below) is not gone: its pid reads alive and zero.log gains its `[booking]` lines, and that wait is not a fault.', '`error: 3 windows in a row did not run isolated on their CPU socket, the last with …`, each ending `: the platform\'s, not the candidate\'s (#635)`', 'That wait is not a fault: turn 0 is neither done nor failed, so keep waiting.', '`cb status` reads them `ours` while turn 0 holds them', 'so a launch on half a socket\'s GPUs about doubles turn 0\'s GPU time: outside the budget on the session\'s first turn 0, against it on any other (Clusters, below). The wait costs time and no GPU time.', '`error: the booking needs N GPUs …; the nodes hold <node>: M GPUs (#720)`', 'Another workload\'s claims and load are the normal state of shared nodes, never a fault (sonle5/nexus-compiler#720)', '`error: its booking holds … s, short of the … s its next step needs …`', 'rerun turn 0 (the rerun, below), on this cluster or on another connected cluster (Clusters, below)', 'Never report blocked for them, and never wait for a person to free or reserve GPUs.', 'A fault outside the commit, a cluster or platform setup error (a node or its record, the builder, the pod)', 'Other workloads\' claims and load are not such faults.', 'They never stop you and never go to a person: rerun as above.', 'waiting while every socket that could hold them has one', 'It charges its whole held socket to the budget, the idle GPUs included, so a 2-GPU launch on a 4-GPU socket charges about twice its own GPUs\' time (sonle5/nexus-compiler#720).']) expect(skill).toContain(text)
   expect(skill).not.toContain('A fault outside the commit (the cluster, the builder, the pod)')
   // sonle5/nexus-compiler#717: a restatement from a refusal proves the published launch's refusal in its own image in the same run; a golden step that failed before any GPU was booked is measured again.
   for (const text of ['it checks the published launch in that image first, in the same run, as a run without `--launch` does (sonle5/nexus-compiler#717)', '`error: the published launch is not refused in image …: rerun zero without --launch`', 'is not kept: the next turn 0 run measures again (sonle5/nexus-compiler#717)']) expect(skill).toContain(text)
@@ -442,7 +361,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
   expect(skill).toMatch(/compiler-bench final "\$@" >final\.log 2>&1 <\/dev\/null & echo \$! >pid; }' sh "\$ROOT" \\\n  --root "\$ROOT"\n```/)
   // #127 L21: turn 0 and final, each detached, record their pid in one file, and the watcher reports either one that died writing neither line (no pgrep in the pod).
-  expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(1)
+  // Turn 0 runs so from the agent's start and from its rerun (sonle5/nexus-compiler#757).
+  expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
   for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'If turn 0 itself is killed (out of memory, a pod restart), it writes neither', 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)', 'The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check', 'a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
   // The spend final records is the proxy's, read through the deployment right before final starts (sonle5/nexus-compiler#482).
@@ -453,7 +373,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   for (const rule of ['Each (setup image, launch command) pair has its own engines', 'a hot reload into the warm fast-tier engine of its pair', 'When the pair has none, the forward is a restart that boots it first', 'boots one engine, the launch at full depth', 'submits to the same pair take turns', 'how many pairs run at once', 'rather than restarting them (sonle5/nexus-compiler#595)']) expect(skill).toContain(rule)
   for (const removed of ['Keep one launch per digest', 'how many digests run at once', 'pays a cold boot and is scored only by the slow tier', 'a turn on another digest']) expect(skill).not.toContain(removed)
   // #127 L22: a turn's cost is its own; the session's spend, idle included, is read from cost.json, and the final comment's from S2.
-  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but turn 0\'s on the first cluster (`zero_failed`, `zero_golden`; see Clusters)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
+  for (const read of ["`cost` is this turn's own GPU time, not the session's", '`idle_gpu_hours` plus every kind\'s `gpu_hours` but the session\'s first turn 0\'s (`zero_failed`, `zero_golden`; see Clusters)', 'pod cat "$ROOT/session/cost.json"', '(its `S2.gpu_hours`)']) expect(skill).toContain(read)
   expect(skill).not.toContain('`cost` is what the session has spent')
   // #127 L17 (sonle5/nexus-compiler#603, #599 C): the change's own tests run through cb test, on CPU and with no --root; test/ is
   // the commit's only when its Containerfile copies it (#605); a test that cannot run there is reported as not run.
@@ -472,21 +392,13 @@ it('the README documents every issue-form heading prepare reads', () => {
   for (const [, heading] of prepare.matchAll(/c\("([^"]+)";/g)) expect(readme).toMatch(new RegExp(String.raw`^- \`### ${heading}\`( \(optional\))?: `, 'm'))
 })
 
-it('prepare fails clearly, before any worktree or pod command, when the budget is missing or not a positive number', { timeout: 30_000 }, () => {
-  for (const budget of ['_No response_', 'two', '02.5', '0', '0.0', '-1', '1e3']) {
-    const run = runPrepare(issue(budget))
-    expect(run.status).toBe(1)
-    expect(run.output).toContain('"GPU-hour budget" must be above 0')
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
-})
-
 it('prepare records the Token budget pair, or null for an empty one, and refuses a malformed one, before any worktree or pod command', { timeout: 60_000 }, () => {
   // sonle5/nexus-compiler#482: the model proxy meters input and output tokens apart, so the budget is one whole number for each.
   const run = runPrepare(issue('2.5', { 'Token budget': 'input 31337 / output 42' }))
   expect(run.status).toBe(0)
-  expect(JSON.parse(run.inputs).budget_tokens).toEqual({ input: 31337, output: 42 })
   expect(JSON.parse(run.marker).budget_tokens).toEqual({ input: 31337, output: 42 })
+  // Windows line ends and padding around the value are not lines of their own.
+  expect(JSON.parse(runPrepare(issue('2.5', { 'Token budget': '  input 1 / output 2  ' }).replace(/\n/g, '\r\n')).marker).budget_tokens).toEqual({ input: 1, output: 2 })
   // An empty Token budget means no limit (#482, ruling 6): the session is still metered, with a key that has none. So does an
   // issue with no Token budget field at all.
   const omitted = issue('2.5').replace('### Token budget\n\ninput 40000000 / output 2000000\n\n', '')
@@ -494,7 +406,6 @@ it('prepare records the Token budget pair, or null for an empty one, and refuses
   for (const body of [issue('2.5', { 'Token budget': '_No response_' }), issue('2.5', { 'Token budget': '' }), omitted]) {
     const open = runPrepare(body)
     expect(open.status).toBe(0)
-    expect(JSON.parse(open.inputs).budget_tokens).toBeNull()
     expect(JSON.parse(open.marker).budget_tokens).toBeNull()
   }
   for (const budget of ['input 40M / output 2M', 'input 0 / output 2', 'input 40 / output 02', 'output 2 / input 40', 'input 40',
@@ -507,41 +418,10 @@ it('prepare records the Token budget pair, or null for an empty one, and refuses
   expect(runPrepare(issue('2.5', { 'Token budget': 'input 1 / output 2\ninput 3 / output 4' })).output).toContain('"Token budget" has too many lines')
 })
 
-it('prepare runs on the issue\'s Cluster or the first connected cluster with its Hardware chip, and refuses any other', { timeout: 30_000 }, () => {
-  const hw = (chip: string, name?: string) => issue('2.5', { Hardware: chip, ...name ? { Cluster: name } : {} })
-  const ran = (run: ReturnType<typeof runPrepare>) => run.status === 0 ? JSON.parse(run.marker).cluster : run.output
-  const index = [cluster('down1', ['mi355x'], 'tunnel-down'), cluster('mem1', ['mi350x']), cluster('alpha', ['mi350x', 'mi355x']), cluster('ric1-rd', ['mi355x'], 'connected', 'sc')]
-  // Index order, skipping a cluster that is not connected.
-  expect(ran(runPrepare(hw('mi355x'), { clusters: index }))).toBe('alpha')
-  expect(ran(runPrepare(hw('mi350x'), { clusters: index }))).toBe('mem1')
-  const named = runPrepare(hw('mi355x', 'ric1-rd'), { clusters: index })
-  expect(ran(named)).toBe('ric1-rd')
-  expect(named.log).toMatch(/kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler/)
-  for (const [body, message] of [
-    [hw('mi355x', 'down1'), 'no connected "Cluster" down1 has the "Hardware" mi355x'],
-    [hw('mi355x', 'mem1'), 'no connected "Cluster" mem1 has the "Hardware" mi355x'],
-    [hw('mi300x'), 'no connected "Cluster" has the "Hardware" mi300x; connected: mem1 (mi350x), alpha (mi350x mi355x), ric1-rd (mi355x)'],
-    [hw('MI355X'), '"Hardware" must be a lowercase chip'],
-    [hw('mi355x', `x'").context="other" or ("`), '"Cluster" must be lowercase'],
-    [issue('2.5', { Hardware: '_No response_' }), '"Hardware" must be a lowercase chip'],
-  ] as const) {
-    const run = runPrepare(body, { clusters: index })
-    expect(run.status).toBe(1)
-    expect(run.output).toContain(message)
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
-})
-
-it('prepare refuses an index entry whose context or namespace is not a plain name, and writes the marker as JSON', { timeout: 30_000 }, () => {
-  for (const bad of [{ namespace: 'sc"} {"context":"other' }, { context: 'other ctx' }, { namespace: '' }]) {
-    const run = runPrepare(issue('2.5'), { clusters: [{ ...cluster('ric1-rd', ['mi355x']), ...bad }] })
-    expect(run.status).toBe(1)
-    expect(run.output).toContain('clusters.json: bad entry')
-    expect(run.log).not.toMatch(/^(git|kubectl) /m)
-  }
+it('prepare writes the marker as one line of JSON', { timeout: 30_000 }, () => {
   const run = runPrepare(issue('2.5'))
   expect(run.marker.trim().split('\n')).toHaveLength(1)
-  expect(JSON.parse(run.marker).context).toBe('ric1-rd/sc')
+  expect(JSON.parse(run.marker).root).toBe('/data/sc-run/supercompiler/tune-1')
 })
 
 /**
@@ -552,17 +432,19 @@ it('prepare refuses an index entry whose context or namespace is not a plain nam
  * bodies of the issue's comments so far, `spend` the Ticket meter's spend the deployment passes, and `snapshot` a spend file
  * the agent's spend command wrote before. The waiter outlives the
  * command, so `log`, `comment`, `waiter` and `spendAtFinal`, the spend file the final finish.sh started found, read what it
- * did so far, unless `wait` makes the command wait for it.
+ * did so far, unless `wait` makes the command wait for it. Without `recorded`, the marker is prepare's alone: the agent
+ * recorded no cluster, since it started no turn 0 (sonle5/nexus-compiler#757).
  */
 const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
 const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
-function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, comments = '', wait = false,
-  spend = undefined as string | undefined, snapshot = undefined as string | undefined } = {}) {
+function runFinish({ final = undefined as string | undefined, busy = 0, agentFails = false, down = 0, fails = false, marker = true, recorded = true, comments = '',
+  wait = false, spend = undefined as string | undefined, snapshot = undefined as string | undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
   if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
-    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc', chip: 'mi355x', engine_commit: null }))
+    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, ...recorded ? { cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc' } : {},
+    chip: 'mi355x', engine_commit: null }))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
   if (snapshot !== undefined) writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
@@ -622,13 +504,16 @@ it('finish writes the Ticket meter\'s spend where final reads it before the fina
   expect(earlier.spendAtFinal()).toBe(SO_FAR)
 })
 
-/** Runs spend.sh with a stub `kubectl` that logs its arguments and runs the pod's script, with its input, on a local session root. */
-function runSpend({ marker = true, snapshot = undefined as string | undefined } = {}) {
+/**
+ * Runs spend.sh with a stub `kubectl` that logs its arguments and runs the pod's script, with its input, on a local session root.
+ * Without `recorded`, the marker names no cluster: the agent started no turn 0 (sonle5/nexus-compiler#757).
+ */
+function runSpend({ marker = true, recorded = true, snapshot = undefined as string | undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-spend-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(pod)
   if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
-    context: 'ric1-rd/sc', namespace: 'sc' }))
+    ...recorded ? { context: 'ric1-rd/sc', namespace: 'sc' } : {} }))
   if (snapshot !== undefined) { mkdirSync(join(pod, 'session')); writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot) }
   writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\nshift 8; script=$3; shift 5\nsh -c "$script" sh "${pod}" "$@"\n`)
   chmodSync(join(bin, 'kubectl'), 0o755)
@@ -655,6 +540,150 @@ it('spend writes the spend the deployment read where final reads it, verbatim an
   expect(none.status).not.toBe(0)
   expect(none.output).toBe('spend: no .compiler-bench.json: prepare started no session\n')
   expect(none.log).toBe('')
+  // sonle5/nexus-compiler#757: prepare's marker names no cluster until the agent records the one it started turn 0 on.
+  const unstarted = runSpend({ recorded: false })
+  expect(unstarted.status).not.toBe(0)
+  expect(unstarted.output).toBe('spend: .compiler-bench.json names no cluster: no turn 0 was started\n')
+  expect(unstarted.log).toBe('')
+})
+
+/**
+ * The skill's turn 0 start (sonle5/nexus-compiler#757, #758), run exactly as the skill writes it, on cluster `name` of the index, with
+ * its inputs in the marker (`inputs`) and `FIRST` and `LOCK` set or left unset, as the skill says.
+ */
+function startTurn0(name: string, { first = false, lock = undefined as string | undefined } = {}): string {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('eval "$(jq -r --arg name "$NAME"')
+  expect(at).toBeGreaterThan(0)
+  return `NAME=${name}\n${first ? 'FIRST=1\n' : ''}${lock ? `LOCK=${lock}\n` : ''}${skill.slice(at, skill.indexOf('```', at))}`
+}
+
+/** The agent's inputs, distilled from the issue, written as `inputs` beside what prepare recorded in the Ticket's marker. */
+function distilled(ticket: string, inputs: object): void {
+  const marker = join(ticket, '.compiler-bench.json')
+  writeFileSync(marker, JSON.stringify({ ...JSON.parse(readFileSync(marker, 'utf8')), inputs }))
+}
+
+/**
+ * Runs `script` after the skill's preamble in a prepared Ticket directory, as the agent does, with stub `kubectl` and `setsid` that
+ * log their arguments; the pod runs its script, with its input, on a local session root, `pod`.
+ */
+function runAgent(ticket: string, pod: string, script: string, env: Record<string, string> = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-agent-'))
+  const bin = join(root, 'bin'), log = join(root, 'log')
+  mkdirSync(bin)
+  // The pod waits for what its script started, which a real pod runs on.
+  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\nshift 8; script=$3; shift 5\nsh -c "$script; wait" sh "${pod}" "$@"\n`)
+  writeFileSync(join(bin, 'setsid'), `#!/bin/sh\necho "setsid $*" >> "${log}"\n`)
+  for (const name of ['kubectl', 'setsid']) chmodSync(join(bin, name), 0o755)
+  // The cluster index the agent reads, at its default path under HOME.
+  mkdirSync(join(root, '.kube'))
+  writeFileSync(join(root, '.kube', 'clusters.json'), JSON.stringify([cluster('ric1-rd', ['mi350x', 'mi355x']), cluster('ric2-rd', ['mi350x'])]))
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('```sh\n') + 6
+  const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
+  try {
+    return { status: 0, output: execFileSync('sh', ['-c', `${skill.slice(at, skill.indexOf('```', at))}\n${script}`], { encoding: 'utf8', stdio: 'pipe',
+      env: { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, ...env } }), log: read() }
+  } catch (error) {
+    const failed = error as { status: number; stderr: string }
+    return { status: failed.status, output: failed.stderr, log: read() }
+  }
+}
+
+it('the skill\'s turn 0 start writes the agent\'s inputs, starts zero detached once with its flags, and records the cluster', { timeout: 30_000 }, () => {
+  // sonle5/nexus-compiler#758: what prepare's pod script did, run by the agent with the inputs it distilled, on the cluster it starts.
+  const run = runPrepare(issue('2.5'))
+  const inputs = { schema: 'nexus-compiler/session-inputs/v2', issue: JSON.parse(run.marker).issue, launch: LAUNCH, traffic: { url: TRACES, sha256: TRACES_SHA },
+    hardware: 'mi355x', gpus: 4, budget_gpu_hours: 2.5, budget_tokens: { input: 40_000_000, output: 2_000_000 }, engine_commit: START_COMMIT,
+    points: [{ concurrency: 32, main: true }] }
+  distilled(run.ticket, inputs)
+  const marker = JSON.parse(readFileSync(join(run.ticket, '.compiler-bench.json'), 'utf8'))
+  const lock = '/data/sc-run/locks/dsv41flash/lock.json', pod = mkdtempSync(join(tmpdir(), 'supercompiler-pod-'))
+  const started = runAgent(run.ticket, pod, startTurn0('ric1-rd', { first: true, lock }))
+  expect(started.status).toBe(0)
+  expect(started.log).toMatch(/^kubectl exec -i --context ric1-rd -n supercompiler nexus-compiler -- sh -c /m)
+  expect(started.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root /data/sc-run/supercompiler/tune-1 --inputs '
+    + `/data/sc-run/supercompiler/tune-1/inputs.json --budget-gpu-hours 2.5 --commit ${START_COMMIT} --first --lock ${lock}\n`)
+  // The inputs as the agent wrote them, the bytes `jq -c` gives, as prepare's pod script wrote its own before #758.
+  expect(readFileSync(join(pod, 'inputs.json'), 'utf8')).toBe(`${JSON.stringify(inputs)}\n`)
+  // #127 L21: turn 0's pid, for the watcher's check that it still runs.
+  expect(readFileSync(join(pod, 'pid'), 'utf8')).toMatch(/^\d+\n$/)
+  expect(JSON.parse(readFileSync(join(run.ticket, '.compiler-bench.json'), 'utf8'))).toEqual({ ...marker, cluster: 'ric1-rd', context: 'ric1-rd', namespace: 'supercompiler' })
+  // A root where turn 0 started is left as it is: no second turn 0 there, and the cluster is recorded once.
+  const again = runAgent(run.ticket, pod, startTurn0('ric1-rd'))
+  expect(again.status).toBe(1)
+  expect(again.output).toContain(`${pod}: turn 0 started`)
+  expect(again.log).not.toMatch(/^setsid /m)
+  // Without --first, zero counts this turn 0 against the budget (sonle5/nexus-compiler#758). As written, the block runs with FIRST
+  // and LOCK unset, under `set -u` too, and passes neither flag.
+  const other = mkdtempSync(join(tmpdir(), 'supercompiler-pod-'))
+  const counted = runAgent(run.ticket, other, `set -u\n${startTurn0('ric2-rd')}`)
+  expect(counted.status).toBe(0)
+  expect(counted.log).toMatch(/^kubectl exec -i --context ric2-rd -n supercompiler nexus-compiler -- sh -c /m)
+  expect(counted.log).toContain('setsid nohup python3 -m nexus_compiler compiler-bench zero --root /data/sc-run/supercompiler/tune-1 --inputs '
+    + `/data/sc-run/supercompiler/tune-1/inputs.json --budget-gpu-hours 2.5 --commit ${START_COMMIT}\n`)
+})
+
+// sonle5/nexus-compiler#757's replay: sonle5/sglang#51's body as posted at 2026-12-17T06:18:52Z (`gh issue view 51 -R sonle5/sglang
+// --json body`), its Cluster ric2-rd, and the same body with the Cluster empty. develop's prepare started #51's turn 0 itself, on
+// ric2-rd, and with the field empty it would have taken the first connected index entry with mi350x; here prepare picks neither.
+const S51 = readFileSync(join(import.meta.dirname, 'fixtures/supercompiler/sglang-51-issue.md'), 'utf8')
+// The same content restated as free text under the same headings (sonle5/nexus-compiler#758).
+const S51_FREE = readFileSync(join(import.meta.dirname, 'fixtures/supercompiler/sglang-51-free-text.md'), 'utf8')
+it('replays sonle5/sglang#51 as posted, as free text and with its Cluster empty: prepare records the issue alone, and zero gets the agent\'s inputs where it starts', { timeout: 90_000 }, () => {
+  expect(sha256(S51)).toBe('4482b42fc0e7509164a170e42393ddcaabe858b078a6b96c426a6fe98875997a')
+  const empty = S51.replace('### Cluster\n\nric2-rd\n', '### Cluster\n\n_No response_\n')
+  expect(empty).not.toBe(S51)
+  const root = '/data/sc-run/supercompiler/compiler-run-after-48-1bbdf0cfa1f3', engine = '099e58b9447744779be7f786ee052654c3259399'
+  // The inputs the agent distills from each text: #51's values, with v2's points in place of v1's concurrency (sonle5/nexus-compiler#751).
+  const inputs = (body: string) => ({ schema: 'nexus-compiler/session-inputs/v2', issue: { repository: 'sonle5/sglang', number: 51, body_sha256: sha256(body) },
+    launch: /### Launch command\n\n(.*)\n/.exec(S51)![1], traffic: { url: /url: (\S+)/.exec(S51)![1], sha256: /sha256: ([0-9a-f]{64})/.exec(S51)![1] },
+    hardware: 'mi350x', gpus: 8, budget_gpu_hours: 160, budget_tokens: null, engine_commit: engine, points: [{ concurrency: 64, main: true }] })
+  // As posted and as free text, #51 names ric2-rd; with the field empty the agent chose, here ric1-rd.
+  for (const [body, chosen] of [[S51, 'ric2-rd'], [S51_FREE, 'ric2-rd'], [empty, 'ric1-rd']] as const) {
+    const run = runPrepare(body, { env: { DSH_SUPERAGENT_GITHUB_NUMBER: '51', DSH_SUPERAGENT_NAME: 'compiler-run-after-48-1bbdf0cfa1f3' } })
+    expect(run.status).toBe(0)
+    expect(run.log).not.toMatch(/^(kubectl|setsid) /m)
+    expect(JSON.parse(run.marker)).toEqual({ root, issue: { repository: 'sonle5/sglang', number: 51, body_sha256: sha256(body) }, budget_tokens: null })
+    distilled(run.ticket, inputs(body))
+    const pod = mkdtempSync(join(tmpdir(), 'supercompiler-pod-'))
+    const started = runAgent(run.ticket, pod, startTurn0(chosen, { first: true }))
+    expect(started.status).toBe(0)
+    expect(started.log).toMatch(new RegExp(`^kubectl exec -i --context ${chosen} -n supercompiler nexus-compiler -- sh -c `, 'm'))
+    expect(started.log).toContain(`setsid nohup python3 -m nexus_compiler compiler-bench zero --root ${root} --inputs ${root}/inputs.json --budget-gpu-hours 160 --commit ${engine} --first\n`)
+    expect(readFileSync(join(pod, 'inputs.json'), 'utf8')).toBe(`${JSON.stringify(inputs(body))}\n`)
+    expect(JSON.parse(readFileSync(join(run.ticket, '.compiler-bench.json'), 'utf8'))).toMatchObject({ cluster: chosen, context: chosen, namespace: 'supercompiler' })
+    // The deployment's spend command then acts on the cluster the agent recorded.
+    const spent = runAgent(run.ticket, pod, spend, { DSH_SUPERAGENT_TOKEN_SPEND: TICKET_END })
+    expect(spent.log).toBe(`kubectl exec -i --context ${chosen} -n supercompiler nexus-compiler -- sh -c mkdir -p "$1/session" && cat >"$1/session/token_spend.json" sh ${root}\n`)
+    expect(readFileSync(join(pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
+  }
+})
+
+it('the skill states the issue as the agent\'s context, the inputs it passes and where they are recorded, and turn 0\'s start and cost, as facts', () => {
+  // sonle5/nexus-compiler#758: the fixed parts derive no value from the issue; the agent distills the inputs and starts turn 0.
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  for (const fact of ['the prepare command read nothing else from the issue, picked no cluster and started no turn 0',
+    'The issue is the session\'s initial context: free text under headings, and the comments people add are more context',
+    '## The inputs', 'schema `nexus-compiler/session-inputs/v2`, and records it as passed in `$ROOT/session/inputs.json` (feature `inputs_v2`)',
+    'You pass each field; the fixed parts derive none of them from the issue',
+    '`budget_tokens`: `.compiler-bench.json`\'s. It is the limit of the Ticket\'s meter key, which the deployment read from the issue\'s Token budget part before your first model call',
+    '`engine_commit`: the fork commit turn 0 builds, 40 hex, which `--commit` repeats',
+    '`points`: the concurrencies the session measures at', 'the first is the primary and is main (sonle5/nexus-compiler#751)',
+    'A field that is missing, or not of its kind, is refused, naming it',
+    'named as the compiler and the cluster index\'s `chips` name it, such as `mi350x`; a name the compiler does not know is refused, listing the names it knows',
+    'cb published --root "$ROOT" --launch \'<argv>\' --hardware <chip>` reads on CPU, booking nothing',
+    'Turn 0 is yours to start: on the cluster the issue names, or, when it names none, on the connected cluster you choose (Clusters, below)',
+    'It starts nothing where `zero.log` exists: turn 0 started there, and the rerun below recovers it',
+    '`--first` marks the session\'s first turn 0, which is outside the budget; without it, the turn 0 counts against the budget (Clusters, below)',
+    'The root records which at its first run, and a rerun keeps that record, whatever it passes; turn 0\'s record repeats it in `budget.json` and `turn0.json` (`first`, beside `counted`)',
+    'The Token budget is the one part of the issue the fixed parts read, since the meter needs it before your first model call',
+    'It is required: the fixed parts take no default, so a branch the issue names, such as the fork\'s main, stands for the commit at its head when you read it',
+    'the deployment\'s spend and finish commands act on the cluster it names, and on none while it names none',
+    'a cluster the issue names is where it starts the session; with none, the cluster turn 0 runs on, and each later turn\'s, is yours, from each cluster\'s state below, which can change while the session runs',
+    'a cluster is reachable only while its `state` is `connected`, and serves the session only when its `chips` list the inputs\' `hardware`',
+    'unless its root records it as the session\'s first (`--first`, Turn 0 above; feature `first_turn0`); one with a lock carried from another cluster counts either way']) expect(skill).toContain(fact)
+  for (const removed of ['the cluster prepare picked', 'the prepare command wrote it and started turn 0', 'first connected', 'issue_cluster',
+    'as the prepare command checked them', 'start_commit` of `.compiler-bench.json`', 'is a first cluster\'s turn 0']) expect(skill).not.toContain(removed)
 })
 
 it('finish runs final and posts its record when the Ticket ended with none, from a waiter that outlives the command', { timeout: 30_000 }, async () => {
@@ -746,6 +775,12 @@ it('finish does nothing when a comment names the record final wrote, or when pre
   expect(none.status).toBe(0)
   expect(none.output).toContain('finish: no .compiler-bench.json: prepare started no session')
   expect(none.log()).toBe('')
+  // sonle5/nexus-compiler#757: no cluster recorded, no turn 0 was started, so there is no pod to look in.
+  const unstarted = runFinish({ recorded: false })
+  expect(unstarted.status).toBe(0)
+  expect(unstarted.output).toBe('finish: .compiler-bench.json names no cluster: no turn 0 was started\n')
+  expect(unstarted.log()).toBe('')
+  expect(unstarted.waiter()).toBe('')
 })
 
 it('the skill states --profile as facts: no verdict touched, no candidate blamed, every sampling field and why one reads null, and names no kernel language', () => {
