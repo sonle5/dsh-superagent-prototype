@@ -815,6 +815,20 @@ it('the skill states the decode window\'s counted rates as facts: whole-GPU tota
   expect(rates).not.toMatch(/GRBM|FETCH_SIZE|WRITE_SIZE|MFMA|MOPS|kc_count|amd-smi|rocprof/i)
 })
 
+// sonle5/nexus-compiler#751, #758 (the user's rulings of 2026-12-17): turn 0 and the final measure the session's launch at the points
+// the agent passes, the main ones the final's verdict reads, InferenceX's published points facts that add none; the per-batch-size
+// breakdown and the --batch-sizes lever are context no verdict reads.
+it('the skill states the session\'s points, the verdict over them, the breakdown and the batch-size lever as facts (nexus-compiler#751)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  for (const fact of ["Turn 0 measures the session's launch at each point the inputs' `points` name", 'the first is the primary',
+    "not InferenceX's published configuration at that point", '`baseline.points.published`', 'They add no point to what turn 0 measures',
+    "A reproduction reused from another session's lock still measures the other points in this session",
+    '`S6.score.curve` is `gain` only when every main point\'s verdict is `gain`', 'unless `final --main N[,M]` names others',
+    '`--batch-sizes N[,M…]` on a forward\'s submit', "the stock's job over every size right before yours",
+    'No verdict, promotion or banking reads them', 'its `batch_sizes` gives `skipped` and why', '`window.by_rows`', '`window.nulls_by_rows`',
+    'No verdict reads them']) expect(skill).toContain(fact)
+})
+
 it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // tools of either vendor's profiling stack, their envs, AMD's counters and register names: the vendor file's, never the agent's
