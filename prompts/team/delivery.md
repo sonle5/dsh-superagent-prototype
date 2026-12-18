@@ -26,6 +26,8 @@ Withdraw auto-merge with `<merge CLI> pr merge <number> --disable-auto --repo $D
 When you are a requested reviewer of someone else's PR, review its head after its checks finish: `gh pr review --request-changes` while a finding of yours is open, and approve with `gh pr review <number> --approve` once none is and the checks pass; an earlier review of yours, in any state, never stops you.
 A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts; your latest approval or change request counts.
 Post another review on the same head only to change its state, else edit its body.
+A review the agent account was asked to make on a PR it did not open is a requested review; no rule makes its approval unusable.
+Hold back a review only for a reason the PR, its timeline or these rules show, and report the request or refusal you met (issue #119).
 As a reviewer, report each finding in that review and never push to the PR you review; its author makes the change.
 Review captures go in `gh pr comment <number> --attach <file>`, linked from the review's first paragraph, never as `raw.githubusercontent.com` links; if the upload fails, say no visual evidence could be attached.
 Open no PR for your findings, and do not push to the PR even when a person asks you to make the change: request changes that describe it instead.
