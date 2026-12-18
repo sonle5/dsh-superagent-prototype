@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
@@ -1059,6 +1059,196 @@ it('drops a status probe whose cluster was removed or reconnected while it ran',
     // A renew that ran meanwhile keeps its token and times; the probe's older token does not replace them.
     renewed: ['connected', '2026-12-07T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-07T12:00:00Z', 'renewed-agent-token', 2],
   })
+})
+
+/** What the list reads of the tunnel unit at one moment: `systemctl show`, the unit's journal, and its port's listener;
+ * `recorded` is the state the last check wrote, connected unless given. */
+interface TunnelAnswer {
+  show: Record<string, string | number>; journal: Record<string, unknown>[]; listening: boolean; recorded?: string
+}
+/** A line the tunnel's ssh wrote, as journald's JSON gives it: journald keeps each line without its trailing whitespace,
+ * so ssh's carriage return is gone and MESSAGE is text. */
+const sshLine = (pid: number, text: string) => ({ _PID: String(pid), MESSAGE: text })
+const tunnelUnit = 'dsh-superagent-person-alice-cluster-a.service'
+const tunnelCommands = {
+  show: ['systemctl', 'show', tunnelUnit, '--property=ActiveState,SubState,NRestarts,ExecMainPID'],
+  journal: ['journalctl', `_SYSTEMD_UNIT=${tunnelUnit}`, '-n', '40', '-o', 'json', '--output-fields=MESSAGE,_PID', '-q', '--no-pager'],
+}
+
+/** Lists the person's cluster `a` once per answer; a call toward the cluster fails the run. Each result is the listed
+ * entry, the commands run, and whether cluster.json is as it was. */
+function listTunnel(answers: TunnelAnswer[]) {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['cluster_status'].__globals__`,
+    'base = Path(tempfile.mkdtemp())',
+    "directory = base / 'clusters' / 'alice' / 'a'",
+    'directory.mkdir(parents=True)',
+    "settings = {'name': 'a', 'namespace': 'supercompiler', 'port': 8400, 'caData': 'Q0E=', 'tlsServerName': '10.0.0.10',",
+    "            'expiresAt': '2026-12-18T12:00:00Z'}",
+    'def contact(*args, **kwargs):',
+    "    raise AssertionError('the list contacted the cluster')",
+    "module['cluster_call'] = module['wait_for_port'] = module['discover_cluster_ca'] = contact",
+    `answers = json.loads(${JSON.stringify(JSON.stringify(answers))})`,
+    "request = {'operation': 'cluster', 'action': 'status', 'login': 'alice', 'gatewayUser': 'gateway',",
+    "           'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': str(base)}",
+    'results = []',
+    'for answer in answers:',
+    "    recorded = json.dumps({**settings, 'state': answer.get('recorded', 'connected')})",
+    "    (directory / 'cluster.json').write_text(recorded)",
+    '    commands = []',
+    '    def run(command, **kwargs):',
+    '        commands.append(command)',
+    "        show = ''.join(f'{key}={value}\\n' for key, value in answer['show'].items())",
+    "        journal = ''.join(json.dumps(row) + '\\n' for row in answer['journal'])",
+    "        return types.SimpleNamespace(stdout=show if command[0] == 'systemctl' else journal, returncode=0)",
+    "    module['subprocess'] = types.SimpleNamespace(run=run)",
+    "    module['port_is_listening'] = lambda port: port == 8400 and answer['listening']",
+    "    listed = module['cluster_status'](request, False)['clusters']",
+    "    results.append({'listed': listed, 'commands': commands,",
+    "                    'unchanged': (directory / 'cluster.json').read_text() == recorded})",
+    'sys.stdout.write(json.dumps(results))',
+  ].join('\n')], { encoding: 'utf8' })
+  return JSON.parse(output) as { listed: Record<string, unknown>[]; commands: string[][]; unchanged: boolean }[]
+}
+
+it('lists a tunnel unit that keeps failing as tunnel-down, with its restarts and last error, without contacting the cluster', () => {
+  const failed = [sshLine(4101, 'Timeout, server 192.0.2.10 not responding.'),
+    sshLine(4102, 'ssh: connect to host 192.0.2.10 port 22: Connection timed out'),
+    sshLine(4103, 'ssh: connect to host 192.0.2.10 port 22: No route to host')]
+  const [restarting, connecting, up] = listTunnel([
+    { show: { ActiveState: 'activating', SubState: 'auto-restart', NRestarts: 12, ExecMainPID: 4103 }, journal: failed, listening: false },
+    // systemd reports the unit active while its next ssh is still connecting: no listener yet, so still down.
+    { show: { ActiveState: 'active', SubState: 'running', NRestarts: 13, ExecMainPID: 4104 }, journal: failed, listening: false },
+    { show: { ActiveState: 'active', SubState: 'running', NRestarts: 13, ExecMainPID: 4104 }, journal: failed, listening: true },
+  ])
+  const entry = { name: 'a', context: 'a', namespace: 'supercompiler', chips: [], expiresAt: '2026-12-18T12:00:00Z' }
+  expect(restarting!.listed).toEqual([{ ...entry, state: 'tunnel-down', tunnel: { systemd: 'activating (auto-restart)',
+    restarts: 12, lastError: 'ssh: connect to host 192.0.2.10 port 22: No route to host' } }])
+  expect(connecting!.listed).toEqual([{ ...entry, state: 'tunnel-down', tunnel: { systemd: 'active (running)',
+    restarts: 13, lastError: 'ssh: connect to host 192.0.2.10 port 22: No route to host' } }])
+  // Up again: the state the last check recorded stands, and the journal is not read.
+  expect(up!.listed).toEqual([{ ...entry, state: 'connected', tunnel: { systemd: 'active (running)', restarts: 13, lastError: null } }])
+  expect(restarting!.commands).toEqual([tunnelCommands.show, tunnelCommands.journal])
+  expect(up!.commands).toEqual([tunnelCommands.show])
+  // The list records nothing.
+  expect([restarting, connecting, up].every(result => result!.unchanged)).toBe(true)
+})
+
+/** OpenSSH 9.6's warning when the far end presents a host key other than the confirmed one, as one run of the tunnel's
+ * ssh writes it: ric1-rd's on 2026-12-18, for the person alice's cluster `a`. */
+const hostKeyWarning = (pid: number, fingerprint: string) => [
+  ...['@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @',
+    '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', 'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!',
+    'Someone could be eavesdropping on you right now (man-in-the-middle attack)!',
+    'It is also possible that a host key has just been changed.',
+    'The fingerprint for the ED25519 key sent by the remote host is', `${fingerprint}.`,
+    'Please contact your system administrator.',
+    'Add correct host key in /var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts to get rid of this message.',
+    'Offending ED25519 key in /var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts:1', '  remove with:',
+    "  ssh-keygen -f '/var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts' -R '192.0.2.10'",
+    'Host key for 192.0.2.10 has changed and you have requested strict checking.',
+    'Host key verification failed.'].map(text => sshLine(pid, text)),
+]
+
+it('lists a changed host key only from the unit\'s runs since it was last started by hand, and an unknown key as tunnel-down', () => {
+  const fingerprint = `SHA256:${'K'.repeat(43)}`
+  const warned = hostKeyWarning(4200, fingerprint)
+  const [first, confirmed, unknown] = listTunnel([
+    // The first run after a start by hand already meets the changed key.
+    { show: { ActiveState: 'activating', SubState: 'auto-restart', NRestarts: 0, ExecMainPID: 4200 }, journal: warned, listening: false },
+    // A connect confirmed the new key and restarted the unit: its ssh has written nothing yet, and the warning predates it.
+    { show: { ActiveState: 'active', SubState: 'running', NRestarts: 0, ExecMainPID: 4300 }, journal: warned, listening: false },
+    // A key that known_hosts lacks fails verification too, but nothing says it changed.
+    { show: { ActiveState: 'activating', SubState: 'auto-restart', NRestarts: 4, ExecMainPID: 4305 }, journal: [...warned,
+      sshLine(4305, 'No ED25519 host key is known for 192.0.2.10 and you have requested strict checking.'),
+      sshLine(4305, 'Host key verification failed.')], listening: false },
+  ])
+  expect(first!.listed[0]).toMatchObject({ state: 'host-key-changed', hostKeyFingerprint: fingerprint,
+    tunnel: { systemd: 'activating (auto-restart)', restarts: 0, lastError: 'Host key verification failed.' } })
+  expect(confirmed!.listed[0]).toMatchObject({ state: 'tunnel-down', tunnel: { restarts: 0, lastError: null } })
+  expect(unknown!.listed[0]).toMatchObject({ state: 'tunnel-down', tunnel: { restarts: 4, lastError: 'Host key verification failed.' } })
+  expect([confirmed, unknown].map(result => 'hostKeyFingerprint' in result!.listed[0]!)).toEqual([false, false])
+})
+
+it('reads the unit\'s journal lines as text, or from bytes for a message that is not printable', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, types',
+    `module = runpy.run_path(${JSON.stringify(script)})['unit_journal'].__globals__`,
+    // A far end's disconnect text with a bell, which ssh passes through and journald gives as bytes.
+    "rows = [{'_PID': '4101', 'MESSAGE': '  remove with:'},",
+    "        {'_PID': '4102', 'MESSAGE': list('Received disconnect from 192.0.2.10 port 22:2: \\x07bye'.encode())}]",
+    "run = lambda command, **kwargs: types.SimpleNamespace(stdout=''.join(json.dumps(row) + '\\n' for row in rows), returncode=0)",
+    "module['subprocess'] = types.SimpleNamespace(run=run)",
+    "sys.stdout.write(json.dumps(module['unit_journal']('a.service')))",
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual([['4101', 'remove with:'], ['4102', 'Received disconnect from 192.0.2.10 port 22:2: \u0007bye']])
+})
+
+it('reads the tunnel port\'s listener from the kernel\'s table, so nothing connects to it', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, types',
+    `module = runpy.run_path(${JSON.stringify(script)})['port_is_listening'].__globals__`,
+    'table = "\\n".join([',
+    "    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',",
+    "    '   0: 0100007F:20D0 00000000:0000 0A 00000000:00000000 00:00000000 00000000   999        0 30412 1 0 100 0 0 10 0',",
+    "    '   1: 0100007F:20D1 0100007F:9C40 01 00000000:00000000 00:00000000 00000000   999        0 30413 1 0 20 4 30 10 -1',",
+    '])',
+    "module['Path'] = lambda path: types.SimpleNamespace(read_text=lambda: table if path == '/proc/net/tcp' else None)",
+    "sys.stdout.write(json.dumps([module['port_is_listening'](port) for port in (8400, 8401, 8402)]))",
+  ].join('\n')], { encoding: 'utf8' })
+  // 8400 listens; 8401 is only a connection's local end; nothing holds 8402.
+  expect(JSON.parse(output)).toEqual([true, false, false])
+})
+
+/** A row of a unit's journal as `journalctl -o json` prints it. */
+interface JournalRow { __REALTIME_TIMESTAMP: string; SYSLOG_IDENTIFIER: string; _PID: string; N_RESTARTS?: string; MESSAGE: string }
+/** ric1-rd's tunnel unit on 2026-12-18 between 07:00 and 07:18Z, in four windows; see the fixture's PROVENANCE.md. */
+const ric1rd = readFileSync(join(import.meta.dirname, 'fixtures', 'ric1-rd-tunnel-2026-12-18', 'journal.jsonl'), 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line) as JournalRow)
+
+/** What the list read of ric1-rd's tunnel at `time` (UTC), rebuilt from systemd's own rows. The unit is active (running)
+ * from a "Started" row until its run exits, and the run in progress is the one whose lines come next. Before systemd's
+ * first row, the run that was up before the window still listens. The 07:08:49Z renew recorded tunnel-down. */
+function ric1rdAt(time: string): TunnelAnswer {
+  const at = Date.parse(`2026-12-18T${time}Z`) * 1000, when = (row: JournalRow) => Number(row.__REALTIME_TIMESTAMP)
+  const systemd = ric1rd.filter(row => row.SYSLOG_IDENTIFIER === 'systemd' && when(row) <= at)
+  const ssh = ric1rd.filter(row => row.SYSLOG_IDENTIFIER === 'ssh')
+  const ended = ssh.filter(row => when(row) <= at), next = ssh.find(row => when(row) > at)
+  const running = systemd.length === 0 || systemd.at(-1)!.MESSAGE.startsWith('Started ')
+  return {
+    show: { ActiveState: running ? 'active' : 'activating', SubState: running ? 'running' : 'auto-restart',
+      NRestarts: systemd.filter(row => row.N_RESTARTS).at(-1)?.N_RESTARTS ?? 0, ExecMainPID: (running ? next : ended.at(-1))!._PID },
+    journal: ended.slice(-40).map(row => ({ _PID: row._PID, MESSAGE: row.MESSAGE })),
+    listening: systemd.length === 0,
+    recorded: at < Date.parse('2026-12-18T07:08:49Z') * 1000 ? 'connected' : 'tunnel-down',
+  }
+}
+
+it('replays ric1-rd\'s tunnel journal of 2026-12-18: tunnel-down from the drop, then host-key-changed with the presented key', () => {
+  const moments = ['07:00:20', '07:00:25', '07:01:00', '07:01:36', '07:08:49', '07:14:00', '07:15:10', '07:17:59']
+  const listed = listTunnel(moments.map(ric1rdAt)).map(result => result.listed[0] as {
+    state: string; tunnel?: { systemd: string; restarts: number; lastError: string | null }; hostKeyFingerprint?: string })
+  const fingerprint = 'SHA256:KiERivyeMJOAseyE4ftNMlnzmcetU+mpZDrVGNDtVEA'
+  const timeout = 'Timeout, server 192.0.2.10 not responding.', refused = 'Host key verification failed.'
+  expect(listed.map(({ state, tunnel, hostKeyFingerprint }) => [state, tunnel?.systemd, tunnel?.restarts, tunnel?.lastError, hostKeyFingerprint]))
+    .toEqual([
+      // The tunnel opened before the window still listens, so the recorded state stands.
+      ['connected', 'active (running)', 0, null, undefined],
+      // ServerAlive ended it at 07:00:22Z.
+      ['tunnel-down', 'activating (auto-restart)', 0, timeout, undefined],
+      // systemd shows the next run active for the 68 s it spends connecting to the rebuilt node; nothing listens.
+      ['tunnel-down', 'active (running)', 1, timeout, undefined],
+      // From the first run that reached the rebuilt node, at 07:01:35Z.
+      ['host-key-changed', 'activating (auto-restart)', 1, refused, fingerprint],
+      // At the renew, which recorded tunnel-down.
+      ['host-key-changed', 'activating (auto-restart)', 81, refused, fingerprint],
+      // While a run spends 136 s connecting through the node's reboot, the warning of the run before stands.
+      ['host-key-changed', 'active (running)', 127, refused, fingerprint],
+      ['tunnel-down', 'activating (auto-restart)', 127, 'ssh: connect to host 192.0.2.10 port 22: Connection timed out', undefined],
+      ['host-key-changed', 'activating (auto-restart)', 158, refused, fingerprint],
+    ])
 })
 
 it('defaults the TLS server name to the API host', () => {

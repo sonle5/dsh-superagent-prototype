@@ -120,7 +120,7 @@ const GatewayCredentials = z.object({
   agentLogin: z.string().min(1),
 })
 const GatewayAgentPending = z.object({ status: z.string().min(1) })
-const ClusterState = z.enum(['connected', 'tunnel-down', 'auth-failed', 'minter-expired'])
+const ClusterState = z.enum(['connected', 'tunnel-down', 'host-key-changed', 'auth-failed', 'minter-expired'])
 const GatewayCluster = z.object({
   name: z.string().min(1),
   context: z.string(),
@@ -128,6 +128,8 @@ const GatewayCluster = z.object({
   chips: z.array(z.string()),
   state: ClusterState,
   expiresAt: z.string().nullable(),
+  tunnel: z.object({ systemd: z.string(), restarts: z.number().int().nonnegative(), lastError: z.string().nullable() }).optional(),
+  hostKeyFingerprint: z.string().optional(),
 })
 const GatewayClusterList = z.object({ clusters: z.array(GatewayCluster) })
 const GatewayClusterConnected = z.object({
