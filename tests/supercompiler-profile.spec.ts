@@ -606,6 +606,19 @@ it('the wake check reads #51\'s night as one line a moment, which each event cha
   expect(runWake(JSON.stringify(moved)).output).toBe(runWake(JSON.stringify(first)).output)
 })
 
+it('a paused final changes the wake check\'s line, so its next read wakes the agent, and an answer does not (sonle5/nexus-compiler#787)', { timeout: 30_000 }, () => {
+  const ended = JSON.parse(night(MOMENTS[3]!)) as Record<string, unknown>
+  const runs = [{ id: 'full-0', answer: null as string | null, total_tok_s_per_gpu: 1.5, itl_p90_ms: 2.25, minutes: {} }]
+  const pause = { status: 'open', opened: 1797591958.5, until: 1797592438.5, booking_holds_until: 1797606074, redo_seconds: 4140, runs }
+  const line = (status: object) => runWake(JSON.stringify(status)).output.trimEnd()
+  const paused = line({ ...ended, final_pause: pause })
+  expect(paused).not.toBe(line(ended))
+  expect((JSON.parse(paused.slice('compiler-bench status: '.length)) as { final_pause: object }).final_pause).toEqual(
+    { status: 'open', opened: 1797591958.5, until: 1797592438.5 })
+  expect(line({ ...ended, final_pause: { ...pause, runs: [{ ...runs[0]!, answer: 'keep' }] } })).toBe(paused)
+  expect(line({ ...ended, final_pause: { ...pause, status: 'closed' } })).not.toBe(paused)
+})
+
 it('the wake check fails, so it wakes no one, when the pod does not answer, and reads one line before turn 0 (#224)', { timeout: 30_000 }, () => {
   const down = runWake(undefined)
   expect([down.status === 0, down.output]).toEqual([false, 'Unable to connect to the server\n'])
@@ -760,7 +773,8 @@ it('finish runs final and posts its record when the Ticket ended with none, from
   const log = run.log()
   expect(log).toMatch(/^kubectl exec -i --context ric1-rd\/sc -n sc nexus-compiler -- sh -c /m)
   // Final runs detached in the pod as the agent runs it, with its pid where a watcher looks.
-  expect(log).toContain(`setsid nohup python3 -m nexus_compiler compiler-bench final --root ${run.pod} --ended the Ticket ended with no final record; the deployment's finish command ran final (sonle5/nexus-compiler#482)`)
+  // No agent can answer a pause once the Ticket ended, so the final finish.sh runs takes --no-pause (sonle5/nexus-compiler#787).
+  expect(log).toContain(`setsid nohup python3 -m nexus_compiler compiler-bench final --root ${run.pod} --no-pause --ended the Ticket ended with no final record; the deployment's finish command ran final (sonle5/nexus-compiler#482)`)
   expect(readFileSync(join(run.pod, 'pid'), 'utf8')).toMatch(/^\d+\n$/)
   expect(log).toContain('gh issue comment 7 -R sonle5/sglang --body-file -')
   expect(run.comment()).toContain('`/data/sc-run/supercompiler/tune-1/session/final.json`, posted by the deployment\'s finish command')
@@ -775,6 +789,8 @@ it('finish waits for the agent\'s running final and posts its record, starting n
   expect(run.log()).not.toMatch(/^setsid /m)
   // The first look is the command's own; the waiter waits a minute after each of the two more that see final running.
   expect(run.log().match(/^sleep 60$/gm)).toHaveLength(2)
+  // A look that sees it running first ends its pause, if one is open, with the verdict as it stands (sonle5/nexus-compiler#787).
+  expect(run.log()).toContain('/cmdline"; then\npython3 -m nexus_compiler compiler-bench final-answer --root . --end >/dev/null 2>&1; echo running; else')
 })
 
 it('finish runs final once the agent\'s running final ended with no record, and posts that record', { timeout: 30_000 }, async () => {
