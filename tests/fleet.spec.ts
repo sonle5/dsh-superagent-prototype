@@ -229,6 +229,10 @@ it('merges gateway deployments with the local fleet and routes native traffic th
   writeFileSync(join(state, 'gateway.json'), JSON.stringify({
     version: 1, url: gatewayUrl, token: 'gateway-session',
   }), { mode: 0o600 })
+  // A cluster whose tunnel unit refuses a changed host key, as the gateway's list gives it.
+  const refusedCluster = { name: 'ric1-rd', context: 'ric1-rd', namespace: 'supercompiler', chips: ['mi350x'],
+    state: 'host-key-changed', expiresAt: '2026-12-18T12:00:00Z', hostKeyFingerprint: `SHA256:${'K'.repeat(43)}`,
+    tunnel: { systemd: 'activating (auto-restart)', restarts: 170, lastError: 'Host key verification failed.' } }
   const gateway = createServer((request, response) => {
     if (request.url === '/gateway/api/deployment/sglang/lifecycle'
       && request.method === 'POST'
@@ -254,6 +258,11 @@ it('merges gateway deployments with the local fleet and routes native traffic th
       && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
       response.writeHead(200, { 'content-type': 'application/json' })
         .end(JSON.stringify({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' }))
+      return
+    }
+    if (request.url === '/gateway/api/deployment/sglang/clusters'
+      && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ clusters: [refusedCluster] }))
       return
     }
     if (request.url === '/gateway/api/deployment/sglang/state'
@@ -301,6 +310,7 @@ it('merges gateway deployments with the local fleet and routes native traffic th
   await expect(fleet.configureGatewayDeploymentCredentials('sglang', 'agent-github-token-1234'))
     .resolves.toEqual({ saved: true, revision: 8, restarting: true, agentLogin: 'widgets-agent' })
   expect(readFileSync(join(state, 'gateway.json'), 'utf8')).not.toContain('agent-github-token')
+  await expect(fleet.listGatewayClusters('sglang')).resolves.toEqual({ clusters: [refusedCluster] })
   await expect(fleet.select('sglang')).resolves.toEqual({ selected: 'sglang' })
   expect(await fleet.nativeTarget()).toMatchObject({
     id: 'sglang',
