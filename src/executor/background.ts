@@ -133,6 +133,19 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
   return undefined
 }
 
+/** The worker's subagents at every depth that work now. */
+async function working(ctx: Context, subagents: Subagents, agent: Agent): Promise<SessionId[]> {
+  // The catalogs list every subagent the tree had; one that ended has no agent, and an idle one has no work to stop.
+  return (await subagents.listDescendants(agent.id)).map(entry => entry.id as SessionId)
+    .filter(id => { const child = ctx.agents.get(id); return child !== undefined && child.status !== 'idle' })
+}
+
+/** Whether a subagent of the worker, at any depth, works now; false for a profile without subagents. */
+export async function subagentsWork(ctx: Context, agent: Agent): Promise<boolean> {
+  const subagents = subagentsOf(ctx)
+  return !!subagents && (await working(ctx, subagents, agent)).length > 0
+}
+
 /**
  * Interrupt the worker's running subagents at every depth and wait, for a bounded time, until the tree's work ends. An interrupted
  * subagent's end can wake the worker, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the
@@ -143,9 +156,7 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalogs list every subagent the tree had; one that ended has no agent, and an idle one has no work to stop.
-  const live = (await subagents.listDescendants(agent.id)).map(entry => entry.id as SessionId)
-    .filter(id => { const child = ctx.agents.get(id); return child !== undefined && child.status !== 'idle' })
+  const live = await working(ctx, subagents, agent)
   if (!live.length) return
   // One failure interrupts none other, as one job's kill stops none other.
   const failures: unknown[] = []

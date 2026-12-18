@@ -80,10 +80,11 @@ export function ExecutionSettings() {
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), prepareRetries: String(executor.prepareRetries),
-    silenceMinutes: String(executor.silenceMinutes), blockedCommands: executor.blockedCommands.join(' ') }
+    silenceMinutes: String(executor.silenceMinutes), wakeMinutes: String(executor.wakeMinutes), blockedCommands: executor.blockedCommands.join(' ') }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
     value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), prepareRetries: numberOf(value.prepareRetries),
-      silenceMinutes: numberOf(value.silenceMinutes), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+      silenceMinutes: numberOf(value.silenceMinutes), wakeMinutes: numberOf(value.wakeMinutes),
+      blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -107,6 +108,10 @@ export function ExecutionSettings() {
           <Field label={t('silenceMinutes')} hint={t('silenceMinutesHint')}>
             <Input type="number" min={LIMITS.silenceMinutes.min} max={LIMITS.silenceMinutes.max} required value={value.silenceMinutes}
               onChange={event => edit({ silenceMinutes: event.target.value })} />
+          </Field>
+          <Field label={t('wakeMinutes')} hint={t('wakeMinutesHint')}>
+            <Input type="number" min={LIMITS.wakeMinutes.min} max={LIMITS.wakeMinutes.max} required value={value.wakeMinutes}
+              onChange={event => edit({ wakeMinutes: event.target.value })} />
           </Field>
         </div>
         <div className="dt-form dt-block">
@@ -138,6 +143,11 @@ export function ExecutionSettings() {
             <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.spendCommand} spellCheck={false}
               placeholder={t('spendCommandEmpty')} value={value.spend}
               onChange={event => edit({ spend: event.target.value })} />
+          </Field>
+          <Field label={t('wakeCommand')} hint={t('wakeCommandHint')}>
+            <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.wakeCommand} spellCheck={false}
+              placeholder={t('wakeCommandEmpty')} value={value.wake}
+              onChange={event => edit({ wake: event.target.value })} />
           </Field>
           <EnvironmentVariables groups={environment.variables} sources={sources} onPick={insert} />
           <Field label={t('blockedCommands')} hint={t('blockedCommandsHint')}>
