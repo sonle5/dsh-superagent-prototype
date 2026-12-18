@@ -54,19 +54,30 @@ def read_json(path, default):
 
 
 class Ledger:
-    """Append-only per-Ticket usage; totals are read incrementally so each request reads only new records."""
+    """Append-only per-Ticket usage; totals are read incrementally so each request reads only new records. Each Ticket's
+    spend is also kept per model that its calls asked for, with the times of the model's first and last call
+    (sonle5/nexus-compiler#774)."""
 
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
         self.offset = 0
         self.totals = {}
+        self.models = {}
 
     def _add(self, record):
         total = self.totals.setdefault(record["ticket"], {"inputTokens": 0, "outputTokens": 0, "requests": 0})
-        total["inputTokens"] += record.get("inputTokens", 0)
-        total["outputTokens"] += record.get("outputTokens", 0)
-        total["requests"] += 1
+        model = self.models.setdefault(record["ticket"], {}).setdefault(record.get("model"), {
+            "model": record.get("model"), "inputTokens": 0, "outputTokens": 0, "requests": 0,
+            "firstCallAt": None, "lastCallAt": None})
+        for tally in (total, model):
+            tally["inputTokens"] += record.get("inputTokens", 0)
+            tally["outputTokens"] += record.get("outputTokens", 0)
+            tally["requests"] += 1
+        at = record.get("time")
+        if isinstance(at, str):
+            model["firstCallAt"] = min(model["firstCallAt"] or at, at)
+            model["lastCallAt"] = max(model["lastCallAt"] or at, at)
 
     def _refresh(self):
         try:
@@ -86,9 +97,11 @@ class Ledger:
             pass
 
     def total(self, ticket):
+        """The Ticket's spend, with the same spend per model (`models`) in the order of each model's first call."""
         with self.lock:
             self._refresh()
-            return dict(self.totals.get(ticket, {"inputTokens": 0, "outputTokens": 0, "requests": 0}))
+            return {**self.totals.get(ticket, {"inputTokens": 0, "outputTokens": 0, "requests": 0}),
+                    "models": [dict(model) for model in self.models.get(ticket, {}).values()]}
 
     def append(self, record):
         line = (json.dumps(record, separators=(",", ":")) + "\n").encode()
@@ -131,7 +144,9 @@ def usage_of(event, seen):
 
 def ticket_usage(state_dir, ticket):
     """Return the read-only spend summary for one Ticket, with the UTC time of the read (asOf), so a record that copies
-    the spend shows how current it is."""
+    the spend shows how current it is. Its models part splits the same spend by the model each call asked for, with the
+    UTC seconds at which the meter recorded that model's first and last call, so a model change during the Ticket
+    shows with its time (sonle5/nexus-compiler#774)."""
     state_dir = Path(state_dir)
     entry = read_json(state_dir / "tickets.json", {}).get(ticket)
     total = Ledger(state_dir / "usage.jsonl").total(ticket)

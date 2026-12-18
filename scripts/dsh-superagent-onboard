@@ -1217,7 +1217,7 @@ def ticket_usage(request, dry):
     _gateway_user, _gateway_group, checkout, base = config(request)
     user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
-        return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
+        return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0, "models": [],
                 "limit": None, "asOf": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
     result = subprocess.run(

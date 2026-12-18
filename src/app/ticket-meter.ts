@@ -17,15 +17,32 @@ const TicketId = z.string().regex(/^[0-9a-f]{32}$/)
 export const TicketLimit = z.object({ inputTokens: z.number().int().positive().nullable(), outputTokens: z.number().int().positive().nullable() })
   .strict()
 export type TicketLimit = z.infer<typeof TicketLimit>
-/** A Ticket's spend, as the root helper's `ticket-usage` reads it from the meter's ledger, with the UTC time of that read. */
+const UtcSecond = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+/**
+ * One model's part of a Ticket's spend: the calls that asked for that model (null when a call named none), with the UTC
+ * seconds at which the meter recorded the first and last of them (sonle5/nexus-compiler#774).
+ */
+const TicketModelUsage = z.object({
+  model: z.string().nullable(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  requests: z.number().int().nonnegative(),
+  firstCallAt: UtcSecond.nullable(),
+  lastCallAt: UtcSecond.nullable(),
+}).strict()
+/**
+ * A Ticket's spend, as the root helper's `ticket-usage` reads it from the meter's ledger, with the UTC time of that read,
+ * and the same spend per model in the order of each model's first call (none from a meter before it).
+ */
 export const TicketUsage = z.object({
   ticket: TicketId,
   state: z.enum(['unknown', 'active', 'revoked']),
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   requests: z.number().int().nonnegative(),
+  models: z.array(TicketModelUsage).optional(),
   limit: TicketLimit.nullable(),
-  asOf: z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/),
+  asOf: UtcSecond,
 }).strict()
 export type TicketUsage = z.infer<typeof TicketUsage>
 /**

@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { TicketUsage } from '../src/app/ticket-meter.ts'
 import { budgetSpent } from '../src/executor/dsh.ts'
 
 const meter = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-model-meter')
@@ -198,7 +199,37 @@ print(json.dumps({"refused": call(server, "ticket-key", {"model": "m", "messages
   expect(Date.parse(usage.asOf)).toBeGreaterThanOrEqual(readFrom)
   expect(Date.parse(usage.asOf)).toBeLessThanOrEqual(readTo)
   expect(usage).toEqual({ ticket, state: 'active', inputTokens: 80, outputTokens: 20, requests: 2,
+    models: [{ model: 'm', inputTokens: 80, outputTokens: 20, requests: 2, firstCallAt: expect.stringMatching(ISO_SECOND),
+      lastCallAt: expect.stringMatching(ISO_SECOND) }],
     limit: { inputTokens: 50, outputTokens: 1000 }, asOf: usage.asOf })
+})
+
+it('splits the spend by the model each call asked for, with each model\'s first and last call', () => {
+  // sonle5/nexus-compiler#774: a model change during a Ticket shows in its spend, with its time. The meter stamps a record when
+  // its response ends, so calls that end close together may be appended out of time order; another Ticket's spend is not this
+  // Ticket's, and a call that named no model has its own part, so the parts add up to the totals.
+  const state = prepare({ inputTokens: null, outputTokens: null })
+  const call = (time: string, model: string | null, inputTokens: number, outputTokens: number, of = ticket) =>
+    JSON.stringify({ time, ticket: of, path: '/v1/messages', model, status: 200, inputTokens, outputTokens }) + '\n'
+  writeFileSync(join(state, 'usage.jsonl'), [
+    call('2026-12-17T09:00:05Z', 'dsv41f', 100, 10),
+    call('2026-12-17T09:00:03Z', 'dsv41f', 200, 20),
+    call('2026-12-17T10:30:00Z', 'claude-opus-5-5', 1000, 7),
+    call('2026-12-17T10:31:00Z', 'claude-opus-5-5', 99_999, 9_999, 'b'.repeat(32)),
+    call('2026-12-17T11:58:41Z', 'claude-opus-5-5', 3000, 30),
+    call('2026-12-17T11:58:40Z', 'claude-opus-5-5', 5, 1),
+    call('2026-12-17T12:10:00Z', null, 0, 0),
+    call('2026-12-17T14:00:12Z', 'dsv41f', 50, 5),
+  ].join(''))
+  const usage = JSON.parse(execFileSync('python3', [meter, 'usage', '--state-dir', state, '--ticket', ticket], { encoding: 'utf8' }))
+  expect(usage).toEqual({ ticket, state: 'active', inputTokens: 4355, outputTokens: 73, requests: 7, models: [
+    { model: 'dsv41f', inputTokens: 350, outputTokens: 35, requests: 3, firstCallAt: '2026-12-17T09:00:03Z', lastCallAt: '2026-12-17T14:00:12Z' },
+    { model: 'claude-opus-5-5', inputTokens: 4005, outputTokens: 38, requests: 3, firstCallAt: '2026-12-17T10:30:00Z',
+      lastCallAt: '2026-12-17T11:58:41Z' },
+    { model: null, inputTokens: 0, outputTokens: 0, requests: 1, firstCallAt: '2026-12-17T12:10:00Z', lastCallAt: '2026-12-17T12:10:00Z' },
+  ], limit: { inputTokens: null, outputTokens: null }, asOf: usage.asOf })
+  // The gateway and the deployment take the spend as the meter gave it.
+  expect(TicketUsage.parse(usage)).toEqual(usage)
 })
 
 it('refuses unknown and revoked keys without forwarding', () => {
@@ -265,13 +296,16 @@ it('mints a Ticket key with a limit, revokes it, keeps the limit for the reader,
     baseURL: 'http://127.0.0.1:8411/v1',
     twice: 'Ticket already has a key',
     revoked: { ticket, revoked: true },
+    // A ledger record with no model or time has a part of its own, with no first or last call.
     usage: { ticket, state: 'revoked', inputTokens: 3, outputTokens: 1, requests: 1,
+      models: [{ model: null, inputTokens: 3, outputTokens: 1, requests: 1, firstCallAt: null, lastCallAt: null }],
       limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
     // The root helper never loads the checkout's meter; the models user runs it in an isolated interpreter.
     reader: ['/usr/bin/python3', '-I', '/opt/dsh-superagent/scripts/dsh-superagent-model-meter'],
     // A resumed Ticket gets a new key in place of the revoked one, and its earlier spend still counts against the limit.
     again: true,
     resumed: { ticket, state: 'active', inputTokens: 3, outputTokens: 1, requests: 1,
+      models: [{ model: null, inputTokens: 3, outputTokens: 1, requests: 1, firstCallAt: null, lastCallAt: null }],
       limit: { inputTokens: 5, outputTokens: 6 }, asOf: expect.stringMatching(ISO_SECOND) },
   })
 })
