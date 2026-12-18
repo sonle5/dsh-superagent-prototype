@@ -221,9 +221,16 @@ elif request['operation'] == 'model-proxy':
     elif action == 'ticket-usage':
         import os
         revoked = os.path.exists(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'])
+        # The Ticket-end read gives the spend per model too (sonle5/nexus-compiler#774); the read so far, a meter's from before
+        # it, gives none.
+        models = {'models': [
+            {'model': 'claude-opus-5-5', 'inputTokens': 1200, 'outputTokens': 50, 'requests': 2,
+             'firstCallAt': '2026-12-11T04:01:02Z', 'lastCallAt': '2026-12-11T04:30:00Z'},
+            {'model': 'dsv41f', 'inputTokens': 34, 'outputTokens': 6, 'requests': 1,
+             'firstCallAt': '2026-12-11T05:00:00Z', 'lastCallAt': '2026-12-11T05:00:00Z'}]} if revoked else {}
         print(json.dumps({'ticket': request['ticket'], 'state': 'revoked' if revoked else 'active',
                           'inputTokens': 1234 if revoked else 1001, 'outputTokens': 56 if revoked else 44, 'requests': 3 if revoked else 2,
-                          'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
+                          **models, 'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
     else:
         print(json.dumps({'status': 'accepted'}))
 elif request['operation'] == 'cluster':
@@ -605,7 +612,12 @@ it('keys a deployment\'s metered Ticket with its budget through the root helper 
   expect(meterRequests().slice(6).map(({ action, ticket }) => ({ action, ticket }))).toEqual([
     { action: 'ticket-key-revoke', ticket: metered }, { action: 'ticket-usage', ticket: metered }])
   expect(answers[3]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'revoked', inputTokens: 1234, outputTokens: 56,
-    requests: 3, limit, asOf: '2026-12-11T05:07:09Z' } } })
+    requests: 3, models: [
+      { model: 'claude-opus-5-5', inputTokens: 1200, outputTokens: 50, requests: 2, firstCallAt: '2026-12-11T04:01:02Z',
+        lastCallAt: '2026-12-11T04:30:00Z' },
+      { model: 'dsv41f', inputTokens: 34, outputTokens: 6, requests: 1, firstCallAt: '2026-12-11T05:00:00Z',
+        lastCallAt: '2026-12-11T05:00:00Z' },
+    ], limit, asOf: '2026-12-11T05:07:09Z' } } })
   expect(providers).not.toHaveProperty(`dsh-ticket-${metered}`)
   expect(credentials).toEqual({})
   expect(JSON.stringify(answers)).not.toContain('private-meter-key')

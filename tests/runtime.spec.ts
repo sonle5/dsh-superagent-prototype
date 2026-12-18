@@ -1516,7 +1516,11 @@ it('writes a metered ticket\'s spend so far through the spend command when its w
   const written = runTool(sessionId, 'orchestrator_token_spend', {})
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
   expect(writes('write the spend')).toEqual([])
-  const usage = { ticket: ticket.id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, limit: BUDGET_LIMIT, asOf: AS_OF }
+  // With the spend per model, which the meter gives beside the totals (sonle5/nexus-compiler#774).
+  const usage = { ticket: ticket.id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, models: [
+    { model: 'claude-opus-5-5', inputTokens: 1000, outputTokens: 40, requests: 1, firstCallAt: '2026-12-11T04:01:02Z', lastCallAt: '2026-12-11T04:01:02Z' },
+    { model: null, inputTokens: 1, outputTokens: 4, requests: 1, firstCallAt: '2026-12-11T04:30:00Z', lastCallAt: '2026-12-11T04:30:00Z' },
+  ], limit: BUDGET_LIMIT, asOf: AS_OF }
   expect(await meterApi('PUT', `meter/${ticket.id}`, { usage })).toEqual({ status: 200, body: { accepted: true } })
   // The command gets the spend verbatim, as the gateway read it, under the execution root with the ticket's environment, and
   // the worker gets it back.
