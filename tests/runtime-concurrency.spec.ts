@@ -812,23 +812,27 @@ describe('a worker whose work runs in the background', () => {
   })
 })
 describe('a worker reported waiting with nothing running (#224)', () => {
-  /** The wake check the settings name, and what each of its runs prints: `read.line`, or, while it is undefined, a failure. */
+  /**
+   * The wake check the settings name, and what each of its runs prints: `read.line` as the run starts, or, while it is
+   * undefined, a failure; a run ends once `read.gate` resolves, when it is set.
+   */
   const WAKE = 'sh wake.sh'
-  const read = { line: undefined as string | undefined, runs: 0 }
+  const read = { line: undefined as string | undefined, runs: 0, gate: undefined as Promise<void> | undefined }
   /** The wake messages the worker of `sessionId` was sent, in order. */
   const wakes = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
     .filter(call => call.sessionId === sessionId && /executor\.wake/.test(call.text)).map(call => call.text)
   /** Moves the clock to `at` and lets the effects that are due by then run. */
   const at = async (time: string) => { vi.setSystemTime(Date.parse(time)); await h.runtime.idle() }
   beforeEach(() => {
-    read.line = undefined; read.runs = 0
+    read.line = undefined; read.runs = 0; read.gate = undefined
     const spawn = h.subprocess.spawn.getMockImplementation()!
     h.subprocess.spawn.mockImplementation(spec => {
       if (spec.argv.join(' ') !== `sh -c ${WAKE}`) return spawn(spec)
       read.runs++
+      const line = read.line, exited = { exitCode: line === undefined ? 1 : 0, signal: null }
       const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-      return { done: Promise.resolve({ exitCode: read.line === undefined ? 1 : 0, signal: null }),
-        collected: { stdout: reader(read.line ?? ''), stderr: reader(read.line === undefined ? 'Unable to connect to the server' : '') } }
+      return { done: read.gate ? read.gate.then(() => exited) : Promise.resolve(exited),
+        collected: { stdout: reader(line ?? ''), stderr: reader(line === undefined ? 'Unable to connect to the server' : '') } }
     })
   })
   afterEach(() => { vi.useRealTimers() })
@@ -924,6 +928,28 @@ describe('a worker reported waiting with nothing running (#224)', () => {
     expect(wakes(one.sessionId).at(-1)).toBe(`60 minutes (executor.wakeMinutes) have passed since your last turn ended, by ${second.reportAt}; `
       + 'no subagent or shell job of yours runs now. The deployment\'s wake check (executor.wake) failed at 2026-12-17T18:01:00.000Z: '
       + 'Unable to connect to the server')
+  })
+  it('runs one look of a ticket\'s wake at a time, so a look whose check is slow sends the wake once', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
+    wakeOn(WAKE, 60)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    read.line = 'first'
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:39:23.861Z')
+    // A look past the timer whose check reads a change, and is slow.
+    const gate = deferred()
+    read.gate = gate.promise; read.line = 'second'
+    vi.setSystemTime(Date.parse('2026-12-17T16:41:00Z'))
+    h.runtime.effects.kick()
+    await vi.waitFor(() => expect(read.runs).toBe(2))
+    // The queue passes again while that look reads: no second look of the same wake starts.
+    vi.setSystemTime(Date.parse('2026-12-17T16:45:00Z'))
+    h.runtime.effects.kick()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect([read.runs, wakes(one.sessionId)]).toEqual([2, []])
+    gate.resolve()
+    await h.runtime.idle()
+    expect(wakes(one.sessionId)).toHaveLength(1)
+    expect(wakes(one.sessionId)[0]).toContain('reads a change since your last turn ended')
   })
   it('arms no wake while neither the check nor the timer is set, and drops one once a person stopped the ticket', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
