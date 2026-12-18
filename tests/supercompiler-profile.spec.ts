@@ -872,11 +872,13 @@ it('the skill names no vendor profiling tool, env, counter or register, as the c
 
 it('the skill states what wakes the lead and what does not, the spend left, the idle charge an hour and the final\'s reservation, as facts (#224, nexus-compiler#772)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
-  for (const fact of ['When your own turn ends with no subagent or shell job of yours running, and the Ticket open, the deployment reports you waiting and '
-    + 'wakes you again on its own (sonle5/dsh-superagent-prototype#224)', 'Every 2 minutes it reads one line of `cb status`',
-  'The message gives the line it first read after your turn ended and the line it reads now, with their times',
-  '**60 minutes after your turn ended**, when nothing else woke you', 'Nothing else in `cb status` wakes you: not the spend, the idle GPU-hours, '
-    + 'the engines, or another workload\'s claim', 'A failed read wakes no one', 'While a subagent or a shell job of yours runs, the deployment wakes you on neither',
+  for (const fact of ['Once your own turn has ended with nothing of yours running, no subagent and no shell job, and the Ticket is open, the deployment '
+    + 'reports you waiting and wakes you again on its own (sonle5/dsh-superagent-prototype#224)', 'Every 2 minutes the profile\'s wake check (`wake.sh`) reads one line of `cb status`',
+  'The message gives the line it first read after it reported you waiting and the line it reads now, with their times',
+  '**60 minutes after it reported you waiting**, when nothing else woke you', 'It reports you waiting at your turn\'s end, or, when a shell job of yours '
+    + 'outlasts the turn, once that job ends or is killed 60 minutes after the turn', 'The line is what is compared: the spend, '
+    + 'the idle GPU-hours, the engines and other workloads\' claims are not in it, so their changes wake no one', 'A failed read wakes no one',
+  'While a subagent or a shell job of yours runs, the deployment wakes you on neither',
   '`idle_gpu_hours_per_hour`, the GPU-hours that charge takes an hour as of the read', '(sonle5/nexus-compiler#772; feature `idle_rate`)',
   'Each submit\'s feedback gives `spend`, as `cb status` does: the GPU-hours spent (`gpu_hours`), the `budget`, and the GPU-hours `left` of it',
   '(sonle5/nexus-compiler#772; feature `spend_left`)', '`cb status` gives that reservation while it is held, `reserved` or `open` from its start (`final`',
