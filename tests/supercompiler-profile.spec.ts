@@ -953,6 +953,17 @@ it('the skill states what wakes the lead and what does not, the spend left, the 
   'The session ends only so: when its budget is spent, or when you run `final --ended`', 'TKCC "perpetually loops until a given budget is exhausted" (§4.1)'])
     expect(skill).toContain(fact)
 })
+it('the skill states the booking\'s window as facts: its end, the GPU-hours its GPUs can be charged before it and the final\'s reservation (nexus-compiler#781)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // The user's ruling (c), 2026-12-18: the window stays as turn 0 books it, the budget at the issue's N GPUs, and is given as facts, no rule.
+  for (const fact of ['Turn 0 books the session\'s GPUs for the budget at the issue\'s N GPUs, whatever it holds: B ÷ N hours for a budget of B GPU-hours (R20)',
+    'Each submit\'s feedback and `cb status` give the booking\'s `end` (epoch seconds) and `gpu_hours_to_end`: the GPUs the booking holds now times the hours left '
+    + 'to its end, the most those GPUs can be charged before it, busy or idle, to set against `spend.left`', 'The feedback gives `final` too, as `cb status` does',
+    '(sonle5/nexus-compiler#781; feature `booking_end`)', 'sonle5/sglang#51\'s held 4 of its 8 GPUs, at most 80 of its 160 GPU-h before the final\'s reservation',
+    'the blocks\' turns and the slot\'s boots, on turn 0\'s GPUs, are charged beside it', 'a submit that runs it on with budget left (Parallel agents) gives its '
+    + 'new `end`, and the final\'s reservation moves there', '`start` to `end`, and `gpu_hours_to_end` (Budget and the end; feature `booking_end`)',
+    'The session ends only so: when its budget is spent, or when you run `final --ended`']) expect(skill).toContain(fact)
+})
 it('names whose each error is, restates a launch past N, reports a block\'s outcome and reads each cluster\'s compiler (nexus-compiler#729)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // Item 2: the compiler names each error's owner; only a platform setup error stops the agent (#720), every other is its to recover.
