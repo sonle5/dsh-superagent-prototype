@@ -96,7 +96,8 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
  * (`tokenBudget`, empty for none), the `spend` command that writes a metered ticket's spend so far when its worker asks, how
  * many minutes a running
  * Assignment whose worker stopped may stay without a report before its ticket fails (`silenceMinutes`, 0 turns this off),
- * and blocked commands.
+ * the `wake` command whose changed output wakes a waiting worker, and how many minutes after its turn ended such a worker is
+ * woken when nothing else woke it (`wakeMinutes`, 0 turns this off), and blocked commands.
  */
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
@@ -110,6 +111,8 @@ export const ExecutorConfigSchema = z.object({
     .refine(path => path === '' || !path.startsWith('/') && !path.split('/').includes('..'), 'A path inside the ticket directory, or empty')
     .default(''),
   silenceMinutes: z.number().int().min(LIMITS.silenceMinutes.min).max(LIMITS.silenceMinutes.max).default(60),
+  wake: z.string().max(LIMITS.wakeCommand).default(''),
+  wakeMinutes: z.number().int().min(LIMITS.wakeMinutes.min).max(LIMITS.wakeMinutes.max).default(0),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()

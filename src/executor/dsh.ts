@@ -13,13 +13,13 @@ import type { Machine } from '../deployment.ts'
 import { markReview, runAsWorker, ticketTemp, unmarkReview, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
-import { Later, type Effects, type ResultSettlement } from '../app/effects.ts'
+import { Later, type EffectPayloads, type Effects, type ResultSettlement } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
+import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, subagentsWork, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 
@@ -41,6 +41,15 @@ const FINISH_TIMEOUT_MS = 10 * 60_000
 const METER_TIMEOUT_MS = 2 * 60_000
 /** Maximum runtime for the spend command, which writes a live ticket's spend so far when its worker asks. */
 const SPEND_TIMEOUT_MS = 2 * 60_000
+/**
+ * How often the wake of a worker reported waiting looks again (`executor.wake`, `executor.wakeMinutes`): it runs the wake
+ * command once a look, and the timer's wake comes at the first look past its minutes.
+ */
+const WAKE_CHECK_MS = 2 * 60_000
+/** Maximum runtime for the wake command. */
+const WAKE_TIMEOUT_MS = 2 * 60_000
+/** Character limit for each read of the wake command a wake message quotes. */
+const WAKE_CHARS = 2000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** How often the workspaces that ended tickets kept are checked again. */
@@ -426,6 +435,9 @@ export class DshExecutor implements Executor {
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
+    // A wake that finds nothing to wake its worker for looks again a check later (`Later`); a failed one retries as often.
+    host.effects.handle('wake', payload => this.wakeQueued(payload), { limit: () => host.paused() ? 0 : 4,
+      retry: [WAKE_CHECK_MS, WAKE_CHECK_MS] })
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
@@ -1339,6 +1351,77 @@ export class DshExecutor implements Executor {
       else if (!before.trim()) {
         this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
       }
+      this.armWake(updated)
     })
+  }
+  /**
+   * Arms the wake of a ticket just reported waiting that stays open, when `executor.wake` or `executor.wakeMinutes` is set: a
+   * durable `wake` effect, so a restart keeps it, which replaces any earlier wake of the ticket (see `wakeQueued`).
+   */
+  private armWake(ticket: Ticket): void {
+    const { wake, wakeMinutes } = this.host.store.settings().executor
+    const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    if ((!wake.trim() && !wakeMinutes) || assignment?.report?.state !== 'waiting') return
+    this.host.effects.enqueue('wake', ticket.id, { ticketId: ticket.id, assignmentId: assignment.id, reportAt: assignment.report.at })
+  }
+  /** Whether the wake of the waiting report at `reportAt` still waits: that report is the last of the ticket's running Assignment, and its worker neither runs nor has an Input on its way. */
+  private wakes(ticket: Ticket, assignmentId: string, reportAt: string): boolean {
+    const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
+    return assignment?.id === assignmentId && assignment.report?.state === 'waiting' && assignment.report.at === reportAt
+      && !ticket.attention && !ticket.undelivered.length && !this.host.effects.pending('delivery', ticket.id) && !this.running(ticket)
+  }
+  /**
+   * Wakes the worker of a ticket reported waiting (`armWake`) once the `executor.wake` command reads otherwise than at its first
+   * read after the report, or once `executor.wakeMinutes` passed since the report, whichever comes first. Each look runs the
+   * command once; with no change and the timer not due, it looks again after `WAKE_CHECK_MS` (`Later`). A failed read wakes
+   * nothing. The wake is dropped once the ticket ended, another Assignment or report replaced the one it is for, or the worker
+   * runs or has an Input on its way: the worker's next turn that ends waiting arms another. It waits while a subagent or a
+   * shell job of the worker works, whose end wakes the worker. Its message states what changed and where it was read, never
+   * what to do, and goes once per report, whatever retries the effect takes.
+   */
+  private async wakeQueued(wake: EffectPayloads['wake']): Promise<void> {
+    const { ticketId, assignmentId, reportAt, read } = wake
+    const due = () => {
+      const ticket = this.host.store.tickets.get(ticketId)
+      return ticket && !this.host.closing() && this.wakes(ticket, assignmentId, reportAt) ? ticket : undefined
+    }
+    const ticket = due()
+    if (!ticket) return
+    const sessionId = workerSessionId(ticketId), agent = this.host.context.agents.get(sessionId as SessionId)
+    if (runningJobs(this.host.context, sessionId, this.left.get(ticketId)?.jobs).length
+      || (agent && await subagentsWork(this.host.context, agent))) throw new Later('The worker\'s background work runs')
+    const { wake: command, wakeMinutes } = this.host.store.settings().executor
+    const at = now()
+    const found = command.trim() ? await this.readWake(ticket, command) : undefined
+    if (!due()) return
+    const output = found && 'output' in found ? found.output : undefined
+    if (output !== undefined && !read) {
+      // The first read after the report is what a later read is compared with.
+      this.host.effects.enqueue('wake', ticketId, { ...wake, read: { output, at } }, WAKE_CHECK_MS)
+      return
+    }
+    const cut = (text: string) => text.length <= WAKE_CHARS ? text : `${text.slice(0, WAKE_CHARS)}…`
+    const since = `since your last turn ended, by ${reportAt}; no subagent or shell job of yours runs now`
+    let text: string | undefined
+    if (output !== undefined && read && output !== read.output) {
+      text = `The deployment's wake check (executor.wake) reads a change ${since}.\nAt ${read.at} it read:\n${cut(read.output)}\n`
+        + `At ${at} it reads:\n${cut(output)}`
+    } else if (wakeMinutes && Date.parse(at) - Date.parse(reportAt) >= wakeMinutes * 60_000) {
+      const check = !command.trim() ? 'The deployment sets no wake check (executor.wake).'
+        : found && 'error' in found ? `The deployment's wake check (executor.wake) failed at ${at}: ${found.error}`
+        : `The deployment's wake check (executor.wake) reads at ${at} as it read at ${read?.at}:\n${cut(output ?? '')}`
+      text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed ${since}. ${check}`
+    }
+    if (!text) throw new Later('Nothing changed')
+    this.slots.reserve(ticketId, 'wake')
+    try { await this.host.sessions.prompt(sessionId, `wake:${assignmentId}:${reportAt}`, text, 'queue') } finally { this.slots.free(ticketId) }
+  }
+  /** One read of the wake command for `ticket`, run as the finish command runs, for at most `WAKE_TIMEOUT_MS`: its trimmed output, or why it failed. */
+  private async readWake(ticket: Ticket, command: string): Promise<{ output: string } | { error: string }> {
+    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+    return runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
+      AbortSignal.timeout(WAKE_TIMEOUT_MS)]), { env, label: `the wake command for ${ticket.execution?.directory ?? ticket.id}`,
+      timeoutMs: WAKE_TIMEOUT_MS }).then(output => ({ output: output.trim() }),
+        (error: unknown) => ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) }))
   }
 }

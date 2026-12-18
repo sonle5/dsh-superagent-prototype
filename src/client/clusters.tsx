@@ -82,6 +82,13 @@ export function AccessClusters({ signedIn }: { signedIn: boolean }) {
           <p className="dt-mono">{cluster.context} · {cluster.namespace}</p>
           {cluster.chips.length > 0 && <p className="dt-hint">{cluster.chips.join(t('listSeparator'))}</p>}
           <p className="dt-hint">{t('accessClustersExpires', { at: cluster.expiresAt ? when(cluster.expiresAt, t('lang')) : t('unsetValue') })}</p>
+          {cluster.tunnel && <p className="dt-hint">
+            {t('accessClustersTunnel', { systemd: cluster.tunnel.systemd, restarts: cluster.tunnel.restarts })}</p>}
+          {cluster.tunnel?.lastError && <p className="dt-mono">{cluster.tunnel.lastError}</p>}
+          {cluster.state === 'host-key-changed' && <div role="status">
+            <p className="dt-hint">{t('accessClustersHostKeyChanged')}</p>
+            {cluster.hostKeyFingerprint && <pre className="dt-mono dt-access-key">{cluster.hostKeyFingerprint}</pre>}
+          </div>}
           <div className="dt-row-buttons">
             <Button variant="outline" size="sm" disabled={busy} onClick={() => { void renew.run(cluster.name) }}>
               {t('accessClustersRenew')}</Button>

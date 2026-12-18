@@ -44,6 +44,15 @@ At handoff, subagents stop. Shell jobs, such as a server offered for review, may
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
+### Waking a worker reported waiting
+
+A Ticket reported waiting stays open with nothing of its Executor's running, and only an Input or a person wakes it. Two settings, both off by default, wake it too. When either is set, each waiting Report arms a wake for its Ticket, kept in the effect queue, so a restart keeps it.
+
+- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes, every two minutes. Its first output after the Report is kept. A later output that differs wakes the Executor, with both outputs and their times. A failed run wakes no one.
+- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since the Report, the Executor is woken at the next look, with what the check read, or that it failed or is not set.
+
+The wake message states what changed, never what to do. The wake waits while a subagent or a shell job of the Executor's runs, whose end wakes it, and it is dropped once the Ticket ends, the Executor runs again, or an Input is on its way; the next turn that ends waiting arms another. A wake reaches the Executor once, whatever retries its effect takes.
+
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
 Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
@@ -76,7 +85,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish and spend commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare, finish, spend and wake commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -247,7 +256,7 @@ again.
 
 Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 
