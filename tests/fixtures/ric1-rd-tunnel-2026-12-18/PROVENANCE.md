@@ -8,7 +8,7 @@ journalctl -u dsh-superagent-person-sonle5-cluster-ric1-rd.service \
   -o json --output-fields=MESSAGE,_PID,SYSLOG_IDENTIFIER,N_RESTARTS
 ```
 
-That gave 2991 rows: 2357 from ssh and 634 from systemd. The ssh rows hold one "Timeout, server … not responding." line, one "connect to host" line, and 157 host key warnings. systemd's restart counter runs from 1 to 158. Every MESSAGE in the extract is a string.
+That gave 2991 rows: 2357 from ssh and 634 from systemd. The ssh rows hold one "Timeout, server … not responding." line, one "connect to host" line, and 157 host key warnings. systemd's restart counter runs from 1 to 158. Every MESSAGE is a string, in the raw output too: the coordinator found no byte arrays and no carriage returns. journald 255 keeps ssh's lines as text, without the `\r` ssh ends them with.
 
 ## What is changed
 
