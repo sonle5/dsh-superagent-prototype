@@ -204,6 +204,8 @@ const TEXT = {
   accessClustersHint: ['网关通过每个集群一条 ssh 隧道访问 Kubernetes API，并用 minter token 每天签发智能体的 ServiceAccount token。minter token 只保存在云端，执行器只能读到 kubeconfig 和索引。', 'The gateway reaches each cluster\'s Kubernetes API through its own ssh tunnel and mints the agent ServiceAccount token daily with the minter token. The minter token stays in the cloud; executors read only the kubeconfig and the index.'],
   accessClustersNone: ['尚未连接集群。', 'No cluster is connected.'],
   accessClustersExpires: ['token 到期：{at}', 'Token expires: {at}'],
+  accessClustersTunnel: ['隧道 unit：{systemd}，自动重启 {restarts} 次', 'Tunnel unit: {systemd}, restarted {restarts} times'],
+  accessClustersHostKeyChanged: ['远端出示的主机密钥不是你确认过的那个，隧道因此拒绝连接；下面是它出示的指纹。新密钥不会被自动接受：先向跳板机的管理者核对，再用同一名称通过“连接集群”重新连接，重新扫描并确认指纹。', 'The far end presented a host key other than the one you confirmed, so the tunnel refuses it; its fingerprint is below. No new key is accepted on its own: check it with whoever runs the bastion, then reconnect under the same name with Connect cluster, which scans the key again for you to confirm.'],
   accessClustersRenew: ['立即续期', 'Renew now'],
   accessClustersRemove: ['移除', 'Remove'],
   accessClustersConnect: ['连接集群', 'Connect cluster'],
