@@ -228,3 +228,23 @@ it('connects a cluster after the host key is confirmed and never redisplays the 
   expect(server.requests.some(request => request.method === 'DELETE' && request.path === 'gateway/deployment/inference-support-loop/clusters/mi355x-a')).toBe(true)
   expect(text()).toContain(zh.accessClustersDeleteKey)
 })
+
+it('shows why a cluster\'s tunnel is down, with the host key the far end presented, and accepts no key on its own', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  const fingerprint = 'SHA256:KiERivyeMJOAseyE4ftNMlnzmcetU+mpZDrVGNDtVEA'
+  server.clusters = [{ name: 'ric1-rd', context: 'ric1-rd', namespace: 'supercompiler', chips: ['mi350x'], state: 'host-key-changed',
+    expiresAt: '2026-12-18T12:00:00Z', hostKeyFingerprint: fingerprint,
+    tunnel: { systemd: 'activating (auto-restart)', restarts: 170, lastError: 'Host key verification failed.' } }]
+  accessPage()
+  await mount()
+  const card = all('.dt-access-card').find(item => item.textContent?.includes('ric1-rd'))!
+  expect(card.querySelector('.dt-card-head')?.textContent).toContain('host-key-changed')
+  expect(card.textContent).toContain(zh.accessClustersTunnel.replace('{systemd}', 'activating (auto-restart)').replace('{restarts}', '170'))
+  expect(card.textContent).toContain('Host key verification failed.')
+  expect(card.textContent).toContain(zh.accessClustersHostKeyChanged)
+  expect(card.querySelector('pre')?.textContent).toBe(fingerprint)
+  // The card only reads: a new key is confirmed through the Connect form, as for a new cluster.
+  expect(server.requests.filter(request => request.path.includes('/clusters') && request.method !== 'GET')).toEqual([])
+})

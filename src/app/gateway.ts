@@ -136,8 +136,11 @@ const ClusterEntry = z.object({
   context: z.string(),
   namespace: z.string(),
   chips: z.array(z.string()),
-  state: z.enum(['connected', 'tunnel-down', 'auth-failed', 'minter-expired']),
+  state: z.enum(['connected', 'tunnel-down', 'host-key-changed', 'auth-failed', 'minter-expired']),
   expiresAt: z.string().nullable(),
+  /** The list's reading of the tunnel unit from systemd and its journal. */
+  tunnel: z.object({ systemd: z.string(), restarts: z.number().int().nonnegative(), lastError: z.string().nullable() }).optional(),
+  hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/).optional(),
 })
 /** The connect form. Only the helper validates it fully; the minter token goes on to the helper and nowhere else. */
 const ClusterConnectRequest = z.object({

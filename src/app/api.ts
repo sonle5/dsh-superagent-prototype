@@ -25,8 +25,14 @@ export interface ClusterView {
   context: string
   namespace: string
   chips: string[]
-  state: 'connected' | 'tunnel-down' | 'auth-failed' | 'minter-expired'
+  /** `host-key-changed`: the tunnel's ssh refuses the far end, whose host key is no longer the one confirmed. */
+  state: 'connected' | 'tunnel-down' | 'host-key-changed' | 'auth-failed' | 'minter-expired'
   expiresAt: string | null
+  /** Only in the list: the tunnel unit as systemd and its journal show it now, read without contacting the cluster. While
+   * the tunnel is down, that is the state, and `lastError` is the last line its ssh wrote. */
+  tunnel?: { systemd: string; restarts: number; lastError: string | null }
+  /** With `host-key-changed`: the fingerprint of the key the far end presented. It is confirmed only through Connect. */
+  hostKeyFingerprint?: string
 }
 export type ModelProxyProviderId = 'claude' | 'one-nexus' | 'openai'
 export interface ModelProxyView {

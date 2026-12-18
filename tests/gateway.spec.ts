@@ -235,7 +235,10 @@ elif request['operation'] == 'cluster':
         print(json.dumps({**entry, 'authorizedKey': 'restrict ssh-ed25519 AAAAfixture', 'minterToken': request['minterToken'],
                           'caData': request.get('caData')}))
     elif action == 'status' and 'name' not in request:
-        print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}]}))
+        refused = {**entry, 'name': 'b', 'context': 'b', 'state': 'host-key-changed',
+                   'tunnel': {'systemd': 'activating (auto-restart)', 'restarts': 170, 'lastError': 'Host key verification failed.'},
+                   'hostKeyFingerprint': 'SHA256:' + 'K' * 43}
+        print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}, refused]}))
     elif action == 'status':
         print(json.dumps(entry))
     elif action == 'renew':
@@ -879,7 +882,10 @@ it('routes the person\'s clusters to the helper and never answers with the minte
   expect(await gateway.call('POST', base, { ...form, script: 'id' }, { cookie })).toMatchObject({ status: 400 })
   expect(await gateway.call('POST', base, { ...form, name: '../etc' }, { cookie })).toMatchObject({ status: 400 })
   const listed = await gateway.call('GET', base, undefined, { cookie })
-  expect(listed).toMatchObject({ status: 200, body: { clusters: [{ name: 'a', state: 'connected' }] } })
+  // The list carries each tunnel unit's reading and, for a changed host key, the fingerprint ssh was shown.
+  expect(listed).toMatchObject({ status: 200, body: { clusters: [{ name: 'a', state: 'connected' }, { name: 'b',
+    state: 'host-key-changed', tunnel: { systemd: 'activating (auto-restart)', restarts: 170, lastError: 'Host key verification failed.' },
+    hostKeyFingerprint: `SHA256:${'K'.repeat(43)}` }] } })
   const status = await gateway.call('GET', `${base}/mi355x-a/status`, undefined, { cookie })
   const renewed = await gateway.call('POST', `${base}/mi355x-a/renew`, undefined, { cookie })
   const removed = await gateway.call('DELETE', `${base}/mi355x-a`, undefined, { cookie })

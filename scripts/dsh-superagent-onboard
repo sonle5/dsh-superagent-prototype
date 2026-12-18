@@ -78,6 +78,9 @@ AGENT_SERVICE_ACCOUNT = "nexus-compiler-agent"
 AGENT_TOKEN_SECONDS = 86400
 CLUSTER_TUNNEL_WAIT_SECONDS = 20
 CLUSTER_STATES = {"connected", "tunnel-down", "auth-failed", "minter-expired"}
+# ssh's warning for a host key other than the one in known_hosts, about 16 lines; the list reads the unit's last 40.
+HOST_KEY_CHANGED = "REMOTE HOST IDENTIFICATION HAS CHANGED"
+TUNNEL_JOURNAL_LINES = 40
 
 
 class OnboardingError(Exception):
@@ -1655,6 +1658,62 @@ def cluster_index_entry(settings):
             "state": state if state in CLUSTER_STATES else "tunnel-down", "expiresAt": settings.get("expiresAt")}
 
 
+def unit_properties(unit):
+    """What systemd records of a unit now, as `systemctl show` prints it."""
+    result = subprocess.run(["systemctl", "show", unit, "--property=ActiveState,SubState,NRestarts"],
+                            capture_output=True, text=True, timeout=15)
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def unit_journal(unit):
+    """The last lines a unit's own processes wrote, oldest first, as (microseconds since the epoch, pid, text).
+    journalctl's JSON gives a message that is not printable text as a list of bytes."""
+    result = subprocess.run(["journalctl", f"_SYSTEMD_UNIT={unit}", "-n", str(TUNNEL_JOURNAL_LINES), "-o", "json",
+                             "--output-fields=MESSAGE,_PID", "-q", "--no-pager"],
+                            capture_output=True, text=True, timeout=15)
+    lines = []
+    for row in result.stdout.splitlines():
+        entry = json.loads(row)
+        message = entry.get("MESSAGE", "")
+        text = bytes(message).decode(errors="replace") if isinstance(message, list) else message
+        lines.append((int(entry["__REALTIME_TIMESTAMP"]), entry.get("_PID"), text.strip()))
+    return lines
+
+
+def port_is_listening(port):
+    """Whether a socket listens on the port, read from the kernel's table, so nothing connects to it."""
+    rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    return any(fields[1].endswith(f":{port:04X}") and fields[3] == "0A" for fields in map(str.split, rows))
+
+
+def cluster_list_entry(login, directory, settings):
+    """A listed cluster: its index entry and its tunnel unit as it is now, read without contacting the cluster. The
+    tunnel is up only while the unit is active and its ssh listens on the tunnel port, which ssh opens once it has
+    verified and logged in to the bastion. While the tunnel is down that replaces the state the last check recorded:
+    `host-key-changed`, with the fingerprint ssh was shown, when the far end's host key is no longer the confirmed one,
+    else `tunnel-down`. Nothing here accepts a key; only a connect carrying the new fingerprint does."""
+    entry = cluster_index_entry(settings)
+    unit = cluster_unit(login, settings["name"])
+    properties = unit_properties(unit)
+    tunnel = {"systemd": f"{properties.get('ActiveState', 'unknown')} ({properties.get('SubState', 'unknown')})",
+              "restarts": int(properties.get("NRestarts") or 0), "lastError": None}
+    if properties.get("ActiveState") == "active" and port_is_listening(settings["port"]):
+        return {**entry, "tunnel": tunnel}
+    # The latest ssh run that wrote anything since connect last wrote the confirmed key, just before it restarted the
+    # unit: a run still connecting leaves the one before it standing, while lines older than the key it checks against,
+    # such as a warning a connect then confirmed the new key for, don't count.
+    confirmed = (directory / "tunnel" / "known_hosts").stat().st_mtime_ns // 1000
+    journal = [(pid, text) for at, pid, text in unit_journal(unit) if at >= confirmed]
+    pid = journal[-1][0] if journal else None
+    lines = [text for owner, text in journal if owner == pid]
+    changed = any(HOST_KEY_CHANGED in text for text in lines)
+    # ssh prints the fingerprint of the key it was shown on a line of its own, ending the sentence with a period.
+    fingerprint = next((text.rstrip(".") for text in lines if HOST_KEY_FINGERPRINT.fullmatch(text.rstrip("."))), None)
+    return {**entry, "state": "host-key-changed" if changed else "tunnel-down",
+            "tunnel": {**tunnel, "lastError": lines[-1] if lines else None},
+            **({"hostKeyFingerprint": fingerprint} if changed and fingerprint else {})}
+
+
 def cluster_kubeconfig(entries):
     clusters, users, contexts = [], [], []
     for directory, settings in entries:
@@ -1811,10 +1870,11 @@ def cluster_status(request, dry):
     _gateway_user, _gateway_group, _checkout, base = config(request)
     name = request.get("name")
     if name is None:
-        # Without a name: the recorded index, with no call to any cluster.
+        # Without a name: the recorded index with each tunnel unit as it is now, with no call to any cluster.
         if dry:
             return {"clusters": []}
-        return {"clusters": [cluster_index_entry(settings) for _directory, settings in cluster_entries(login, base)]}
+        return {"clusters": [cluster_list_entry(login, directory, settings)
+                             for directory, settings in cluster_entries(login, base)]}
     require(name, CLUSTER_NAME, "cluster name")
     if dry:
         return {"name": name, "state": "tunnel-down", "expiresAt": None}
