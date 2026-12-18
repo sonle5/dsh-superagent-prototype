@@ -97,11 +97,14 @@ class Ledger:
             pass
 
     def total(self, ticket):
-        """The Ticket's spend, with the same spend per model (`models`) in the order of each model's first call."""
+        """The Ticket's spend, with the same spend per model (`models`) in the order of each model's first call, a part
+        with no recorded time last."""
         with self.lock:
             self._refresh()
+            models = sorted(self.models.get(ticket, {}).values(),
+                            key=lambda model: (model["firstCallAt"] is None, model["firstCallAt"] or ""))
             return {**self.totals.get(ticket, {"inputTokens": 0, "outputTokens": 0, "requests": 0}),
-                    "models": [dict(model) for model in self.models.get(ticket, {}).values()]}
+                    "models": [dict(model) for model in models]}
 
     def append(self, record):
         line = (json.dumps(record, separators=(",", ":")) + "\n").encode()
