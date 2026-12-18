@@ -6,13 +6,14 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 
 | File | Settings block |
 | --- | --- |
-| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh` and `spend` from `spend.sh`, below) |
+| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh`, `spend` from `spend.sh` and `wake` from `wake.sh`, below) |
 | [source-github.json](source-github.json) | `source:github` |
 | [policy.json](policy.json) | `policy` |
 | [prompts.json](prompts.json) | prompts: the default team sections with the compiler text appended, and the `compiler-bench` skill |
 | [prepare.sh](prepare.sh) | the Ticket prepare command, at most 6,000 characters |
 | [finish.sh](finish.sh) | the Ticket finish command, at most 4,000 characters |
 | [spend.sh](spend.sh) | the Ticket spend command, at most 4,000 characters |
+| [wake.sh](wake.sh) | the Ticket wake check, at most 4,000 characters |
 | [skill-compiler-bench.md](skill-compiler-bench.md) | the source of `skills["compiler-bench"]` in `prompts.json` |
 
 The default rules are replaced by the single `agentic-compiler` rule. Every inferred admission cell is `ignore`, so only an explicit assignment, mention or request from an allow-listed person (`sonle5`) starts work. `assignments` is on, which needs `notifications`. A fine-grained PAT cannot read notifications, so the agent CLI needs a classic token or an OAuth login.
@@ -38,6 +39,15 @@ Immediately before its own final, the agent calls `orchestrator_token_spend`, on
 - when nothing runs and there is no record, it starts `compiler-bench final --root <root> --ended "<reason>"` detached in the pod, as the agent does, with its pid in `<root>/pid` and its output in `<root>/final.log`; when that final ends without a record, it posts final.log's last 40 lines instead. Before that final it writes the Ticket meter's spend to `<root>/session/token_spend.json`, over any the agent's call wrote, which final reads once, at its start, as the session's token spend. The deployment revoked the Ticket's key and read the spend when the Ticket ended, and passes it as `DSH_SUPERAGENT_TOKEN_SPEND`. With no spend, such as for a Ticket the meter never keyed, final reads the spend the agent's call wrote, with its time, or records the spend as not recorded when there is none.
 
 A comment that names the path counts as the record posted, whoever wrote it. A failed read of the comments counts as not posted, so the record may be posted twice, but never stays unposted for that reason. The waiter posts as the agent account and gives up after 3 days. It passes no `--previous` or `--hand-fix`. If the deployment's service restarts while it waits and stops it, the record stays in the pod, unposted, for a person to post.
+
+## Waking the agent
+
+When the lead's turn ends with no subagent or shell job running and the Ticket open, it is reported waiting, and the executor wakes it again on its own (sonle5/dsh-superagent-prototype#224):
+
+- **On a change:** `wake.sh`, the executor's wake check, runs `compiler-bench status`, which books nothing, in the recorded cluster's pod every 2 minutes and prints one line of it: each block's `status`, and the turns it `judged` once it ended; whether turn 0 is recorded and which of its steps failed; the state of turn 0's rest and of its points; whether the session's booking is held; and the final's reservation held now (`final`, sonle5/nexus-compiler#772), with its status, which turns `open` at its start, and its window. When the line differs from its first after the report, the lead is woken with both lines and their times. The spend, the idle GPU-hours and other workloads' claims are not in the line, so they wake no one. A failed read, such as a pod that does not answer, wakes no one either. Before the marker names a cluster, the line is the same each time.
+- **On the timer:** 60 minutes after the report (`wakeMinutes`), when nothing else woke it, with what the check read.
+
+A wake is kept in the deployment's effect queue, so a restart of the service keeps it. It waits while a subagent works, whose end wakes the lead, and goes once a person's message or another Input wakes the lead first.
 
 ## Applying it on `dsh-superagent-cloud`
 
@@ -75,7 +85,8 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    api=http://127.0.0.1:$port/orchestrator/api
    h=(-H 'x-orchestrator-request: 1' -H "x-dsh-superagent-native: $(tr -d '\n' < $state/native-proxy-token)" -H 'content-type: application/json')
    put() { rev=$(curl -s "${h[@]}" $api/settings | jq "$2"); jq -c --argjson rev "$rev" '{value: ., revision: $rev}' "$3" | curl -s -X PUT "${h[@]}" "$api/settings/$1" -d @-; }
-   jq --rawfile prepare prepare.sh --rawfile finish finish.sh --rawfile spend spend.sh '.prepare = $prepare | .finish = $finish | .spend = $spend' executor.json > /tmp/executor.json
+   jq --rawfile prepare prepare.sh --rawfile finish finish.sh --rawfile spend spend.sh --rawfile wake wake.sh \
+     '.prepare = $prepare | .finish = $finish | .spend = $spend | .wake = $wake' executor.json > /tmp/executor.json
    put executor '.blocks.executor.revision' /tmp/executor.json
    put policy '.blocks.policy.revision' policy.json
    jq --arg cli "<agent CLI>" '.config.cli = $cli' source-github.json > /tmp/source.json

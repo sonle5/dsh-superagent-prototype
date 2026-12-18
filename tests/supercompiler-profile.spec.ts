@@ -14,9 +14,11 @@ const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 const spend = readFileSync(join(dir, 'spend.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare, finish and spend commands in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend })
+it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake: readFileSync(join(dir, 'wake.sh'), 'utf8') })
   expect(executor.blockedCommands).not.toContain('kubectl')
+  // A worker reported waiting is woken by the wake check's change, or an hour after its turn ended (#224).
+  expect(executor.wakeMinutes).toBe(60)
   // Each Ticket's token budget is the pair prepare writes to its marker.
   expect(executor.tokenBudget).toBe('.compiler-bench.json')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
@@ -545,6 +547,64 @@ it('spend writes the spend the deployment read where final reads it, verbatim an
   expect(unstarted.status).not.toBe(0)
   expect(unstarted.output).toBe('spend: .compiler-bench.json names no cluster: no turn 0 was started\n')
   expect(unstarted.log).toBe('')
+})
+
+/**
+ * Runs wake.sh, the Ticket's wake check (sonle5/dsh-superagent-prototype#224), with a stub `kubectl` that logs its arguments and
+ * prints `status` as `compiler-bench status` in the pod prints it, or fails as an unreachable pod does when `status` is undefined.
+ * Without `recorded`, the marker names no cluster: the agent started no turn 0.
+ */
+function runWake(status: string | undefined, { marker = true, recorded = true } = {}) {
+  const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-wake-'))
+  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
+  mkdirSync(bin); mkdirSync(ticket, { recursive: true })
+  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
+    ...recorded ? { context: 'ric2-rd/sc', namespace: 'sc' } : {} }))
+  writeFileSync(join(root, 'status'), status ?? '')
+  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\n`
+    + (status === undefined ? 'echo "Unable to connect to the server" >&2; exit 1\n' : `cat "${join(root, 'status')}"\n`))
+  chmodSync(join(bin, 'kubectl'), 0o755)
+  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket }
+  const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
+  try {
+    return { status: 0, output: execFileSync('sh', ['-c', wake], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }), log: read() }
+  } catch (error) {
+    const failed = error as { status: number; stderr: string }
+    return { status: failed.status, output: failed.stderr, log: read() }
+  }
+}
+/** sonle5/sglang#51's `compiler-bench status` at four moments of its idle night, and the wake check's line for each (PROVENANCE.md). */
+const NIGHT = join(import.meta.dirname, 'fixtures', 'supercompiler', 'sglang-51-status')
+const MOMENTS = ['1539-lead-idle', '1615-block-opened', '1943-block-ended', '0646-booking-ended']
+const night = (moment: string) => readFileSync(join(NIGHT, `${moment}.json`), 'utf8')
+
+it('the wake check reads #51\'s night as one line a moment, which each event changes and nothing that moves by itself does (#224)', { timeout: 30_000 }, () => {
+  const lines = readFileSync(join(NIGHT, 'lines.txt'), 'utf8').trimEnd().split('\n')
+  const reads = MOMENTS.map(moment => runWake(night(moment)))
+  expect(reads.map(read => [read.status, read.output.trimEnd()])).toEqual(lines.map(line => [0, line]))
+  expect(reads[0]!.log).toBe('kubectl exec -i --context ric2-rd/sc -n sc nexus-compiler -- python3 -m nexus_compiler compiler-bench status '
+    + '--root /data/sc-run/supercompiler/tune-1\n')
+  // The block opens, then ends with the turns it judged; the booking ends as the final's reservation opens.
+  const facts = lines.map(line => JSON.parse(line.slice('compiler-bench status: '.length)) as { blocks: unknown; booking: boolean
+    final: { id: string; status: string; start: number; end: number } })
+  const block = 'block-1797507002662484213', ended = { id: block, status: 'done', judged: [8, 17, 4, 31] }
+  expect(facts.map(fact => fact.blocks)).toEqual([[{ id: block, status: 'reserved' }], [{ id: block, status: 'open' }], [ended], [ended]])
+  expect(facts.map(fact => [fact.booking, fact.final.status])).toEqual([[true, 'reserved'], [true, 'reserved'], [true, 'reserved'], [false, 'open']])
+  expect(facts[3]!.final).toEqual({ id: 'final-1797507002673934908', status: 'open', start: Date.parse('2026-12-18T06:46:14Z') / 1000,
+    end: Date.parse('2026-12-18T15:01:14Z') / 1000 })
+  // The spend, the idle GPU-hours and another workload's claim move by themselves: the line reads as it did.
+  const first = JSON.parse(night(MOMENTS[0]!)) as Record<string, object>
+  const moved = { ...first, spend: { gpu_hours: 21.4, budget: 160, left: 138.6 }, booking: { ...first.booking, idle_gpu_hours: 16 },
+    gpus: { ...first.gpus, 'ait-beta-8x350/7': { state: 'claimed' } } }
+  expect(runWake(JSON.stringify(moved)).output).toBe(runWake(JSON.stringify(first)).output)
+})
+
+it('the wake check fails, so it wakes no one, when the pod does not answer, and reads one line before turn 0 (#224)', { timeout: 30_000 }, () => {
+  const down = runWake(undefined)
+  expect([down.status === 0, down.output]).toEqual([false, 'Unable to connect to the server\n'])
+  expect(runWake(undefined, { marker: false })).toEqual({ status: 0, output: 'wake: no .compiler-bench.json: prepare started no session\n', log: '' })
+  expect(runWake(undefined, { recorded: false })).toEqual({ status: 0, output: 'wake: .compiler-bench.json names no cluster: no turn 0 was started\n', log: '' })
 })
 
 /**
