@@ -4,11 +4,10 @@ import { createServer, type Server, type ServerResponse } from 'node:http'
 import {
   accessSync, closeSync, constants, existsSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync,
 } from 'node:fs'
-import type { AddressInfo } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { nativeToken } from './native-auth.ts'
-import type { ModelProxyView } from './api.ts'
+import type { ModelProxyView, SubscriptionProvider } from './api.ts'
 
 const profile = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/, 'DSH profile name')
 const absolute = z.string().refine(isAbsolute, 'Absolute path')
@@ -173,6 +172,26 @@ const RemoteLogs = z.object({
   state: z.string().min(1),
   tail: z.string(),
 })
+/** One subscription account as the gateway reports it (`SubscriptionAccountView`). */
+export const SubscriptionAccount = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  state: z.enum(['connected', 'sign-in-required', 'auth-expired']),
+  sharedPool: z.boolean(),
+  prefix: z.string().max(64).default(''),
+  prefixError: z.string().max(256).optional(),
+  plan: z.string().min(1).max(64).optional(),
+})
+/**
+ * Each subscription sign-in: the names its messages give the sign-in and its accounts, and the loopback callback the Mac
+ * serves while it is pending, which is the redirect URI registered for the CLI client the model proxy signs in as.
+ */
+export const SUBSCRIPTION_LOGINS = {
+  claude: { login: 'Claude', account: 'Anthropic', port: 54_545, path: '/callback',
+    busy: 'Close the other Claude sign-in window and try again.' },
+  codex: { login: 'ChatGPT', account: 'OpenAI', port: 1455, path: '/auth/callback',
+    busy: 'Close the other ChatGPT sign-in window, or a running `codex login`, and try again.' },
+} as const satisfies Record<SubscriptionProvider, { login: string; account: string; port: number; path: string; busy: string }>
 const ModelProxy = z.object({
   status: z.string().min(1),
   baseURL: z.string().url().refine(value => {
@@ -181,7 +200,7 @@ const ModelProxy = z.object({
       && url.pathname === '/v1' && !url.search && !url.hash
   }, 'Loopback model proxy URL'),
   providers: z.array(z.object({
-    id: z.enum(['claude', 'one-nexus', 'openai']),
+    id: z.enum(['claude', 'codex', 'one-nexus', 'openai']),
     label: z.string().min(1),
     state: z.enum(['connected', 'configured', 'sign-in-required', 'auth-expired', 'missing', 'error']),
     expiresAt: z.string().datetime().optional(),
@@ -191,20 +210,14 @@ const ModelProxy = z.object({
     id: z.string().min(1),
     keyConfigured: z.boolean(),
   })),
-  anthropicAccounts: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    state: z.enum(['connected', 'sign-in-required', 'auth-expired']),
-    sharedPool: z.boolean(),
-    prefix: z.string().max(64).default(''),
-    prefixError: z.string().max(256).optional(),
-  })).default([]),
+  anthropicAccounts: z.array(SubscriptionAccount).default([]),
+  openaiAccounts: z.array(SubscriptionAccount).default([]),
 })
-const ClaudeConnect = z.object({
+const LoginStart = z.object({
   url: z.string().url(),
   expiresAt: z.string().datetime(),
 })
-const ClaudeStatus = z.object({
+const LoginStatus = z.object({
   state: z.enum(['idle', 'waiting', 'connected', 'error']),
   error: z.string().optional(),
 })
@@ -546,15 +559,16 @@ export class Fleet {
   private readonly busy = new Set<string>()
   /** Gateway address of the device sign-in in progress, so its session goes to the gateway that issued the code. */
   private pendingSignIn?: { url: string; deviceCode: string }
-  private claude?: {
+  /** Each provider's pending subscription sign-in, with the loopback listener that waits for its callback. */
+  private readonly logins = new Map<SubscriptionProvider, {
     server: Server
-    port: number
     expiresAt: number
     url: string
     timer: ReturnType<typeof setTimeout>
-  }
-  constructor(readonly stateDir: string,
-    private readonly options: { claudeCallbackPort?: number; now?: () => number; gatewayUrl?: string } = {}) {
+  }>()
+  /** `callbackPorts` replaces a provider's registered callback port, for tests. */
+  constructor(readonly stateDir: string, private readonly options: {
+    callbackPorts?: Partial<Record<SubscriptionProvider, number>>; now?: () => number; gatewayUrl?: string } = {}) {
     this.registryPath = join(stateDir, 'fleet.json')
     this.gatewaySessionPath = join(stateDir, 'gateway.json')
     this.selectionPath = join(stateDir, 'native-deployment.json')
@@ -1081,96 +1095,114 @@ export class Fleet {
     }
   }
 
-  async startClaudeLogin(): Promise<{ url: string; expiresAt: string }> {
-    if (this.claude !== undefined && this.claude.expiresAt > this.now()) {
-      return { url: this.claude.url, expiresAt: new Date(this.claude.expiresAt).toISOString() }
+  /**
+   * Start a subscription sign-in in the signed-in person's model proxy, or return the one still pending, and listen on
+   * loopback for its callback until it expires.
+   * @param provider The proxy's OAuth provider for the subscription.
+   * @returns The provider's sign-in page and when the sign-in expires.
+   */
+  async startSubscriptionLogin(provider: SubscriptionProvider): Promise<{ url: string; expiresAt: string }> {
+    const pending = this.logins.get(provider)
+    if (pending !== undefined && pending.expiresAt > this.now()) {
+      return { url: pending.url, expiresAt: new Date(pending.expiresAt).toISOString() }
     }
-    this.closeClaude()
-    const server = await this.bindClaudeCallback()
-    const address = server.address() as AddressInfo
+    this.closeLogin(provider)
+    const server = await this.bindCallback(provider)
     const session = this.authenticatedGatewaySession()
     try {
-      const value = await requestJson(gatewayApi(session.url, 'model-proxy/claude/connect'), ClaudeConnect, {
+      const value = await requestJson(gatewayApi(session.url, `model-proxy/${provider}/connect`), LoginStart, {
         method: 'POST',
         headers: { accept: 'application/json', 'x-orchestrator-request': '1',
           'x-dsh-superagent-native': session.token },
       })
       const expiresAt = Date.parse(value.expiresAt)
-      const timer = setTimeout(() => this.closeClaude(), Math.min(2_147_483_647, Math.max(0, expiresAt - this.now())))
-      this.claude = { server, port: address.port, expiresAt, url: value.url, timer }
+      const timer = setTimeout(() => this.closeLogin(provider), Math.min(2_147_483_647, Math.max(0, expiresAt - this.now())))
+      this.logins.set(provider, { server, expiresAt, url: value.url, timer })
       return { url: value.url, expiresAt: value.expiresAt }
     } catch (error) {
       server.close()
       if (error instanceof FleetControlError) throw error
-      throw new FleetControlError(502, `Claude login could not start: ${reason(error)}`)
+      throw new FleetControlError(502, `${SUBSCRIPTION_LOGINS[provider].login} login could not start: ${reason(error)}`)
     }
   }
 
-  async claudeLoginStatus(): Promise<z.infer<typeof ClaudeStatus>> {
-    if (this.claude === undefined) return { state: 'idle' }
+  /**
+   * Read the progress of a subscription sign-in; one that ended closes its callback listener.
+   * @param provider The proxy's OAuth provider for the subscription.
+   * @returns `idle` when no sign-in is pending here.
+   */
+  async subscriptionLoginStatus(provider: SubscriptionProvider): Promise<z.infer<typeof LoginStatus>> {
+    if (!this.logins.has(provider)) return { state: 'idle' }
     const session = this.authenticatedGatewaySession()
     try {
-      const value = await requestJson(gatewayApi(session.url, 'model-proxy/claude/status'), ClaudeStatus, {
+      const value = await requestJson(gatewayApi(session.url, `model-proxy/${provider}/status`), LoginStatus, {
         headers: { accept: 'application/json', 'x-orchestrator-request': '1',
           'x-dsh-superagent-native': session.token },
       })
-      if (value.state === 'connected' || value.state === 'error' || value.state === 'idle') this.closeClaude()
+      if (value.state === 'connected' || value.state === 'error' || value.state === 'idle') this.closeLogin(provider)
       return value
     } catch (error) {
-      throw new FleetControlError(502, `Claude login status is unavailable: ${reason(error)}`)
+      throw new FleetControlError(502, `${SUBSCRIPTION_LOGINS[provider].login} login status is unavailable: ${reason(error)}`)
     }
   }
 
-  async cancelClaudeLogin(): Promise<{ cancelled: boolean }> {
-    if (this.claude === undefined) return { cancelled: false }
+  /**
+   * Cancel a pending subscription sign-in and close its callback listener.
+   * @param provider The proxy's OAuth provider for the subscription.
+   * @returns Whether a sign-in was pending.
+   */
+  async cancelSubscriptionLogin(provider: SubscriptionProvider): Promise<{ cancelled: boolean }> {
+    if (!this.logins.has(provider)) return { cancelled: false }
     const session = this.authenticatedGatewaySession()
     try {
-      const value = await requestJson(gatewayApi(session.url, 'model-proxy/claude/session'), z.object({
+      const value = await requestJson(gatewayApi(session.url, `model-proxy/${provider}/session`), z.object({
         cancelled: z.boolean(),
       }), {
         method: 'DELETE',
         headers: { accept: 'application/json', 'x-orchestrator-request': '1',
           'x-dsh-superagent-native': session.token },
       })
-      this.closeClaude()
+      this.closeLogin(provider)
       return value
     } catch (error) {
-      throw new FleetControlError(502, `Claude login cancellation failed: ${reason(error)}`)
+      throw new FleetControlError(502, `${SUBSCRIPTION_LOGINS[provider].login} login cancellation failed: ${reason(error)}`)
     }
   }
 
   /**
-   * Remove one Anthropic account from the signed-in user's model proxy pool.
-   * @param id Credential file name reported in `anthropicAccounts[].id`.
+   * Remove one subscription account from the signed-in user's model proxy.
+   * @param provider The proxy's OAuth provider for the subscription.
+   * @param id Credential file name reported in `anthropicAccounts[].id` or `openaiAccounts[].id`.
    * @returns Removal acknowledgement.
    */
-  async removeAnthropicAccount(id: string): Promise<{ removed: true }> {
+  async removeSubscriptionAccount(provider: SubscriptionProvider, id: string): Promise<{ removed: true }> {
     const session = this.authenticatedGatewaySession()
     try {
-      return await requestJson(gatewayApi(session.url, `model-proxy/claude/accounts/${encodeURIComponent(id)}`),
+      return await requestJson(gatewayApi(session.url, `model-proxy/${provider}/accounts/${encodeURIComponent(id)}`),
         z.object({ removed: z.literal(true) }), {
           method: 'DELETE',
           headers: { accept: 'application/json', 'x-orchestrator-request': '1',
             'x-dsh-superagent-native': session.token },
         })
     } catch (error) {
-      throw new FleetControlError(502, `Anthropic account removal failed: ${reason(error)}`)
+      throw new FleetControlError(502, `${SUBSCRIPTION_LOGINS[provider].account} account removal failed: ${reason(error)}`)
     }
   }
 
   dispose(): void {
-    this.closeClaude()
+    for (const provider of [...this.logins.keys()]) this.closeLogin(provider)
   }
 
-  private async bindClaudeCallback(): Promise<Server> {
+  private async bindCallback(provider: SubscriptionProvider): Promise<Server> {
+    const port = this.options.callbackPorts?.[provider] ?? SUBSCRIPTION_LOGINS[provider].port
     const server = createServer((request, response) => {
-      void this.handleClaudeCallback(request.url ?? '/', response)
+      void this.handleCallback(provider, request.url ?? '/', response)
     })
     try {
       await new Promise<void>((resolve, reject) => {
         const failure = (error: NodeJS.ErrnoException): void => reject(error)
         server.once('error', failure)
-        server.listen(this.options.claudeCallbackPort ?? 54_545, '127.0.0.1', () => {
+        server.listen(port, '127.0.0.1', () => {
           server.off('error', failure)
           resolve()
         })
@@ -1179,34 +1211,34 @@ export class Fleet {
     } catch (error) {
       server.close()
       const code = (error as NodeJS.ErrnoException).code
-      const port = this.options.claudeCallbackPort ?? 54_545
       throw new FleetControlError(409, code === 'EADDRINUSE'
-        ? `Port ${port} is already in use. Close the other Claude sign-in window and try again.`
-        : `Could not open the Claude callback listener: ${reason(error)}`)
+        ? `Port ${port} is already in use. ${SUBSCRIPTION_LOGINS[provider].busy}`
+        : `Could not open the ${SUBSCRIPTION_LOGINS[provider].login} callback listener: ${reason(error)}`)
     }
   }
 
-  private async handleClaudeCallback(raw: string, response: ServerResponse): Promise<void> {
+  private async handleCallback(provider: SubscriptionProvider, raw: string, response: ServerResponse): Promise<void> {
     const url = new URL(raw, 'http://127.0.0.1')
-    if (url.pathname !== '/callback') {
-      claudePage(response, 404, 'Not found', 'This is not a Claude authorization callback.')
+    if (url.pathname !== SUBSCRIPTION_LOGINS[provider].path) {
+      callbackPage(response, 404, 'Not found', `This is not a ${SUBSCRIPTION_LOGINS[provider].login} authorization callback.`)
       return
     }
-    if (this.claude === undefined || this.claude.expiresAt <= this.now()) {
-      claudePage(response, 410, 'Sign-in expired', 'Return to DeepSeek Harness and start again.')
-      this.closeClaude()
+    const pending = this.logins.get(provider)
+    if (pending === undefined || pending.expiresAt <= this.now()) {
+      callbackPage(response, 410, 'Sign-in expired', 'Return to DeepSeek Harness and start again.')
+      this.closeLogin(provider)
       return
     }
     const code = url.searchParams.get('code') ?? undefined
     const error = url.searchParams.get('error') ?? undefined
     const state = url.searchParams.get('state') ?? undefined
     if (state === undefined || code === undefined && error === undefined) {
-      claudePage(response, 400, 'Incomplete authorization', 'Return to DeepSeek Harness and start again.')
+      callbackPage(response, 400, 'Incomplete authorization', 'Return to DeepSeek Harness and start again.')
       return
     }
     const session = this.authenticatedGatewaySession()
     try {
-      await requestJson(gatewayApi(session.url, 'model-proxy/claude/callback'), z.object({
+      await requestJson(gatewayApi(session.url, `model-proxy/${provider}/callback`), z.object({
         accepted: z.literal(true),
       }), {
         method: 'POST',
@@ -1214,19 +1246,20 @@ export class Fleet {
           'x-orchestrator-request': '1', 'x-dsh-superagent-native': session.token },
         body: JSON.stringify({ state, ...code === undefined ? {} : { code }, ...error === undefined ? {} : { error } }),
       }, [202])
-      claudePage(response, 200, 'Authorization received',
+      callbackPage(response, 200, 'Authorization received',
         'Return to DeepSeek Harness. The connection will finish automatically; you can close this tab.')
     } catch {
-      claudePage(response, 400, 'Authorization could not be completed',
+      callbackPage(response, 400, 'Authorization could not be completed',
         'Return to DeepSeek Harness, check the connection state, and start again.')
     }
   }
 
-  private closeClaude(): void {
-    if (this.claude === undefined) return
-    clearTimeout(this.claude.timer)
-    this.claude.server.close()
-    this.claude = undefined
+  private closeLogin(provider: SubscriptionProvider): void {
+    const pending = this.logins.get(provider)
+    if (pending === undefined) return
+    clearTimeout(pending.timer)
+    pending.server.close()
+    this.logins.delete(provider)
   }
 
   private now(): number {
@@ -1305,7 +1338,7 @@ export class Fleet {
   }
 }
 
-function claudePage(response: ServerResponse, status: number, heading: string, detail: string): void {
+function callbackPage(response: ServerResponse, status: number, heading: string, detail: string): void {
   const escape = (value: string): string => value.replace(/[&<>"']/g, character => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[character]!)

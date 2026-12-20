@@ -37,6 +37,7 @@ const modelProxyStatus = vi.fn(async () => ({
   ],
   deployments: [{ id: 'inference-support-loop', keyConfigured: true }],
   anthropicAccounts: [] as { id: string; name: string; state: string; sharedPool: boolean; prefix: string }[],
+  openaiAccounts: [] as { id: string; name: string; state: string; sharedPool: boolean; prefix: string; plan?: string }[],
 }))
 const createModelProxyKey = vi.fn(async () => ({
   id: 'inference-support-loop',
@@ -314,6 +315,56 @@ it('replaces the pooled Anthropic profile with account profiles once the shared 
     models: expect.arrayContaining([expect.objectContaining({ id: 'bob/claude-opus-5-5' })]) })
 })
 
+it('adds one provider per connected OpenAI account with the GPT models its plan serves, beside the pooled Anthropic profile', async () => {
+  const proxied = { ...structuredClone(profile), baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_EXISTING' }
+  described = { writable: true, namespaces: [{ ns: 'llm-pi-ai', value: { providers: { claude: proxied } },
+    user: { providers: { claude: proxied } }, revision: 4 }] }
+  const status = await modelProxyStatus()
+  const providers = [{ id: 'claude', label: 'Anthropic', state: 'missing' }, { id: 'codex', label: 'ChatGPT', state: 'connected' }]
+  const accounts = [
+    { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob',
+      plan: 'plus' },
+    { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'connected', sharedPool: false,
+      prefix: 'carol', plan: 'free' },
+    { id: 'codex-9c0d1e2f-dave@example.com-pro.json', name: 'dave@example.com', state: 'auth-expired', sharedPool: false,
+      prefix: 'dave', plan: 'pro' },
+    { id: 'codex-3a4b5c6d-erin@example.com-pro.json', name: 'erin@example.com', state: 'connected', sharedPool: true, prefix: '' },
+  ]
+  modelProxyStatus.mockResolvedValueOnce({ ...status, providers, openaiAccounts: accounts })
+  expect(await syncProxyProviders(fleet)).toEqual([{ id: 'inference-support-loop', added: ['codex-bob', 'codex-carol'] }])
+  expect(createModelProxyKey).not.toHaveBeenCalled()
+  const profiles = providersOf()
+  // No Anthropic account has a profile of its own, so the pooled one stays though its pool is empty.
+  expect(Object.keys(profiles).sort()).toEqual(['claude', 'codex-bob', 'codex-carol'])
+  expect(profiles['codex-bob']).toMatchObject({ displayName: 'ChatGPT · bob@example.com', api: 'openai-completions',
+    baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_EXISTING',
+    compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'openai' } })
+  const models = profiles['codex-bob']!.models as Array<{ id: string; contextWindow: number; reasoningEfforts: Record<string, string> }>
+  expect(models.map(model => [model.id, model.contextWindow])).toEqual([
+    ['bob/gpt-6.1-sol', 272000], ['bob/gpt-6.1-terra', 500000], ['bob/gpt-5.6-sol', 372000]])
+  expect(models[0]!.reasoningEfforts).toEqual({ low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' })
+  expect((profiles['codex-carol']!.models as Array<{ id: string }>).map(model => model.id)).toEqual(['carol/gpt-6.1-terra'])
+
+  modelProxyStatus.mockResolvedValueOnce({ ...status, providers, openaiAccounts: [] })
+  expect(await syncProxyProviders(fleet)).toEqual([{ id: 'inference-support-loop', added: [] }])
+  expect(Object.keys(providersOf())).toEqual(['claude'])
+})
+
+it('routes a metered Ticket through an OpenAI account\'s profile, whose prefixed models the meter forwards to the proxy', async () => {
+  const proxied = { ...structuredClone(profile), baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_EXISTING' }
+  described = { writable: true, namespaces: [{ ns: 'llm-pi-ai', value: { providers: { claude: proxied } },
+    user: { providers: { claude: proxied } }, revision: 4 }] }
+  const status = await modelProxyStatus()
+  modelProxyStatus.mockResolvedValueOnce({ ...status, openaiAccounts: [{ id: 'codex-1a2b3c4d-bob@example.com-plus.json',
+    name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob', plan: 'plus' }] })
+  await syncProxyProviders(fleet)
+  await expect(setTicketProvider(target, 'http://127.0.0.1:8317/v1', TICKET, 'codex-bob',
+    { baseURL: 'http://127.0.0.1:8411/v1', key: METER_KEY })).resolves.toBe(TICKET_PROFILE)
+  expect(providersOf()[TICKET_PROFILE]).toEqual({ ...providersOf()['codex-bob'], displayName: 'ChatGPT · bob@example.com · Ticket 01234567',
+    baseURL: 'http://127.0.0.1:8411/v1', apiKeyEnv: TICKET_REF })
+  expect((providersOf()[TICKET_PROFILE]!.models as Array<{ id: string }>)[0]!.id).toBe('bob/gpt-6.1-sol')
+})
+
 it('gives account profiles a new protected proxy key on a deployment without a proxied profile', async () => {
   emptyDeployment()
   const status = await modelProxyStatus()
@@ -338,7 +389,8 @@ it('reports one deployment\'s failure without stopping the others, and adds noth
   native.nativePeerRpc.mockClear()
   modelProxyStatus.mockRejectedValueOnce(new Error('Gateway sign-in required'))
   expect(await syncProxyProviders(fleet)).toEqual([])
-  modelProxyStatus.mockResolvedValueOnce({ status: 'unavailable', baseURL: '', providers: [], deployments: [], anthropicAccounts: [] })
+  modelProxyStatus.mockResolvedValueOnce({ status: 'unavailable', baseURL: '', providers: [], deployments: [], anthropicAccounts: [],
+    openaiAccounts: [] })
   expect(await syncProxyProviders(fleet)).toEqual([])
   expect(native.nativePeerRpc).not.toHaveBeenCalled()
 })

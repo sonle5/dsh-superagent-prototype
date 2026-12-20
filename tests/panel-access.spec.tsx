@@ -159,12 +159,90 @@ it('opens one browser window for Claude and polls the existing callback listener
   expect(text()).toContain(zh.accessAuthExpired.split('{expiresAt}')[0])
   await click(zh.accessClaudeReconnect)
   expect(opened.location.replace).toHaveBeenCalledWith('https://claude.example/authorize')
-  expect(server.claudeLogin.state).toBe('waiting')
+  expect(server.logins.claude.state).toBe('waiting')
   expect(text()).toContain(zh.accessClaudeWaiting)
-  server.claudeLogin = { state: 'connected' }
+  server.logins.claude = { state: 'connected' }
   server.modelProxy.providers = server.modelProxy.providers.map(item => item.id === 'claude' ? { ...item, state: 'connected' } : item)
   await vi.waitFor(() => expect(text()).toContain(zh.accessClaudeLinked), { timeout: 3_500 })
   expect(server.requests.some(request => request.path.includes('/model-proxy/providers/'))).toBe(false)
+})
+
+const chatgptCard = () => all('.dt-access-card').find(item => item.querySelector('.dt-card-title')?.textContent === 'ChatGPT')!
+
+it('signs in with ChatGPT in one browser window, waits for it alone, and lists the account with its plan', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  const opened = { opener: {}, location: { replace: vi.fn() }, close: vi.fn() }
+  vi.stubGlobal('open', vi.fn(() => opened))
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  accessPage()
+  await mount()
+  await click(find(zh.accessChatGPTConnect, '.dt-access-card button'))
+  expect(window.open).toHaveBeenCalledWith('about:blank', 'dsh-codex-login')
+  expect(opened.location.replace).toHaveBeenCalledWith('https://codex.example/authorize')
+  expect(server.logins).toEqual({ claude: { state: 'idle' }, codex: { state: 'waiting' } })
+  expect(chatgptCard().textContent).toContain(zh.accessChatGPTWaiting)
+  expect(chatgptCard().textContent).toContain(zh.accessChatGPTLink)
+  // One sign-in at a time: the Anthropic card waits until this one ends.
+  const anthropic = all('.dt-access-card').find(item => item.querySelector('.dt-card-title')?.textContent === 'Anthropic')!
+  expect(anthropic.querySelector<HTMLButtonElement>('.dt-row-buttons button')!.disabled).toBe(true)
+
+  server.logins.codex = { state: 'connected' }
+  server.modelProxy.providers = server.modelProxy.providers.map(item => item.id === 'codex' ? { ...item, state: 'connected' } : item)
+  server.modelProxy.openaiAccounts = [{ id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected',
+    sharedPool: false, prefix: 'bob', plan: 'plus' }]
+  await vi.waitFor(() => expect(text()).toContain(zh.accessChatGPTLinked), { timeout: 3_500 })
+  await vi.waitFor(() => expect(chatgptCard().querySelector(`[aria-label="${zh.accessOpenAIAccounts}"]`)?.textContent)
+    .toContain('bob@example.com'))
+  expect(chatgptCard().textContent).toContain('plus')
+  expect(chatgptCard().querySelector('.dt-row-buttons button')?.textContent).toBe(zh.accessOpenAIAddAccount)
+  expect(server.requests.filter(request => request.path.startsWith('gateway/model-proxy/claude/'))).toEqual([])
+})
+
+it('cancels a pending ChatGPT sign-in through its own session route', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  vi.stubGlobal('open', vi.fn(() => null))
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  accessPage()
+  await mount()
+  await click(find(zh.accessChatGPTConnect, '.dt-access-card button'))
+  await click(find(zh.accessChatGPTCancel, '.dt-access-card button'))
+  expect(server.requests).toContainEqual(expect.objectContaining({ method: 'DELETE', path: 'gateway/model-proxy/codex/session' }))
+  expect(server.logins.codex.state).toBe('idle')
+  await vi.waitFor(() => expect(chatgptCard().querySelector('.dt-row-buttons button')?.textContent).toBe(zh.accessChatGPTConnect))
+})
+
+it('asks to sign in to ChatGPT again once its accounts expired, marks an account unprefixed ids reach, and removes one after confirmation', async () => {
+  server.gatewayStatus = {
+    configured: true, url: 'https://superagent.example', organization: 'example-org', login: 'fixture-user', person: true,
+  }
+  server.modelProxy.providers = server.modelProxy.providers.map(item => item.id === 'codex'
+    ? { ...item, state: 'auth-expired', expiresAt: '2026-01-01T00:00:00Z' } : item)
+  server.modelProxy.openaiAccounts = [
+    { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'auth-expired', sharedPool: false,
+      prefix: 'bob', plan: 'plus' },
+    { id: 'codex-5e6f7a8b-carol@example.com-pro.json', name: 'carol@example.com', state: 'auth-expired', sharedPool: true,
+      prefix: '', prefixError: 'Prefix assignment failed with HTTP 500', plan: 'pro' },
+  ]
+  accessPage()
+  await mount()
+  const card = chatgptCard()
+  expect(card.querySelector('.dt-row-buttons button')?.textContent).toBe(zh.accessChatGPTReconnect)
+  expect(card.textContent).toContain(zh.accessChatGPTAuthExpired.split('{expiresAt}')[0])
+  const rows = [...card.querySelectorAll<HTMLElement>('.dt-access-accounts li')]
+  expect(rows.map(row => row.textContent?.includes(zh.accessOpenAIUnprefixed))).toEqual([false, true])
+  expect(rows[1]!.textContent).toContain(zh.accessOpenAINoPrefix)
+  await click(rows[1]!.querySelector('button')!)
+  expect(server.requests).not.toContainEqual(expect.objectContaining({ method: 'DELETE',
+    path: 'gateway/model-proxy/codex/accounts/codex-5e6f7a8b-carol@example.com-pro.json' }))
+  await click(find(zh.confirm))
+  expect(server.requests).toContainEqual(expect.objectContaining({ method: 'DELETE',
+    path: 'gateway/model-proxy/codex/accounts/codex-5e6f7a8b-carol@example.com-pro.json' }))
+  expect([...chatgptCard().querySelectorAll('.dt-access-accounts li')].map(item => item.querySelector('span')?.textContent))
+    .toEqual(['bob@example.com'])
 })
 
 it('removes one Anthropic account from the pool only after confirmation', async () => {

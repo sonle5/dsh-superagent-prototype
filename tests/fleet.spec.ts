@@ -507,9 +507,9 @@ it('receives a Claude callback on the local listener and forwards only the one-t
   await new Promise<void>(resolve => callbackProbe.listen(0, '127.0.0.1', resolve))
   const callbackPort = (callbackProbe.address() as AddressInfo).port
   await new Promise<void>(resolve => callbackProbe.close(() => resolve()))
-  const fleet = new Fleet(state, { claudeCallbackPort: callbackPort })
+  const fleet = new Fleet(state, { callbackPorts: { claude: callbackPort } })
   try {
-    await fleet.startClaudeLogin()
+    await fleet.startSubscriptionLogin('claude')
     const success = await fetch(`http://127.0.0.1:${callbackPort}/callback?state=oauth-state-value&code=one-time-code`)
     expect(success.status).toBe(200)
     expect(await success.text()).toContain('Authorization received')
@@ -526,8 +526,8 @@ it('reports an occupied Claude callback port before starting a provider login', 
   const occupied = createServer()
   servers.push(occupied)
   await new Promise<void>(resolve => occupied.listen(0, '127.0.0.1', resolve))
-  const fleet = new Fleet(state, { claudeCallbackPort: (occupied.address() as AddressInfo).port })
-  await expect(fleet.startClaudeLogin()).rejects.toMatchObject({
+  const fleet = new Fleet(state, { callbackPorts: { claude: (occupied.address() as AddressInfo).port } })
+  await expect(fleet.startSubscriptionLogin('claude')).rejects.toMatchObject({
     status: 409,
     message: `Port ${(occupied.address() as AddressInfo).port} is already in use. Close the other Claude sign-in window and try again.`,
   })
@@ -554,9 +554,9 @@ it('refuses a Claude callback after its pending login expires', async () => {
   await new Promise<void>(resolve => callbackProbe.listen(0, '127.0.0.1', resolve))
   const callbackPort = (callbackProbe.address() as AddressInfo).port
   await new Promise<void>(resolve => callbackProbe.close(() => resolve()))
-  const fleet = new Fleet(state, { claudeCallbackPort: callbackPort, now: () => now })
+  const fleet = new Fleet(state, { callbackPorts: { claude: callbackPort }, now: () => now })
   try {
-    await fleet.startClaudeLogin()
+    await fleet.startSubscriptionLogin('claude')
     now += 2_000
     const expired = await fetch(`http://127.0.0.1:${callbackPort}/callback?state=oauth-state-value&code=one-time-code`)
     expect(expired.status).toBe(410)
@@ -564,4 +564,74 @@ it('refuses a Claude callback after its pending login expires', async () => {
   } finally {
     fleet.dispose()
   }
+})
+
+it('receives a ChatGPT callback on its own listener path beside a pending Claude sign-in, and forwards it to the codex route', async () => {
+  const state = workspace()
+  const seen: { url: string | undefined; body: unknown }[] = []
+  const gateway = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    const connect = /^\/gateway\/api\/model-proxy\/(claude|codex)\/connect$/.exec(request.url ?? '')
+    if (connect && request.method === 'POST' && request.headers['x-dsh-superagent-native'] === 'gateway-session') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        url: `https://${connect[1]}.example/authorize`, expiresAt: '2099-01-01T00:05:00Z',
+      }))
+      return
+    }
+    if (request.url?.endsWith('/callback') && request.method === 'POST') {
+      seen.push({ url: request.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown })
+      response.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify({ accepted: true }))
+      return
+    }
+    if (request.url === '/gateway/api/model-proxy/codex/session' && request.method === 'DELETE') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ cancelled: true }))
+      return
+    }
+    response.writeHead(500).end(JSON.stringify({ error: `Unexpected gateway path: ${request.url}` }))
+  })
+  servers.push(gateway)
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({
+    version: 1, url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session',
+  }), { mode: 0o600 })
+  const ports = await Promise.all([0, 1].map(async () => {
+    const probe = createServer()
+    await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve))
+    const port = (probe.address() as AddressInfo).port
+    await new Promise<void>(resolve => probe.close(() => resolve()))
+    return port
+  }))
+  const [claudePort, codexPort] = ports as [number, number]
+  const fleet = new Fleet(state, { callbackPorts: { claude: claudePort, codex: codexPort } })
+  try {
+    expect(await fleet.startSubscriptionLogin('claude')).toMatchObject({ url: 'https://claude.example/authorize' })
+    expect(await fleet.startSubscriptionLogin('codex')).toMatchObject({ url: 'https://codex.example/authorize' })
+    // The Codex CLI client's registered redirect is /auth/callback; Claude's /callback is not an OpenAI callback.
+    expect((await fetch(`http://127.0.0.1:${codexPort}/callback?state=s&code=c`)).status).toBe(404)
+    const success = await fetch(`http://127.0.0.1:${codexPort}/auth/callback?state=openai-state-value&code=openai-code`)
+    expect(success.status).toBe(200)
+    expect(await success.text()).toContain('Authorization received')
+    expect(seen).toEqual([{ url: '/gateway/api/model-proxy/codex/callback', body: { state: 'openai-state-value', code: 'openai-code' } }])
+    expect(await fleet.cancelSubscriptionLogin('codex')).toEqual({ cancelled: true })
+    expect(await fleet.subscriptionLoginStatus('codex')).toEqual({ state: 'idle' })
+    // The Claude sign-in is still pending and receives its own callback.
+    expect((await fetch(`http://127.0.0.1:${claudePort}/callback?state=claude-state&code=claude-code`)).status).toBe(200)
+    expect(seen.map(item => item.url)).toEqual(['/gateway/api/model-proxy/codex/callback', '/gateway/api/model-proxy/claude/callback'])
+  } finally {
+    fleet.dispose()
+  }
+})
+
+it('names a running codex login as a likely holder of the ChatGPT callback port', async () => {
+  const state = workspace()
+  const occupied = createServer()
+  servers.push(occupied)
+  await new Promise<void>(resolve => occupied.listen(0, '127.0.0.1', resolve))
+  const port = (occupied.address() as AddressInfo).port
+  const fleet = new Fleet(state, { callbackPorts: { codex: port } })
+  await expect(fleet.startSubscriptionLogin('codex')).rejects.toMatchObject({
+    status: 409,
+    message: `Port ${port} is already in use. Close the other ChatGPT sign-in window, or a running \`codex login\`, and try again.`,
+  })
 })
