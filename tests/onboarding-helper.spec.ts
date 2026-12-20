@@ -387,6 +387,42 @@ it('plans a protected model proxy on a dedicated Linux identity', async () => {
   expect(plan.unitContent).toContain(`ReadWritePaths=${baseDir}/model-proxies/alice`)
 })
 
+it('creates a model proxy that forces model prefixes and keeps an existing proxy\'s setting', () => {
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    'import yaml',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'helper = module["ensure_model_proxy"].__globals__',
+    // The steps that need root: the proxy user, ownership, backups, systemd and the unit file.
+    'helper["create_model_proxy_user"] = lambda *_args: None',
+    'helper["chown_proxy_tree"] = lambda *_args: None',
+    'helper["backup_proxy_state"] = lambda *_args: None',
+    'helper["run_checked"] = lambda _command: None',
+    'helper["subprocess"] = types.SimpleNamespace(DEVNULL=None, run=lambda *_args, **_kwargs: types.SimpleNamespace(stdout=b""))',
+    'helper["management_request"] = lambda *_args, **_kwargs: []',
+    'write = helper["write"]',
+    'helper["write"] = lambda path, content, **_options: None if str(path).startswith("/etc/") else write(path, content)',
+    'with tempfile.TemporaryDirectory() as base:',
+    '    request = {"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", "checkout": "/opt/dsh-superagent",',
+    '               "baseDir": base, "modelProxy": {"binary": sys.executable, "portRange": {"start": 8317, "end": 9316}}}',
+    '    state = Path(base) / "model-proxies" / "alice"',
+    '    module["ensure_model_proxy"](request, False)',
+    '    created = yaml.safe_load((state / "config.yaml").read_text())',
+    '    forces = [module["model_proxy_forces_prefix"](state)]',
+    '    (state / "config.yaml").write_text(yaml.safe_dump({"port": created["port"], "routing": {"force-model-prefix": False}}))',
+    '    module["ensure_model_proxy"](request, False)',
+    '    forces.append(module["model_proxy_forces_prefix"](state))',
+    '    kept = yaml.safe_load((state / "config.yaml").read_text())',
+    '    print(json.dumps({"created": created, "kept": kept, "forces": forces}))',
+  ].join('\n')], { encoding: 'utf8' }))
+  expect(result).toMatchObject({
+    created: { 'force-model-prefix': true, host: '127.0.0.1' },
+    kept: { routing: { 'force-model-prefix': false }, host: '127.0.0.1' },
+    forces: [true, false],
+  })
+})
+
 it('derives a short model-proxy user for long GitHub logins', async () => {
   const result = await run({
     operation: 'model-proxy', action: 'ensure', login: 'A'.repeat(39),

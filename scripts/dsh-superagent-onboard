@@ -671,7 +671,10 @@ def ensure_model_proxy(request, dry):
                 if not isinstance(data, dict):
                     raise OnboardingError("model proxy config must be a YAML mapping")
             else:
-                data = {}
+                # A new proxy forces model prefixes: a prefixed subscription account serves only "<prefix>/<model>",
+                # so a ChatGPT account never answers the bare model ids of the OpenAI API key. CLIProxyAPI v8 reads
+                # this legacy key, like the others written here, and moves it under routing when it saves the config.
+                data = {"force-model-prefix": True}
             management_secret_path = state / "management-secret"
             if management_secret_path.exists():
                 management_secret = management_secret_path.read_text().strip()
