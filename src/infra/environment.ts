@@ -256,12 +256,14 @@ const markWrites = (cli: string): string => [
  *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval, and so is
  *   a check run that concluded `action_required`, GitHub's word for waiting on a person, which this approval is. A login
  *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
+ * - an approval while a pull request that the body names as `owner/repo#N` or `#N`, in a sentence saying it merges (or
+ *   must merge) first, has not merged; a named issue is skipped;
  * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
  *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
  *   state, such as requesting changes after a check failed on an approved commit, is let through, since GitHub cannot change
  *   the state of a submitted review. Dismissed and pending reviews do not count.
  * The reviewed commit is the API request's `commit_id`, or the pull request's head. The command stops when the pull request,
- * the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
+ * its body, a pull request it says merges first, the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
  * a present `commit_id`, empty included, is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
  * for an `--input` file.
  *
@@ -385,6 +387,16 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     '    if [ -n "$open" ]; then',
     '      refuse "the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish."',
     '    fi',
+    `    body=$(${cli} api "repos/$repopath/pulls/$number" --jq .body) ||`,
+    "      refuse 'could not read the body of the pull request, so the approval was not sent.'",
+    `    for ref in $(printf '%s\\n' "$body" | tr '\\n' ' ' | grep -oiE '[^.]*merges? first' | grep -oE '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+'); do`,
+    '      case $ref in "#"*) ref=$repopath$ref;; esac',
+    `      merged=$(${cli} api "repos/\${ref%#*}/issues/\${ref##*#}" --jq 'if .pull_request then .pull_request.merged_at // "" else "issue" end') ||`,
+    '        refuse "could not read $ref, which this pull request says merges first, so the approval was not sent."',
+    '      if [ -z "$merged" ]; then',
+    '        refuse "$ref, which this pull request says merges first, has not merged, so the approval was not sent. Request changes that name it and its head, and review again once it has merged."',
+    '      fi',
+    '    done',
     '  fi',
     `  reviews=$(${cli} api "repos/$repopath/pulls/$number/reviews" --paginate --jq ${shellQuote(reviewsOf)}) ||`,
     "    refuse 'could not read the reviews of the pull request, so the review was not sent.'",

@@ -193,6 +193,34 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [], [])
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
+  it('refuse an approval while a pull request the body says merges first has not merged, and send it once each has', async () => {
+    const log = join(dir, 'gh.log')
+    const shim = join(workerBin(dir), 'gh')
+    // Across a line break, pull request 7's body says x/y#6 merges first in a sentence that also names issue x/y#5; the next
+    // sentence names #9, and the last says #8 of its own repository must merge first.
+    const body = ['Refs x/y#5 and its compiler PR, x/y#6 (head `c78064fb`),', 'which merges first. See #9.', 'It also needs #8, which must merge first.']
+    const issue = (path: string, value: object | 'unreadable') => value === 'unreadable' ? `  "api repos/${path} --jq "*) exit 1;;`
+      : `  "api repos/${path} --jq "*) shift 3; echo '${JSON.stringify(value)}' | jq -r "$1";;`
+    const setup = async (six: object | 'unreadable', eight: object) => {
+      const cases = [`  "api repos/o/r/pulls/7 --jq .body") printf '%s\\n' ${body.map(line => `'${line}'`).join(' ')};;`,
+        issue('x/y/issues/5', {}), issue('x/y/issues/6', six), issue('o/r/issues/8', eight)]
+      const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow').replace('  *) for arg;', `${cases.join('\n')}\n  *) for arg;`)}`)
+      await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
+    }
+    const merged = { pull_request: { merged_at: '2026-12-20T13:47:38Z' } }, open = { pull_request: { merged_at: null } }
+    await setup(open, merged)
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '',
+      stderr: expect.stringContaining('x/y#6, which this pull request says merges first, has not merged') })
+    await setup(merged, open)
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('o/r#8, which this pull request says merges first, has not merged') })
+    await setup('unreadable', merged)
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('could not read x/y#6') })
+    await setup(merged, merged)
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+    expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Waits for x/y#6'])).stdout).toContain('pr|review|7|--request-changes|')
+    expect(readFileSync(log, 'utf8')).toContain('api repos/x/y/issues/5 --jq')
+    expect(readFileSync(log, 'utf8')).not.toContain('issues/9')
+  })
   it('refuse an approval while a head-commit check that is no review gate fails or still runs', async () => {
     const shim = join(workerBin(dir), 'gh')
     const gates = ['weighted approval decision', 'weighted approval']
@@ -314,8 +342,8 @@ describe('worker shims', () => {
     const bin = workerBin(dir)
     const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
     expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
-    // Each of the five lookups and the review runs the wrapper once; none passes through the shim again.
-    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(6)
+    // Each of the six lookups and the review runs the wrapper once; none passes through the shim again.
+    expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(7)
     program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
     await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
       .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
