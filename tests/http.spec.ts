@@ -299,8 +299,12 @@ it('lets the signed-in controller call protected model-proxy routes and forwards
       providers: [{ id: 'one-nexus', label: 'OneNexus', state: 'configured' }],
       deployments: [],
       anthropicAccounts: [],
+      openaiAccounts: [],
     },
   })
+  // A subscription route answers for the providers the proxy signs in to; no ChatGPT sign-in is pending here.
+  expect(await call('GET', 'gateway/model-proxy/codex/status')).toEqual({ status: 200, body: { state: 'idle' } })
+  expect(await call('POST', 'gateway/model-proxy/gemini/connect')).toEqual({ status: 404, body: { error: 'Unknown operation' } })
   const signedOut = serveControl(state, '127.0.0.1', () => 401)
   expect(await signedOut('GET', 'gateway/model-proxy')).toEqual({
     status: 401,

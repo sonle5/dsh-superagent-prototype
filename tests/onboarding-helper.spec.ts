@@ -387,6 +387,42 @@ it('plans a protected model proxy on a dedicated Linux identity', async () => {
   expect(plan.unitContent).toContain(`ReadWritePaths=${baseDir}/model-proxies/alice`)
 })
 
+it('creates a model proxy that forces model prefixes and keeps an existing proxy\'s setting', () => {
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    'import yaml',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'helper = module["ensure_model_proxy"].__globals__',
+    // The steps that need root: the proxy user, ownership, backups, systemd and the unit file.
+    'helper["create_model_proxy_user"] = lambda *_args: None',
+    'helper["chown_proxy_tree"] = lambda *_args: None',
+    'helper["backup_proxy_state"] = lambda *_args: None',
+    'helper["run_checked"] = lambda _command: None',
+    'helper["subprocess"] = types.SimpleNamespace(DEVNULL=None, run=lambda *_args, **_kwargs: types.SimpleNamespace(stdout=b""))',
+    'helper["management_request"] = lambda *_args, **_kwargs: []',
+    'write = helper["write"]',
+    'helper["write"] = lambda path, content, **_options: None if str(path).startswith("/etc/") else write(path, content)',
+    'with tempfile.TemporaryDirectory() as base:',
+    '    request = {"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", "checkout": "/opt/dsh-superagent",',
+    '               "baseDir": base, "modelProxy": {"binary": sys.executable, "portRange": {"start": 8317, "end": 9316}}}',
+    '    state = Path(base) / "model-proxies" / "alice"',
+    '    module["ensure_model_proxy"](request, False)',
+    '    created = yaml.safe_load((state / "config.yaml").read_text())',
+    '    forces = [module["model_proxy_forces_prefix"](state)]',
+    '    (state / "config.yaml").write_text(yaml.safe_dump({"port": created["port"], "routing": {"force-model-prefix": False}}))',
+    '    module["ensure_model_proxy"](request, False)',
+    '    forces.append(module["model_proxy_forces_prefix"](state))',
+    '    kept = yaml.safe_load((state / "config.yaml").read_text())',
+    '    print(json.dumps({"created": created, "kept": kept, "forces": forces}))',
+  ].join('\n')], { encoding: 'utf8' }))
+  expect(result).toMatchObject({
+    created: { 'force-model-prefix': true, host: '127.0.0.1' },
+    kept: { routing: { 'force-model-prefix': false }, host: '127.0.0.1' },
+    forces: [true, false],
+  })
+})
+
 it('derives a short model-proxy user for long GitHub logins', async () => {
   const result = await run({
     operation: 'model-proxy', action: 'ensure', login: 'A'.repeat(39),
@@ -417,29 +453,60 @@ it('rejects unbounded model-proxy configuration', async () => {
   expect(invalid).toMatchObject({ code: 1, stderr: expect.stringContaining('absolute path') })
 })
 
-it('defaults Claude login expiry when the proxy omits it', () => {
+it('starts each subscription sign-in through its own proxy OAuth provider and defaults its expiry when the proxy omits it', () => {
   const result = JSON.parse(execFileSync('python3', ['-c', [
     'import json, runpy',
     `module = runpy.run_path(${JSON.stringify(script)})`,
-    'overrides = module["claude_start"].__globals__',
+    'overrides = module["subscription_start"].__globals__',
     'overrides["config"] = lambda _request: ('
       + '"gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
     'overrides["model_proxy_plan"] = lambda _login, _base: ("model-user", "/tmp", None, {})',
-    'overrides["management_request"] = lambda _state, _method, _suffix: {'
-      + '"status": "ok", "url": "https://claude.example/authorize", "state": "state-token", "expires_at": None}',
-    'value = module["claude_start"]({'
-      + '"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", '
-      + '"checkout": "/opt/dsh-superagent", "baseDir": "/tmp"'
-      + '}, False)',
-    'print(json.dumps(value))',
-  ].join('\n')], { encoding: 'utf8' }))
+    'calls = []',
+    'def management_request(_state, method, suffix):',
+    '    calls.append([method, suffix])',
+    '    return {"status": "ok", "url": "https://login.example/authorize", "state": "state-token", "expires_at": None}',
+    'overrides["management_request"] = management_request',
+    'request = {"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", '
+      + '"checkout": "/opt/dsh-superagent", "baseDir": "/tmp"}',
+    'handlers = {"claude": module["subscription_start"], "codex": module["subscription_start"]}',
+    'print(json.dumps({"logins": {provider: start(request, False, provider) for provider, start in handlers.items()}, '
+      + '"calls": calls}))',
+  ].join('\n')], { encoding: 'utf8' })) as { logins: Record<string, { url: string; state: string; expiresAt: string }>
+    calls: string[][] }
 
-  expect(result).toMatchObject({
-    url: 'https://claude.example/authorize',
-    state: 'state-token',
+  expect(result.calls).toEqual([['GET', '/oauth/auth-url?provider=claude'], ['GET', '/oauth/auth-url?provider=codex']])
+  for (const login of Object.values(result.logins)) {
+    expect(login).toMatchObject({ url: 'https://login.example/authorize', state: 'state-token' })
+    expect(login.expiresAt).toMatch(/Z$/)
+    expect(new Date(login.expiresAt).getTime()).toBeGreaterThan(Date.now())
+  }
+})
+
+it('hands a ChatGPT sign-in callback to the proxy as the codex provider, and refuses one without a code or error', async () => {
+  const request = {
+    operation: 'model-proxy', login: 'alice', state: 'a'.repeat(32), gatewayUser: 'gateway', gatewayGroup: 'gateway',
+    checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+    modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
+  }
+  expect(await run({ ...request, action: 'codex-callback', code: 'one-time-code' })).toMatchObject({
+    code: 0, stdout: expect.stringContaining('"accepted": true'),
   })
-  expect(result.expiresAt).toMatch(/Z$/)
-  expect(new Date(result.expiresAt).getTime()).toBeGreaterThan(Date.now())
+  expect(await run({ ...request, action: 'codex-callback' })).toMatchObject({
+    code: 1, stderr: expect.stringContaining('OAuth callback needs code or error'),
+  })
+  const callback = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'overrides = module["subscription_callback"].__globals__',
+    'overrides["config"] = lambda _request: ("gateway", "gateway", "/opt/dsh-superagent", "/tmp")',
+    'overrides["model_proxy_plan"] = lambda _login, _base: ("model-user", "/tmp", None, {})',
+    'calls = []',
+    'overrides["management_request"] = lambda _state, method, suffix, body=None: calls.append([method, suffix, body])',
+    `module["subscription_callback"]({"login": "alice", "state": ${JSON.stringify('a'.repeat(32))}, "code": "one-time-code"}, `
+      + 'False, "codex")',
+    'print(json.dumps(calls))',
+  ].join('\n')], { encoding: 'utf8' }))
+  expect(callback).toEqual([['POST', '/oauth/callback', { provider: 'codex', state: 'a'.repeat(32), code: 'one-time-code' }]])
 })
 
 it('reports expired Claude authorization as auth-expired', () => {
@@ -495,6 +562,7 @@ it('reports expired Claude authorization as auth-expired', () => {
     expect.objectContaining({ id: 'one-nexus', state: 'missing' }),
     expect.objectContaining({ id: 'openai', state: 'missing' }),
     expect.objectContaining({ id: 'claude', label: 'Anthropic', state: 'auth-expired', expiresAt: '2026-01-01T00:00:00Z' }),
+    { id: 'codex', label: 'ChatGPT', state: 'missing' },
   ])
   expect(result.anthropicAccounts).toEqual([
     { id: 'claude.json', name: 'claude', state: 'auth-expired', sharedPool: true, prefix: '',
@@ -558,21 +626,92 @@ it('gives each unprefixed Anthropic account its own stable model prefix while th
   ])
 })
 
-it('removes only an existing Anthropic credential through the proxy management API', () => {
+it('lists each OpenAI account with its plan and own prefix, apart from the Anthropic pool', () => {
   const result = JSON.parse(execFileSync('python3', ['-c', [
     'import json, runpy, tempfile',
     'from pathlib import Path',
     `module = runpy.run_path(${JSON.stringify(script)})`,
-    'overrides = module["claude_remove"].__globals__',
+    'overrides = module["model_proxy_status"].__globals__',
+    'overrides["config"] = lambda _request: ('
+      + '"gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
+    'overrides["model_proxy_config"] = lambda _request: ("/opt/cliproxyapi/cli-proxy-api", 8317, 8416)',
+    'def model_proxy_plan(_login, _base):',
+    '    return ("model-user", Path(_base) / "model-proxies" / "alice", None, {"unit": "unit.service"})',
+    'overrides["model_proxy_plan"] = model_proxy_plan',
+    'overrides["allocate_model_proxy_port"] = lambda _login, _state, _start, _end: 8317',
+    'overrides["systemctl_state"] = lambda _unit: "active"',
+    'patches = []',
+    'def management_request(_state, method, suffix, body=None):',
+    '    if suffix == "/config/access/api-keys": return []',
+    '    if suffix == "/config/api-keys/openai-compatibility": return []',
+    '    if method == "PATCH" and suffix == "/credentials/fields":',
+    '        patches.append(body)',
+    '        return {"status": "ok"}',
+    '    raise AssertionError(suffix)',
+    'overrides["management_request"] = management_request',
+    'with tempfile.TemporaryDirectory() as base:',
+    '    state = Path(base) / "model-proxies" / "alice"',
+    '    auth = state / "auth"',
+    '    auth.mkdir(parents=True)',
+    '    (state / "config.yaml").write_text("routing:\\n  force-model-prefix: true\\n")',
+    '    (auth / "claude-bob@example.com.json").write_text(json.dumps({',
+    '        "type": "claude", "email": "bob@example.com", "prefix": "bob", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z"}))',
+    '    (auth / "codex-1a2b3c4d-bob@example.com-plus.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "bob@example.com", "plan_type": "plus", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z", "last_refresh": "2098-12-31T00:00:00Z"}))',
+    '    (auth / "codex-5e6f7a8b-carol@example.com-free.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "carol@example.com", "plan_type": "free", "access_token": "opaque",',
+    '        "expired": "2026-01-01T00:00:00Z"}))',
+    '    (auth / "codex-9c0d1e2f-dave@example.com-pro.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "dave@example.com", "prefix": "dave", "disabled": True, "access_token": "opaque"}))',
+    '    value = module["model_proxy_status"]({',
+    '        "login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway",',
+    '        "checkout": "/opt/dsh-superagent", "baseDir": base, "deploymentIds": []',
+    '    }, False)',
+    '    print(json.dumps({"value": value, "patches": patches}))',
+  ].join('\n')], { encoding: 'utf8' })) as {
+    value: { providers: { id: string }[]; anthropicAccounts: unknown[]; openaiAccounts: unknown[]
+      authFiles: { name: string; provider: string }[] }
+    patches: { name: string; prefix: string }[]
+  }
+
+  // An OpenAI account may reuse an Anthropic account's prefix: the two serve no model id in common.
+  expect(result.patches).toEqual([{ name: 'codex-1a2b3c4d-bob@example.com-plus.json', prefix: 'bob' },
+    { name: 'codex-5e6f7a8b-carol@example.com-free.json', prefix: 'carol' }])
+  expect(result.value.openaiAccounts).toEqual([
+    { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false,
+      prefix: 'bob', plan: 'plus' },
+    { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'auth-expired', sharedPool: false,
+      prefix: 'carol', plan: 'free' },
+  ])
+  expect(result.value.anthropicAccounts).toEqual([
+    { id: 'claude-bob@example.com.json', name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob' },
+  ])
+  // The ChatGPT card is the best of its accounts, every one counted: OpenAI accounts form no pool.
+  expect(result.value.providers.find(item => item.id === 'codex')).toEqual({ id: 'codex', label: 'ChatGPT', state: 'connected',
+    expiresAt: '2026-01-01T00:00:00Z', lastRefreshAt: '2098-12-31T00:00:00Z' })
+  expect(result.value.providers.find(item => item.id === 'claude')).toEqual({ id: 'claude', label: 'Anthropic', state: 'missing' })
+  expect(result.value.authFiles.map(({ name, provider }) => [provider, name])).toEqual([
+    ['claude', 'claude-bob@example.com.json'], ['codex', 'codex-1a2b3c4d-bob@example.com-plus.json'],
+    ['codex', 'codex-5e6f7a8b-carol@example.com-free.json']])
+})
+
+it('removes only an existing credential of the named subscription provider through the proxy management API', () => {
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, tempfile',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'overrides = module["subscription_remove"].__globals__',
     'overrides["config"] = lambda _request: ("gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
     'def model_proxy_plan(_login, _base):',
     '    return ("model-user", Path(_base) / "model-proxies" / "alice", None, {})',
     'overrides["model_proxy_plan"] = model_proxy_plan',
     'calls = []',
     'overrides["management_request"] = lambda _state, method, suffix, _body=None: calls.append([method, suffix])',
-    'def attempt(account):',
+    'def attempt(account, provider="claude"):',
     '    try:',
-    '        return module["claude_remove"]({"login": "alice", "account": account, "baseDir": base}, False)',
+    '        return module["subscription_remove"]({"login": "alice", "account": account, "baseDir": base}, False, provider)',
     '    except module["OnboardingError"] as error:',
     '        return str(error)',
     'with tempfile.TemporaryDirectory() as base:',
@@ -585,6 +724,9 @@ it('removes only an existing Anthropic credential through the proxy management A
     '        "missing": attempt("absent.json"),',
     '        "other": attempt("codex.json"),',
     '        "traversal": attempt("../alice.json"),',
+    '        "openaiRemoved": attempt("codex.json", "codex"),',
+    '        "openaiOther": attempt("claude-bob@example.com.json", "codex"),',
+    '        "openaiMissing": attempt("absent.json", "codex"),',
     '        "calls": calls,',
     '    }))',
   ].join('\n')], { encoding: 'utf8' })) as Record<string, unknown>
@@ -594,7 +736,10 @@ it('removes only an existing Anthropic credential through the proxy management A
     missing: 'Anthropic account is not signed in to the model proxy',
     other: 'credential is not an Anthropic account',
     traversal: expect.stringContaining('Anthropic account'),
-    calls: [['DELETE', '/credentials?name=claude-bob%40example.com.json']],
+    openaiRemoved: { removed: true },
+    openaiOther: 'credential is not an OpenAI account',
+    openaiMissing: 'OpenAI account is not signed in to the model proxy',
+    calls: [['DELETE', '/credentials?name=claude-bob%40example.com.json'], ['DELETE', '/credentials?name=codex.json']],
   })
 })
 

@@ -34,7 +34,28 @@ export interface ClusterView {
   /** With `host-key-changed`: the fingerprint of the key the far end presented. It is confirmed only through Connect. */
   hostKeyFingerprint?: string
 }
-export type ModelProxyProviderId = 'claude' | 'one-nexus' | 'openai'
+/** The model proxy's subscription sign-ins, by its OAuth provider: `claude` for Anthropic, `codex` for OpenAI's ChatGPT. */
+export const SUBSCRIPTION_PROVIDERS = ['claude', 'codex'] as const
+export type SubscriptionProvider = typeof SUBSCRIPTION_PROVIDERS[number]
+/** Provider id of the deployment profile that routes to one subscription account through its model-proxy prefix. */
+export const accountProviderId = (provider: SubscriptionProvider, prefix: string): string => `${provider}-${prefix}`
+/** `claude` is the Anthropic pool and `codex` the best of the OpenAI accounts; `one-nexus` and `openai` hold API keys. */
+export type ModelProxyProviderId = SubscriptionProvider | 'one-nexus' | 'openai'
+/** One subscription account signed in to the model proxy. */
+export interface SubscriptionAccountView {
+  /** Credential file name; pass it to `DELETE gateway/model-proxy/:provider/accounts/:id`. */
+  id: string
+  name: string
+  state: 'connected' | 'sign-in-required' | 'auth-expired'
+  /** True while unprefixed model ids reach the account: it has no prefix, or the proxy does not force prefixes. */
+  sharedPool: boolean
+  /** Model-name prefix that routes to this account alone; empty when the account has none. */
+  prefix: string
+  /** Why the proxy could not give this account a prefix; such an account is reachable only through the shared pool. */
+  prefixError?: string
+  /** The ChatGPT plan of an OpenAI account, such as `plus` or `free`, which decides the models it serves. */
+  plan?: string
+}
 export interface ModelProxyView {
   status: string
   baseURL: string
@@ -49,18 +70,9 @@ export interface ModelProxyView {
     id: string
     keyConfigured: boolean
   }[]
-  /** Anthropic subscription accounts signed in to the proxy; `sharedPool` is false for a prefixed account that unprefixed model ids cannot reach. */
-  anthropicAccounts: {
-    /** Credential file name; pass it to `DELETE gateway/model-proxy/claude/accounts/:id`. */
-    id: string
-    name: string
-    state: 'connected' | 'sign-in-required' | 'auth-expired'
-    sharedPool: boolean
-    /** Model-name prefix that routes to this account alone; empty when the account has none. */
-    prefix: string
-    /** Why the proxy could not give this account a prefix; such an account is reachable only through the shared pool. */
-    prefixError?: string
-  }[]
+  anthropicAccounts: SubscriptionAccountView[]
+  /** OpenAI subscription accounts. They form no pool: their unprefixed model ids are also those of the OpenAI API key. */
+  openaiAccounts: SubscriptionAccountView[]
 }
 
 export interface Api {
@@ -139,13 +151,14 @@ export interface Api {
   'DELETE gateway/deployment/:id/clusters/:name': { response: { name: string; removed: true; authorizedKey: string | null } }
   'DELETE gateway/session': { response: { signedOut: true } }
   'GET gateway/model-proxy': { response: ModelProxyView }
-  'POST gateway/model-proxy/claude/connect': { response: { url: string; expiresAt: string } }
-  'GET gateway/model-proxy/claude/status': { response: {
+  /** Each subscription route takes a {@link SubscriptionProvider} as `:provider`. */
+  'POST gateway/model-proxy/:provider/connect': { response: { url: string; expiresAt: string } }
+  'GET gateway/model-proxy/:provider/status': { response: {
     state: 'idle' | 'waiting' | 'connected' | 'error'
     error?: string
   } }
-  'DELETE gateway/model-proxy/claude/session': { response: { cancelled: boolean } }
-  'DELETE gateway/model-proxy/claude/accounts/:id': { response: { removed: true } }
+  'DELETE gateway/model-proxy/:provider/session': { response: { cancelled: boolean } }
+  'DELETE gateway/model-proxy/:provider/accounts/:id': { response: { removed: true } }
   'PUT gateway/model-proxy/provider/:provider': { body: { apiKey: string }; response: {
     provider: 'one-nexus' | 'openai'
     configured: true
@@ -225,10 +238,10 @@ export const FLEET_ROUTES = [
   'DELETE gateway/deployment/:id/clusters/:name',
   'DELETE gateway/session',
   'GET gateway/model-proxy',
-  'POST gateway/model-proxy/claude/connect',
-  'GET gateway/model-proxy/claude/status',
-  'DELETE gateway/model-proxy/claude/session',
-  'DELETE gateway/model-proxy/claude/accounts/:id',
+  'POST gateway/model-proxy/:provider/connect',
+  'GET gateway/model-proxy/:provider/status',
+  'DELETE gateway/model-proxy/:provider/session',
+  'DELETE gateway/model-proxy/:provider/accounts/:id',
   'PUT gateway/model-proxy/provider/:provider',
   'POST fleet/:id/model-proxy/providers/:provider',
   'POST deployments/:id/select',

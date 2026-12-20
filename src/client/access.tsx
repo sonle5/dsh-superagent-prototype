@@ -1,11 +1,12 @@
 /** Cloud identity, protected model gateway, deployment credentials, and effective role routes. */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import type { ApiResponse } from '../app/api.ts'
+import { SUBSCRIPTION_PROVIDERS, accountProviderId, type ApiResponse, type SubscriptionProvider } from '../app/api.ts'
 import { usePoll, type SettingsView } from './api.ts'
 import { UsabilityTag, heldBy, type Hold } from './limits.tsx'
 import { Button, Icon, Input, Tag } from './controls.tsx'
+import type { DshSuperagentKey } from './locales.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
-import { AnthropicAccounts } from './providers.tsx'
+import { AnthropicAccounts, OpenAIAccounts } from './providers.tsx'
 import { AccessClusters } from './clusters.tsx'
 import { Field, Fields } from './settings-kit.tsx'
 import { errorText, when } from './text.ts'
@@ -31,6 +32,16 @@ function route(value: unknown): string | undefined {
 }
 
 const authTime = (value: string | undefined, lang: string) => value ? when(value, lang) : undefined
+
+/** The copy of each subscription card's sign-in controls. */
+const LOGIN_TEXT = {
+  claude: { connect: 'accessClaudeConnect', reconnect: 'accessClaudeReconnect', add: 'accessAnthropicAddAccount',
+    waiting: 'accessClaudeWaiting', cancel: 'accessClaudeCancel', linked: 'accessClaudeLinked', link: 'accessClaudeLink',
+    expired: 'accessAuthExpired' },
+  codex: { connect: 'accessChatGPTConnect', reconnect: 'accessChatGPTReconnect', add: 'accessOpenAIAddAccount',
+    waiting: 'accessChatGPTWaiting', cancel: 'accessChatGPTCancel', linked: 'accessChatGPTLinked', link: 'accessChatGPTLink',
+    expired: 'accessChatGPTAuthExpired' },
+} as const satisfies Record<SubscriptionProvider, Record<string, DshSuperagentKey>>
 
 /** The Anthropic card's state: the shared pool's, or the best account's when every account has its own prefix. */
 function cardState(item: ProxyProvider, accounts: ModelProxy['anthropicAccounts']): ProxyProvider['state'] {
@@ -76,29 +87,30 @@ export function AccessSettings() {
   )
   const [provider, setProvider] = useState<WritableProvider>('one-nexus')
   const [providerKey, setProviderKey] = useState('')
-  const [claudeWaiting, setClaudeWaiting] = useState(false)
-  const [loginUrl, setLoginUrl] = useState<string>()
-  const claude = usePoll(
-    () => claudeWaiting ? call('GET gateway/model-proxy/claude/status') : Promise.resolve(undefined),
-    [claudeWaiting, call],
+  // The one subscription sign-in this page waits for at a time, with its provider page once the gateway gave it.
+  const [login, setLogin] = useState<{ provider: SubscriptionProvider; url: string }>()
+  const loginStatus = usePoll(
+    async () => login
+      ? { provider: login.provider, ...await call('GET gateway/model-proxy/:provider/status', { provider: login.provider }) }
+      : undefined,
+    [login?.provider, call],
     2_000,
   )
   // The gateway adds ready proxy upstreams to every deployment; reloading shows the result here.
   const refreshModels = async () => { await control.reload(); await roles.reload() }
   useEffect(() => {
-    if (claude.data?.state === 'connected') {
-      setClaudeWaiting(false)
-      setLoginUrl(undefined)
-      notify(t('accessClaudeLinked'))
+    if (loginStatus.data?.state === 'connected') {
+      setLogin(undefined)
+      notify(t(LOGIN_TEXT[loginStatus.data.provider].linked))
       void access.reload()
       void refreshModels()
-    } else if (claude.data?.state === 'error') {
-      setClaudeWaiting(false)
-      if (claude.data.error) notify(claude.data.error)
+    } else if (loginStatus.data?.state === 'error') {
+      setLogin(undefined)
+      if (loginStatus.data.error) notify(loginStatus.data.error)
     }
     // Only a status change refreshes; `refreshModels` is recreated on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [access, claude.data, notify, t])
+  }, [access, loginStatus.data, notify, t])
   useEffect(() => {
     const result = agentSession.data
     if (agentDevice === undefined) return
@@ -142,13 +154,12 @@ export function AccessSettings() {
     await call('DELETE gateway/session')
     notify(t('accessSignedOut'))
   }, { reload: access.reload })
-  const connectClaude = async () => {
-    const opened = window.open('about:blank', 'dsh-claude-login')
+  const connect = async (provider: SubscriptionProvider) => {
+    const opened = window.open('about:blank', `dsh-${provider}-login`)
     if (opened) opened.opener = null
     try {
-      const started = await call('POST gateway/model-proxy/claude/connect')
-      setLoginUrl(started.url)
-      setClaudeWaiting(true)
+      const started = await call('POST gateway/model-proxy/:provider/connect', { provider })
+      setLogin({ provider, url: started.url })
       if (opened) opened.location.replace(started.url)
     } catch (failure) {
       opened?.close()
@@ -217,32 +228,35 @@ export function AccessSettings() {
           {proxy.providers.map(item => {
             // The account hold shows what the credential state cannot: a cooldown, a quota or the last error behind it.
             const profile = control.data?.providers.find(provider => provider.id === item.id)
-            const held = heldBy(holds, item.id === 'claude' ? [item.id, ...proxy.anthropicAccounts.map(account => account.id)] : [item.id])
+            const held = heldBy(holds, item.id === 'claude' ? [item.id, ...proxy.anthropicAccounts.map(account => account.id)]
+              : item.id === 'codex' ? proxy.openaiAccounts.map(account => accountProviderId('codex', account.prefix)) : [item.id])
+            const subscription = SUBSCRIPTION_PROVIDERS.find(provider => provider === item.id)
+            const accounts = subscription === 'claude' ? proxy.anthropicAccounts : subscription === 'codex' ? proxy.openaiAccounts : []
+            const text = subscription && LOGIN_TEXT[subscription]
             return <article className="dt-card dt-access-card" key={item.id}>
             <div className="dt-card-head"><span className="dt-card-title">{item.label}</span>
               <Tag tone={tone(cardState(item, proxy.anthropicAccounts))}>{cardState(item, proxy.anthropicAccounts)}</Tag>
               <UsabilityTag hold={held} /></div>
             <p className="dt-mono">{item.id}</p>
-            {item.id === 'claude' && <>
-              <AnthropicAccounts accounts={proxy.anthropicAccounts} onRemoved={access.reload} holds={holds}
-                behind={profile?.baseURL === proxy.baseURL ? proxy.anthropicAccounts.map(account => account.id) : []} />
-              <div className="dt-row-buttons">
-                <Button variant={proxy.anthropicAccounts.length ? 'outline' : 'primary'} size="sm" icon={<Icon name="shield" size={14} />}
-                  disabled={claudeWaiting} onClick={() => { void connectClaude() }}>{claudeWaiting ? t('accessClaudeWaiting')
-                    : item.state === 'auth-expired' ? t('accessClaudeReconnect')
-                    : proxy.anthropicAccounts.length ? t('accessAnthropicAddAccount') : t('accessClaudeConnect')}</Button>
-                {claudeWaiting && <Button variant="ghost" size="sm" onClick={() => {
-                  void call('DELETE gateway/model-proxy/claude/session').finally(() => {
-                    setClaudeWaiting(false); setLoginUrl(undefined); void access.reload()
-                  })
-                }}>{t('accessClaudeCancel')}</Button>}
-              </div>
-            </>}
+            {item.id === 'claude' && <AnthropicAccounts accounts={proxy.anthropicAccounts} onRemoved={access.reload} holds={holds}
+              behind={profile?.baseURL === proxy.baseURL ? proxy.anthropicAccounts.map(account => account.id) : []} />}
+            {item.id === 'codex' && <OpenAIAccounts accounts={proxy.openaiAccounts} onRemoved={access.reload} holds={holds} />}
+            {subscription && text && <div className="dt-row-buttons">
+              <Button variant={accounts.length ? 'outline' : 'primary'} size="sm" icon={<Icon name="shield" size={14} />}
+                disabled={login !== undefined} onClick={() => { void connect(subscription) }}>
+                {login?.provider === subscription ? t(text.waiting) : item.state === 'auth-expired' ? t(text.reconnect)
+                  : accounts.length ? t(text.add) : t(text.connect)}</Button>
+              {login?.provider === subscription && <Button variant="ghost" size="sm" onClick={() => {
+                void call('DELETE gateway/model-proxy/:provider/session', { provider: subscription }).finally(() => {
+                  setLogin(undefined); void access.reload()
+                })
+              }}>{t(text.cancel)}</Button>}
+            </div>}
             {item.state === 'auth-expired' && <p className="dt-hint">
-              {t('accessAuthExpired', { expiresAt: authTime(item.expiresAt, t('lang')) ?? t('unsetValue') })}
+              {t(text?.expired ?? 'accessAuthExpired', { expiresAt: authTime(item.expiresAt, t('lang')) ?? t('unsetValue') })}
             </p>}
-            {item.id === 'claude' && loginUrl && <a className="dt-inline-link" href={loginUrl} target="_blank"
-              rel="noopener noreferrer">{t('accessClaudeLink')}</a>}
+            {text && login?.provider === subscription && <a className="dt-inline-link" href={login.url} target="_blank"
+              rel="noopener noreferrer">{t(text.link)}</a>}
           </article> }) }
         </div>
         <form className="dt-form dt-access-provider" onSubmit={event => { void saveProvider.run(event) }}>

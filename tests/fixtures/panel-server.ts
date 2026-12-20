@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import { SUBSCRIPTION_PROVIDERS, type Api, type ApiResponse, type RouteParams, type SubscriptionProvider } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, FleetView, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
@@ -123,7 +123,8 @@ export interface PanelServer {
   /** Gateway address of the device sign-in in progress, as the controller remembers it. */
   gatewaySignIn?: string
   modelProxy: ModelProxyView
-  claudeLogin: ApiResponse<'GET gateway/model-proxy/claude/status'>
+  /** Each provider's subscription sign-in, as its status route answers. */
+  logins: Record<SubscriptionProvider, ApiResponse<'GET gateway/model-proxy/:provider/status'>>
   /** Redacted provider-control views keyed by deployment id. */
   providerControls: Record<string, ProviderControlView>
   /** Replaces the default model catalog, such as an empty one for a deployment without providers. */
@@ -342,6 +343,7 @@ function initial(): PanelServer {
         { id: 'claude', label: 'Anthropic', state: 'connected' },
         { id: 'one-nexus', label: 'OneNexus', state: 'configured' },
         { id: 'openai', label: 'OpenAI', state: 'missing' },
+        { id: 'codex', label: 'ChatGPT', state: 'missing' },
       ],
       deployments: [
         { id: 'inference-support-loop', keyConfigured: true },
@@ -351,8 +353,9 @@ function initial(): PanelServer {
         { id: 'claude-alice@example.com.json', name: 'alice@example.com', state: 'connected', sharedPool: true, prefix: 'alice' },
         { id: 'nexus13-legacy.json', name: 'nexus13-legacy', state: 'connected', sharedPool: false, prefix: 'nexus13' },
       ],
+      openaiAccounts: [],
     },
-    claudeLogin: { state: 'idle' },
+    logins: { claude: { state: 'idle' }, codex: { state: 'idle' } },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -384,6 +387,7 @@ function initial(): PanelServer {
 /** A refusal response carrying the host's HTTP status code and JSON error body. Returned by route handlers when a request is rejected. */
 class Refusal { constructor(readonly status: 400 | 404 | 409 | 500, readonly body: Record<string, unknown>) {} }
 const refuse = (status: Refusal['status'], error: string, more: Record<string, unknown> = {}) => new Refusal(status, { error, ...more })
+const subscription = (provider: string) => SUBSCRIPTION_PROVIDERS.find(item => item === provider)
 type Query<K extends keyof Api> = Api[K] extends { query?: infer Q } ? keyof NonNullable<Q> & string : never
 type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : undefined
 interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K> }
@@ -423,20 +427,29 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { signedOut: true }
   } },
   'GET gateway/model-proxy': { answer: () => structuredClone(server.modelProxy) },
-  'POST gateway/model-proxy/claude/connect': { answer: () => {
-    server.claudeLogin = { state: 'waiting' }
-    return { url: 'https://claude.example/authorize', expiresAt: '2099-01-01T00:05:00Z' }
+  'POST gateway/model-proxy/:provider/connect': { answer: ({ params }) => {
+    const provider = subscription(params.provider)
+    if (provider === undefined) return refuse(400, `Unknown subscription provider: ${params.provider}`)
+    server.logins[provider] = { state: 'waiting' }
+    return { url: `https://${provider}.example/authorize`, expiresAt: '2099-01-01T00:05:00Z' }
   } },
-  'GET gateway/model-proxy/claude/status': { answer: () => server.claudeLogin },
-  'DELETE gateway/model-proxy/claude/session': { answer: () => {
-    const cancelled = server.claudeLogin.state === 'waiting'
-    server.claudeLogin = { state: 'idle' }
+  'GET gateway/model-proxy/:provider/status': { answer: ({ params }) => {
+    const provider = subscription(params.provider)
+    return provider === undefined ? refuse(400, `Unknown subscription provider: ${params.provider}`) : server.logins[provider]
+  } },
+  'DELETE gateway/model-proxy/:provider/session': { answer: ({ params }) => {
+    const provider = subscription(params.provider)
+    if (provider === undefined) return refuse(400, `Unknown subscription provider: ${params.provider}`)
+    const cancelled = server.logins[provider].state === 'waiting'
+    server.logins[provider] = { state: 'idle' }
     return { cancelled }
   } },
-  'DELETE gateway/model-proxy/claude/accounts/:id': { answer: ({ params }) => {
-    const before = server.modelProxy.anthropicAccounts.length
-    server.modelProxy.anthropicAccounts = server.modelProxy.anthropicAccounts.filter(item => item.id !== params.id)
-    if (server.modelProxy.anthropicAccounts.length === before) return refuse(404, `Anthropic account not found: ${params.id}`)
+  'DELETE gateway/model-proxy/:provider/accounts/:id': { answer: ({ params }) => {
+    const list = params.provider === 'claude' ? 'anthropicAccounts' : params.provider === 'codex' ? 'openaiAccounts' : undefined
+    if (list === undefined) return refuse(400, `Unknown subscription provider: ${params.provider}`)
+    const before = server.modelProxy[list].length
+    server.modelProxy[list] = server.modelProxy[list].filter(item => item.id !== params.id)
+    if (server.modelProxy[list].length === before) return refuse(404, `Account not found: ${params.id}`)
     return { removed: true as const }
   } },
   'PUT gateway/model-proxy/provider/:provider': { body: true, answer: ({ params }) => {

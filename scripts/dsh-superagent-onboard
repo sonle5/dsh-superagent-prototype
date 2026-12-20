@@ -10,6 +10,7 @@ import base64
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,13 @@ MODEL_PROXY_PROVIDER_BASE_URLS = {
     "one-nexus": "https://catalog.onenexus.cloud/v1",
     "openai": "https://api.openai.com/v1",
 }
+# Subscription sign-ins by CLIProxyAPI OAuth provider, which is also the `type` of the credentials it saves, with the
+# names this helper's messages give the sign-in and its accounts.
+SUBSCRIPTION_LOGINS = {
+    "claude": {"login": "Claude", "account": "Anthropic"},
+    "codex": {"login": "ChatGPT", "account": "OpenAI"},
+}
+ACCOUNT_STATES = ("missing", "sign-in-required", "auth-expired", "connected")
 MAX_LOG_LINES = 80
 MAX_OUTPUT = 64 * 1024
 GRACEFUL_STOP_SECONDS = 300
@@ -663,7 +671,10 @@ def ensure_model_proxy(request, dry):
                 if not isinstance(data, dict):
                     raise OnboardingError("model proxy config must be a YAML mapping")
             else:
-                data = {}
+                # A new proxy forces model prefixes: a prefixed subscription account serves only "<prefix>/<model>",
+                # so a ChatGPT account never answers the bare model ids of the OpenAI API key. CLIProxyAPI v8 reads
+                # this legacy key, like the others written here, and moves it under routing when it saves the config.
+                data = {"force-model-prefix": True}
             management_secret_path = state / "management-secret"
             if management_secret_path.exists():
                 management_secret = management_secret_path.read_text().strip()
@@ -777,7 +788,7 @@ def model_proxy_forces_prefix(state):
 
 
 def account_prefix(email, stem, taken):
-    """Return a stable model-name prefix for one Anthropic account that no other account in taken uses."""
+    """Return a stable model-name prefix for one subscription account that no other account in taken uses."""
     source = email.split("@", 1)[0] if email else stem
     base = re.sub(r"[^a-z0-9]+", "-", source.lower()).strip("-")[:24].strip("-") or "account"
     candidate = base
@@ -836,70 +847,13 @@ def model_proxy_status(request, dry):
     # With force-model-prefix, a prefixed credential serves only "<prefix>/<model>" names, so it is
     # outside the shared Anthropic pool that unprefixed claude-* model ids balance across.
     force_prefix = model_proxy_forces_prefix(state)
-    auth_dir = state / "auth"
-    auth = []
-    accounts = []
-    pool = {"id": "claude", "label": "Anthropic", "state": "missing"}
-    pool_expires = []
-    pool_refreshes = []
-    items = []
-    if auth_dir.exists():
-        for path in sorted(auth_dir.glob("*.json")):
-            if path.name.startswith("._"):
-                continue
-            try:
-                item = json.loads(path.read_text())
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(item, dict) and item.get("type") == "claude" and item.get("disabled") is not True:
-                items.append((path, item))
-    taken = {item["prefix"].strip() for _path, item in items if isinstance(item.get("prefix"), str)}
-    for path, item in items:
-        prefix = item.get("prefix").strip() if isinstance(item.get("prefix"), str) else ""
-        # Each account gets its own "<prefix>/<model>" route. Without force-model-prefix a prefixed account still
-        # serves bare model ids, so it stays in the shared pool; with it, the account leaves the pool.
-        if prefix == "":
-            email = item.get("email") if isinstance(item.get("email"), str) else ""
-            candidate = account_prefix(email, path.stem, taken)
-            try:
-                management_request(state, "PATCH", "/credentials/fields", {"name": path.name, "prefix": candidate})
-            except ManagementHTTPError as error:
-                # The account stays reachable through the shared pool only; the Access page shows why.
-                item["prefixError"] = f"Prefix assignment failed with HTTP {error.code}"
-            else:
-                prefix = candidate
-                taken.add(candidate)
-        item["prefix"] = prefix
-    for path, item in items:
-        prefix = item["prefix"]
-        prefix_error = item.get("prefixError")
-        connected = bool(item.get("access_token"))
-        expires_at = parse_auth_time(item.get("expired"))
-        last_refresh = parse_auth_time(item.get("last_refresh"))
-        account_state = "sign-in-required" if not connected \
-            else "auth-expired" if expires_at is not None and expires_at <= datetime.now(timezone.utc) \
-            else "connected"
-        shared = prefix.strip() == "" or not force_prefix
-        email = item.get("email")
-        accounts.append({"id": path.name, "name": email if isinstance(email, str) and email else path.stem,
-                         "state": account_state, "sharedPool": shared, "prefix": prefix,
-                         **({"prefixError": prefix_error} if prefix_error else {})})
-        auth.append({"name": path.name, "provider": "claude", "connected": connected})
-        if not shared:
-            continue
-        # The pool serves requests while any shared account is connected.
-        rank = ("missing", "sign-in-required", "auth-expired", "connected")
-        if rank.index(account_state) > rank.index(pool["state"]):
-            pool["state"] = account_state
-        if expires_at is not None:
-            pool_expires.append(expires_at)
-        if last_refresh is not None:
-            pool_refreshes.append(last_refresh)
-    if pool_expires:
-        pool["expiresAt"] = auth_time_text(min(pool_expires))
-    if pool_refreshes:
-        pool["lastRefreshAt"] = auth_time_text(max(pool_refreshes))
-    statuses.append(pool)
+    anthropic = subscription_accounts(state, "claude", force_prefix)
+    openai = subscription_accounts(state, "codex", force_prefix)
+    # The pool serves requests while any shared account is connected.
+    statuses.append(account_card({"id": "claude", "label": "Anthropic", "state": "missing"},
+                                 [account for account in anthropic if account[0]["sharedPool"]]))
+    # OpenAI accounts form no pool: their bare model ids are also the OpenAI API key's, so each is picked by its prefix.
+    statuses.append(account_card({"id": "codex", "label": "ChatGPT", "state": "missing"}, openai))
     raw_ids = request.get("deploymentIds", [])
     if not isinstance(raw_ids, list):
         raise OnboardingError("deploymentIds must be a list")
@@ -912,20 +866,90 @@ def model_proxy_status(request, dry):
     )
     return {**plan, "status": "ready", "baseURL": f"http://127.0.0.1:{port}/v1", "providers": statuses,
             "deployments": [{"id": item, "keyConfigured": True} for item in deployment_ids],
-            "anthropicAccounts": accounts, "authFiles": auth}
+            "anthropicAccounts": [account for account, _expires, _refresh in anthropic],
+            "openaiAccounts": [account for account, _expires, _refresh in openai],
+            "authFiles": [{"name": account["id"], "provider": provider, "connected": account["state"] != "sign-in-required"}
+                          for provider, accounts in (("claude", anthropic), ("codex", openai))
+                          for account, _expires, _refresh in accounts]}
 
 
-def claude_start(request, dry):
+def subscription_accounts(state, provider, force_prefix):
+    """List the enabled credentials of one subscription provider, in file name order, and give each unprefixed one a
+    stable prefix that no other account of that provider uses.
+
+    Returns (account, expires_at, last_refresh) triples: the account as the Access page lists it, then when its access
+    token expires and was last refreshed, each None when the credential does not say."""
+    auth_dir = state / "auth"
+    items = []
+    if auth_dir.exists():
+        for path in sorted(auth_dir.glob("*.json")):
+            if path.name.startswith("._"):
+                continue
+            try:
+                item = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(item, dict) and item.get("type") == provider and item.get("disabled") is not True:
+                items.append((path, item))
+    taken = {item["prefix"].strip() for _path, item in items if isinstance(item.get("prefix"), str)}
+    accounts = []
+    for path, item in items:
+        prefix = item.get("prefix").strip() if isinstance(item.get("prefix"), str) else ""
+        prefix_error = None
+        # Each account gets its own "<prefix>/<model>" route. Without force-model-prefix a prefixed account still
+        # serves bare model ids, so it stays in the shared pool; with it, the account leaves the pool.
+        if prefix == "":
+            email = item.get("email") if isinstance(item.get("email"), str) else ""
+            candidate = account_prefix(email, path.stem, taken)
+            try:
+                management_request(state, "PATCH", "/credentials/fields", {"name": path.name, "prefix": candidate})
+            except ManagementHTTPError as error:
+                # The account stays reachable through the shared pool only; the Access page shows why.
+                prefix_error = f"Prefix assignment failed with HTTP {error.code}"
+            else:
+                prefix = candidate
+                taken.add(candidate)
+        expires_at = parse_auth_time(item.get("expired"))
+        account_state = "sign-in-required" if not item.get("access_token") \
+            else "auth-expired" if expires_at is not None and expires_at <= datetime.now(timezone.utc) \
+            else "connected"
+        email = item.get("email")
+        plan = item.get("plan_type")
+        accounts.append(({"id": path.name, "name": email if isinstance(email, str) and email else path.stem,
+                          "state": account_state, "sharedPool": prefix == "" or not force_prefix, "prefix": prefix,
+                          **({"plan": plan} if isinstance(plan, str) and plan else {}),
+                          **({"prefixError": prefix_error} if prefix_error else {})},
+                         expires_at, parse_auth_time(item.get("last_refresh"))))
+    return accounts
+
+
+def account_card(card, accounts):
+    """Give a provider card the best state among accounts, triples from subscription_accounts, with their earliest
+    access-token expiry and latest refresh."""
+    expires = [expires_at for _account, expires_at, _refresh in accounts if expires_at is not None]
+    refreshes = [last_refresh for _account, _expires, last_refresh in accounts if last_refresh is not None]
+    for account, _expires, _refresh in accounts:
+        if ACCOUNT_STATES.index(account["state"]) > ACCOUNT_STATES.index(card["state"]):
+            card["state"] = account["state"]
+    if expires:
+        card["expiresAt"] = auth_time_text(min(expires))
+    if refreshes:
+        card["lastRefreshAt"] = auth_time_text(max(refreshes))
+    return card
+
+
+def subscription_start(request, dry, provider):
+    """Start a subscription sign-in for provider, a SUBSCRIPTION_LOGINS key, in the person's model proxy."""
     login = require(request.get("login"), LOGIN, "login")
     _gateway_user, _gateway_group, _checkout, base = config(request)
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
-        return {"status": "unchanged", "url": "https://claude.example/authorize", "state": "dry-state",
+        return {"status": "unchanged", "url": f"https://{provider}.example/authorize", "state": "dry-state",
                 "expiresAt": "2099-01-01T00:00:00Z"}
-    response = management_request(state, "GET", "/oauth/auth-url?provider=claude")
+    response = management_request(state, "GET", f"/oauth/auth-url?provider={provider}")
     if not isinstance(response, dict) or response.get("status") != "ok" \
             or not isinstance(response.get("url"), str) or not isinstance(response.get("state"), str):
-        raise OnboardingError("model proxy did not return a Claude login URL")
+        raise OnboardingError(f"model proxy did not return a {SUBSCRIPTION_LOGINS[provider]['login']} login URL")
     expires_at = response.get("expires_at") or response.get("expiresAt")
     if not isinstance(expires_at, str):
         expires_at = auth_time_text(datetime.now(timezone.utc) + timedelta(minutes=5))
@@ -936,7 +960,8 @@ def claude_start(request, dry):
     return {"url": response["url"], "state": response["state"], "expiresAt": expires_at}
 
 
-def claude_callback(request, dry):
+def subscription_callback(request, dry, provider):
+    """Hand the proxy the code or error a provider's sign-in page returned for a pending sign-in."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     code = request.get("code")
@@ -951,7 +976,7 @@ def claude_callback(request, dry):
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
         return {"accepted": True}
-    body = {"provider": "claude", "state": state_token}
+    body = {"provider": provider, "state": state_token}
     if code is not None:
         body["code"] = code
     else:
@@ -960,7 +985,8 @@ def claude_callback(request, dry):
     return {"accepted": True}
 
 
-def claude_status(request, dry):
+def subscription_status(request, dry):
+    """Read a pending sign-in's progress; the proxy finds the sign-in by its state, whatever its provider."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -973,7 +999,8 @@ def claude_status(request, dry):
     return response
 
 
-def claude_cancel(request, dry):
+def subscription_cancel(request, dry):
+    """Cancel a pending sign-in, found by its state whatever its provider."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -985,9 +1012,11 @@ def claude_cancel(request, dry):
     return {"cancelled": bool(response.get("cancelled", True)) if isinstance(response, dict) else True}
 
 
-def claude_remove(request, dry):
+def subscription_remove(request, dry, provider):
+    """Remove one account of provider from the proxy; a credential of another type is refused."""
+    label = SUBSCRIPTION_LOGINS[provider]["account"]
     login = require(request.get("login"), LOGIN, "login")
-    account = require(request.get("account"), AUTH_FILE, "Anthropic account")
+    account = require(request.get("account"), AUTH_FILE, f"{label} account")
     _gateway_user, _gateway_group, _checkout, base = config(request)
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
@@ -996,11 +1025,11 @@ def claude_remove(request, dry):
     try:
         item = json.loads(path.read_text())
     except FileNotFoundError:
-        raise OnboardingError("Anthropic account is not signed in to the model proxy") from None
+        raise OnboardingError(f"{label} account is not signed in to the model proxy") from None
     except (OSError, json.JSONDecodeError):
-        raise OnboardingError("Anthropic account file is unreadable") from None
-    if not isinstance(item, dict) or item.get("type") != "claude":
-        raise OnboardingError("credential is not an Anthropic account")
+        raise OnboardingError(f"{label} account file is unreadable") from None
+    if not isinstance(item, dict) or item.get("type") != provider:
+        raise OnboardingError(f"credential is not an {label} account")
     management_request(state, "DELETE", f"/credentials?{urllib.parse.urlencode({'name': account})}")
     return {"removed": True}
 
@@ -1289,11 +1318,16 @@ def model_proxy(request, dry):
         return ensure_model_proxy(request, dry)
     handlers = {
         "status": model_proxy_status,
-        "claude-start": claude_start,
-        "claude-callback": claude_callback,
-        "claude-status": claude_status,
-        "claude-cancel": claude_cancel,
-        "claude-remove": claude_remove,
+        "claude-start": partial(subscription_start, provider="claude"),
+        "claude-callback": partial(subscription_callback, provider="claude"),
+        "claude-status": subscription_status,
+        "claude-cancel": subscription_cancel,
+        "claude-remove": partial(subscription_remove, provider="claude"),
+        "codex-start": partial(subscription_start, provider="codex"),
+        "codex-callback": partial(subscription_callback, provider="codex"),
+        "codex-status": subscription_status,
+        "codex-cancel": subscription_cancel,
+        "codex-remove": partial(subscription_remove, provider="codex"),
         "deployment-key-create": deployment_key_create,
         "deployment-key-revoke": deployment_key_revoke,
         "deployment-key-prune": deployment_key_prune,

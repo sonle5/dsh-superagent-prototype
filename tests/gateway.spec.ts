@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import WebSocket from 'ws'
 import { WebSocketServer } from 'ws'
 import { registerGateway } from '../src/app/gateway.ts'
@@ -189,14 +189,18 @@ elif request['operation'] == 'model-proxy':
             'url': 'https://claude.example/authorize', 'state': 'a' * 24,
             'expiresAt': '2099-01-01T00:05:00Z',
         }))
-    elif action == 'claude-status':
+    elif action == 'codex-start':
+        print(json.dumps({'url': 'https://codex.example/authorize', 'state': 'b' * 32}))
+    elif action in ('claude-status', 'codex-status'):
         print(json.dumps({'status': 'ok'}))
-    elif action == 'claude-callback':
+    elif action in ('claude-callback', 'codex-callback'):
         print(json.dumps({'accepted': True}))
-    elif action == 'claude-cancel':
+    elif action in ('claude-cancel', 'codex-cancel'):
         print(json.dumps({'cancelled': True}))
     elif action == 'claude-remove':
         print(json.dumps({'removed': request['account'] == 'bob@example.com.json'}))
+    elif action == 'codex-remove':
+        print(json.dumps({'removed': request['account'] == 'codex-carol@example.com-plus.json'}))
     elif action == 'provider-key-set':
         print(json.dumps({'provider': request['provider'], 'configured': True}))
     elif action == 'deployment-key-create':
@@ -443,6 +447,90 @@ it('keeps model-provider operations behind the trusted controller and never retu
     { keep: 'dsh-widgets-new-private-proxy-key' }, { cookie, 'x-dsh-superagent-native': native }))
     .toMatchObject({ status: 200, body: { id: 'widgets', pruned: true } })
   expect(JSON.stringify(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')))).not.toContain('dsh-widgets-private-proxy-key')
+})
+
+it('runs a ChatGPT sign-in through the codex helper actions beside a pending Claude sign-in, each with its own state', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-subscriptions-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch())
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  const native = { cookie, 'x-dsh-superagent-native': session.body.nativeToken as string }
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, { cookie })).toMatchObject({ status: 403 })
+  // The proxy names no expiry for a ChatGPT sign-in; the gateway gives it the proxy's five-minute wait.
+  const codex = await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)
+  expect(codex).toMatchObject({ status: 200, body: { url: 'https://codex.example/authorize' } })
+  expect(Date.parse(codex.body.expiresAt as string) - Date.now()).toBeGreaterThan(4 * 60_000)
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/claude/connect', undefined, native))
+    .toMatchObject({ status: 200, body: { url: 'https://claude.example/authorize', expiresAt: '2099-01-01T00:05:00.000Z' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native))
+    .toMatchObject({ status: 200, body: { url: 'https://codex.example/authorize' } })
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'a'.repeat(24), code: 'one-time-code' }, native))
+    .toMatchObject({ status: 409, body: { error: 'ChatGPT login state is not pending for this person' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'b'.repeat(32), code: 'one-time-code' }, native))
+    .toMatchObject({ status: 202, body: { accepted: true } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'connected' } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'idle' } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/claude/session', undefined, native))
+    .toMatchObject({ status: 200, body: { cancelled: true } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/codex/accounts/codex-carol%40example.com-plus.json', undefined, native))
+    .toMatchObject({ status: 200, body: { removed: true } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/codex/accounts/%E0', undefined, native))
+    .toMatchObject({ status: 400, body: { error: 'The OpenAI account id has a malformed escape' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/gemini/connect', undefined, native)).toMatchObject({ status: 404 })
+
+  const actions = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(request => request.operation === 'model-proxy')
+    .map(({ action, state: oauthState, code, account }) => ({ action, ...oauthState === undefined ? {} : { state: oauthState },
+      ...code === undefined ? {} : { code }, ...account === undefined ? {} : { account } }))
+  // A pending sign-in is answered again without a new proxy session; the callback reaches the proxy only with its own state.
+  expect(actions).toEqual([
+    { action: 'ensure' }, { action: 'codex-start' },
+    { action: 'ensure' }, { action: 'claude-start' },
+    { action: 'codex-callback', state: 'b'.repeat(32), code: 'one-time-code' },
+    { action: 'codex-status', state: 'b'.repeat(32) },
+    { action: 'claude-cancel', state: 'a'.repeat(24) },
+    { action: 'codex-remove', account: 'codex-carol@example.com-plus.json' },
+  ])
+})
+
+it('expires a pending ChatGPT sign-in for its callback and its status alike', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['Date'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-subscription-expiry-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch())
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  const native = { cookie, 'x-dsh-superagent-native': session.body.nativeToken as string }
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)).toMatchObject({ status: 200 })
+  vi.setSystemTime(Date.now() + 6 * 60_000)
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'b'.repeat(32), code: 'late-code' }, native))
+    .toMatchObject({ status: 410, body: { error: 'ChatGPT login expired' } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'idle' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)).toMatchObject({ status: 200 })
+  vi.setSystemTime(Date.now() + 6 * 60_000)
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'error', error: 'ChatGPT login expired' } })
+  const actions = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => (JSON.parse(line) as { action?: string }).action)
+  expect(actions).not.toContain('codex-callback')
+  expect(actions).not.toContain('codex-status')
 })
 
 it('adds connected proxy upstreams to a person\'s deployments on its own timer without a Desktop client', async () => {
