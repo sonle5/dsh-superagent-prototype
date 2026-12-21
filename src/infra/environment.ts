@@ -140,8 +140,9 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  *   `gh` as a marked copy; input that is not JSON passes unchanged.
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, and a
  * `gh pr comment` or `gh issue comment` with only `--attach` files, get the marker as their body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
- * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text, or a JSON object with a `body` field,
- * such as a `gh api --input` payload passed as a body file, which gh would post as that JSON text. A body that links a
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text, or one that starts, after any white
+ * space, with a JSON object with a `body` field, such as a `gh api --input` payload passed as a body file, which gh would
+ * post as JSON text. A body that links a
  * `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` file the agent's CLI cannot read at that ref, such as an image on a
  * branch that was never pushed, stops the command too; a ref containing `/` is matched by trying each split of the path.
  * The subcommand is found past the global `-R`/`--repo`/`--hostname` flags, so `gh -R o/r pr comment` is marked too.
@@ -152,15 +153,16 @@ const markWrites = (cli: string): string => [
   `mark=${shellQuote(WORKER_MARKER)}`,
   `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
   // gh posts `--body @file` as the text `@file`; a body that is only `@` and a path names a file the worker meant to post.
-  // A body that is a JSON object with a `body` field is a `gh api --input` payload, which gh would post as JSON text.
+  // A body whose first JSON value, after any white space, is an object with a `body` field is a `gh api --input` payload,
+  // which gh would post as JSON text; jq reads only that first value, so text after it does not let the payload through.
   // This runs before the body is marked, and on a file's text before it is marked, so both forms are refused.
   'check() {',
   '  case "$1" in *[[:space:]]*) ;; @/*|@.*|@~*|@*.md|@*.txt)',
   `    printf 'gh: the body is only the file name %s; pass the file with --body-file, or with -F body=%s in gh api.\\n' "\${1#@}" "$1" >&2; exit 1;;`,
   '  esac',
-  `  case "$1" in '{'*) if printf '%s' "$1" | jq -e 'type == "object" and has("body")' >/dev/null 2>&1; then`,
-  `    printf 'gh: the body is a JSON object with a body field, which gh would post as that JSON text; pass the text itself, or send the object with gh api <path> --input <file>.\\n' >&2; exit 1; fi;;`,
-  '  esac',
+  `  if printf '%s' "$1" | jq -e -n 'try (input | type == "object" and has("body")) catch false' >/dev/null 2>&1; then`,
+  `    printf 'gh: the body starts with a JSON object with a body field, which gh would post as JSON text; pass the text itself, or send the object with gh api <path> --input <file>.\\n' >&2; exit 1`,
+  '  fi',
   '  links "$1" || exit 1',
   '}',
   // A raw link names `<owner>/<repo>/<ref>/<path>`, and a ref may contain `/`, so each split is tried until one reads.

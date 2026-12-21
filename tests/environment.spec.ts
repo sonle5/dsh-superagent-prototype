@@ -339,19 +339,24 @@ describe('worker shims', () => {
     expect(await run('pr', 'comment', '7', '--body', '@sonle5')).toEqual(['pr', 'comment', '7', '--body', `@sonle5\n\n${WORKER_MARKER}`])
     expect(await run('pr', 'comment', '7', '--body', '@sonle5 see /tmp/reply.md')).toEqual(['pr', 'comment', '7', '--body', `@sonle5 see /tmp/reply.md\n\n${WORKER_MARKER}`])
   })
-  it('refuse a body that is a JSON object with a `body` field, which gh would post as that JSON text, and keep other bodies that start with `{`', async () => {
+  it('refuse a body that starts with a JSON object with a `body` field, which gh would post as JSON text, and keep other bodies', async () => {
     const gh = program(join(dir, 'gh-agent'), headOf('alice', 'web-flow'))
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     const shim = join(workerBin(dir), 'gh')
-    // As on sonle5/dsh-superagent-prototype#252: a review payload written for `gh api --input`, passed as a body file.
-    writeFileSync(join(dir, 'review.json'), `${JSON.stringify({ body: 'No findings.', event: 'COMMENT' })}\n`)
+    // As on sonle5/dsh-superagent-prototype#252: a review payload written for `gh api --input`, passed as a body file. White
+    // space before the object and text after it, such as a signature line, do not let it through.
+    const payload = JSON.stringify({ body: 'No findings.', event: 'COMMENT' })
+    writeFileSync(join(dir, 'review.json'), `${payload}\n`)
+    writeFileSync(join(dir, 'signed.md'), `\n${payload}\n\nGenerated with a tool\n`)
     for (const args of [['pr', 'review', '7', '--comment', '--body-file', join(dir, 'review.json')], ['pr', 'comment', '7', '-b', '{"body": "Done"}'],
-      ['issue', 'comment', '7', `--body-file=${join(dir, 'review.json')}`], ['api', 'repos/o/r/issues/7/comments', '-F', `body=@${join(dir, 'review.json')}`]]) {
+      ['issue', 'comment', '7', `--body-file=${join(dir, 'review.json')}`], ['api', 'repos/o/r/issues/7/comments', '-F', `body=@${join(dir, 'review.json')}`],
+      ['pr', 'comment', '7', '-b', ' {"body": "Done"}'], ['pr', 'review', '7', '--comment', '--body-file', join(dir, 'signed.md')]]) {
       await expect(exec(shim, args)).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('a JSON object with a body field') })
     }
     const run = async (...args: string[]) => (await exec(shim, args)).stdout.split('|').slice(0, -1)
-    expect(await run('pr', 'comment', '7', '--body', '{"count": 2}')).toEqual(['pr', 'comment', '7', '--body', `{"count": 2}\n\n${WORKER_MARKER}`])
-    expect(await run('pr', 'comment', '7', '--body', '{body} names the field')).toEqual(['pr', 'comment', '7', '--body', `{body} names the field\n\n${WORKER_MARKER}`])
+    for (const body of ['{"count": 2}', '{"count": 2} See above', '{body} names the field', 'Payload: {"body": "x"}']) {
+      expect(await run('pr', 'comment', '7', '--body', body)).toEqual(['pr', 'comment', '7', '--body', `${body}\n\n${WORKER_MARKER}`])
+    }
   })
   it('refuse a body that links a raw.githubusercontent.com file missing at its ref, and post one whose linked files exist', async () => {
     // The fake CLI has `shots/after.png` on the ref `feature/ui` and `after.png` at the root of `main`, and nothing else.
