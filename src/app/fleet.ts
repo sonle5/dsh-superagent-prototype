@@ -181,6 +181,14 @@ export const SubscriptionAccount = z.object({
   prefix: z.string().max(64).default(''),
   prefixError: z.string().max(256).optional(),
   plan: z.string().min(1).max(64).optional(),
+  models: z.array(z.object({
+    id: z.string().min(1).max(200),
+    name: z.string().min(1).max(200),
+    contextWindow: z.number().int().positive(),
+    maxTokens: z.number().int().positive(),
+    input: z.array(z.enum(['text', 'image'])).min(1),
+    efforts: z.array(z.string().min(1).max(32)),
+  })).optional(),
 })
 /**
  * Each subscription sign-in: the names its messages give the sign-in and its accounts, and the loopback callback the Mac
