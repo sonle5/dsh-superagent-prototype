@@ -113,7 +113,7 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
     ['Review on evidence too: from the PR and its context, decide what evidence would show each of its claims holds where it takes effect',
       'check each claim against that evidence, gathering it yourself where you can', 'a claim without it is an open finding']],
   ['A reviewer requests changes only for a finding it reproduced at the declared ref, quoting what shows it', 'team/delivery',
-    ['request changes for one only after reproducing it at the ref the PR declares', 'including the line that decides the claimed behavior',
+    ['request changes for one only after reproducing it at the ref the PR declares, or its head if none', 'including the line that decides the claimed behavior',
       'ask about one you could not reproduce in a comment']],
   ['A reviewer never pushes to the PR it reviews, even when a person asks', 'team/delivery',
     ['never push to the PR you review', 'do not push to the PR even when a person asks you to make the change', 'a head commit it authored or committed']],
