@@ -226,11 +226,31 @@ it('moves direct-key profiles behind the proxy with the added provider and retir
     ops: [
       { op: 'set', path: ['providers', 'claude'], value: expect.objectContaining({ apiKeyEnv: ref }) },
       { op: 'set', path: ['providers', 'one-nexus'], value: expect.objectContaining({
-        baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: ref }) },
+        baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: ref, compat: expect.objectContaining({ thinkingFormat: 'openai' }) }) },
     ],
   })
   expect(native.nativePeerRpc).toHaveBeenCalledWith(target, 'credentials/unset', { ref: 'ONENEXUS_API_KEY' })
   expect(view.providers.map(item => item.baseURL)).toEqual(['http://127.0.0.1:8317/v1', 'http://127.0.0.1:8317/v1'])
+})
+
+it('sets up One Nexus in one step with OpenAI\'s reasoning effort and DeepSeek V4.1 Flash capped at 65,000 output tokens', async () => {
+  emptyDeployment()
+  const status = await modelProxyStatus()
+  modelProxyStatus.mockResolvedValueOnce({ ...status,
+    providers: [{ id: 'claude', label: 'Claude', state: 'missing' }, { id: 'one-nexus', label: 'OneNexus', state: 'connected' }] })
+  await addProxyProvider(fleet, 'inference-support-loop', 'one-nexus')
+  const providers = (described.namespaces as Array<{ value: { providers: Record<string, Record<string, unknown>> } }>)[0]!.value.providers
+  expect(providers['one-nexus']).toMatchObject({ compat: { thinkingFormat: 'openai' },
+    models: expect.arrayContaining([expect.objectContaining({ id: 'dsv41f', maxTokens: 65000 })]) })
+})
+
+it('saves a One Nexus provider from the form with OpenAI\'s reasoning effort', async () => {
+  await saveProvider(fleet, 'inference-support-loop', 'one-nexus', {
+    displayName: 'One Nexus', api: 'openai-completions', baseURL: 'https://catalog.onenexus.cloud/v1', credentialRef: 'ONENEXUS_API_KEY',
+    models: [{ id: 'dsv41f', name: 'DeepSeek V4.1 Flash', maxTokens: 65000, reasoning: true, image: false }], revision: 4,
+  })
+  const mutate = native.nativePeerRpc.mock.calls.find(([, method]) => method === 'settings/mutate')
+  expect(mutate?.[2]).toMatchObject({ ops: [{ op: 'set', path: ['providers', 'one-nexus'], value: { compat: { thinkingFormat: 'openai' } } }] })
 })
 
 it('refuses one-step setup until the provider is connected to the model proxy', async () => {
