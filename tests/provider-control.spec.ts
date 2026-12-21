@@ -324,7 +324,8 @@ it('adds one provider per connected OpenAI account with the models the proxy ser
   const providers = [{ id: 'claude', label: 'Anthropic', state: 'missing' }, { id: 'codex', label: 'ChatGPT', state: 'connected' }]
   const accounts = [
     { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob',
-      plan: 'plus', models: [gpt('gpt-6.3-astra', 'GPT 6.3 Astra', 272000), gpt('gpt-5.6-sol', 'GPT 5.6 Sol', 921000)] },
+      plan: 'plus', models: [gpt('gpt-6.3-astra', 'GPT 6.3 Astra', 272000),
+        gpt('gpt-5.6-sol', 'GPT 5.6 Sol', 921000, ['low', 'max', 'ultra'])] },
     { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'connected', sharedPool: false,
       prefix: 'carol', plan: 'free', models: [gpt('gpt-6.1-terra', 'GPT 6.1 Terra', 500000, [])] },
     { id: 'codex-9c0d1e2f-dave@example.com-pro.json', name: 'dave@example.com', state: 'auth-expired', sharedPool: false,
@@ -340,10 +341,12 @@ it('adds one provider per connected OpenAI account with the models the proxy ser
   expect(profiles['codex-bob']).toMatchObject({ displayName: 'ChatGPT · bob@example.com', api: 'openai-completions',
     baseURL: 'http://127.0.0.1:8317/v1', apiKeyEnv: 'DSH_MODEL_PROXY_EXISTING',
     compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'openai' } })
-  const models = profiles['codex-bob']!.models as Array<{ id: string; contextWindow: number }>
+  const models = profiles['codex-bob']!.models as Array<{ id: string; contextWindow: number; reasoningEfforts: unknown }>
   expect(models.map(model => [model.id, model.contextWindow])).toEqual([['bob/gpt-6.3-astra', 272000], ['bob/gpt-5.6-sol', 921000]])
   expect(models[0]).toEqual({ id: 'bob/gpt-6.3-astra', name: 'GPT 6.3 Astra', contextWindow: 272000, maxTokens: 128000,
     input: ['text', 'image'], reasoningEfforts: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } })
+  // A level a DSH profile does not accept is left out.
+  expect(models[1]!.reasoningEfforts).toEqual({ low: 'low', max: 'max' })
   // A model without reasoning efforts does not reason.
   expect(profiles['codex-carol']!.models).toEqual([{ id: 'carol/gpt-6.1-terra', name: 'GPT 6.1 Terra', contextWindow: 500000,
     maxTokens: 128000, input: ['text', 'image'], reasoningEfforts: false }])

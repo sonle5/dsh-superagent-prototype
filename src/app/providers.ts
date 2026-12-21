@@ -360,13 +360,18 @@ const PRESET_PROFILES: Record<ProxyPreset, JsonRecord> = {
   },
 }
 
+/** The reasoning efforts a DSH profile's schema accepts as `reasoningEfforts` keys. */
+const PROFILE_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
 /**
  * The profile model of a GPT model an OpenAI subscription account serves. The proxy forwards `reasoning_effort` as the
- * Responses API's `reasoning.effort`, whose levels the model's efforts are.
+ * Responses API's `reasoning.effort`, whose levels the model's efforts are; a level a DSH profile does not accept is left out.
  */
-const gptModel = (model: SubscriptionModelView): JsonRecord => ({ id: model.id, name: model.name,
-  contextWindow: model.contextWindow, maxTokens: model.maxTokens, input: model.input,
-  reasoningEfforts: model.efforts.length > 0 ? Object.fromEntries(model.efforts.map(effort => [effort, effort])) : false })
+const gptModel = (model: SubscriptionModelView): JsonRecord => {
+  const efforts = model.efforts.filter(effort => PROFILE_EFFORTS.has(effort))
+  return { id: model.id, name: model.name, contextWindow: model.contextWindow, maxTokens: model.maxTokens, input: model.input,
+    reasoningEfforts: efforts.length > 0 ? Object.fromEntries(efforts.map(effort => [effort, effort])) : false }
+}
 
 /**
  * The profile each subscription account gets, by the model proxy's OAuth provider: a display name `<name> · <account>`,
