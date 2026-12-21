@@ -1119,6 +1119,14 @@ it('the skill states a prefill window\'s gap and its re-measure, and an ended bo
   expect(skill).not.toMatch(/prefill_gapped[^\n]*\b(submit it again|resubmit)\b/)  // a fact, never a rule
 })
 
+it('the skill states the fast tier\'s 15 s windows, one length a session and decode\'s level shift as facts (nexus-compiler#821)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/nexus-compiler#821 (the user's ruling of 2026-12-21): the fast tier's decode and prefill windows run 15 s; a session runs
+  // the length its turn 0 recorded; a rerun of turn 0 keeps a measure only at the compiler's fast window and is refused after its
+  // record at another. Facts, with no rule for the agent.
+  for (const fact of ['The fast tier\'s decode and prefill windows each run 15 s, and the slow tier\'s 150 s.', 'A session\'s fast windows all run the length its turn 0 recorded, `engine.window.window_seconds.fast` in `pod cat "$ROOT/session/allocation.json"`, so a root whose turn 0 ran 30 s windows keeps them (sonle5/nexus-compiler#821; feature `fast_window_15`).', 'A 15 s decode window reads about 0.3% faster than a 30 s one, as the decode period rises through a window, so fast-tier readings compare only within one length; prefill reads no such shift.', '`measure` once it finished, if its depth ran the fast window the compiler runs now (a measure from before sonle5/nexus-compiler#821 records none, so it runs again; feature `fast_window_15`)', 'this session\'s turn 0 recorded another fast window than the compiler now runs, and a session runs one length (sonle5/nexus-compiler#821; feature `fast_window_15`). A turn 0 that has not recorded itself yet runs the compiler\'s length, and its rerun is not refused for it.']) expect(skill).toContain(fact)
+})
+
 it('names whose each error is, restates a launch past N, reports a block\'s outcome and reads each cluster\'s compiler (nexus-compiler#729)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // Item 2: the compiler names each error's owner; only a platform setup error stops the agent (#720), every other is its to recover.
