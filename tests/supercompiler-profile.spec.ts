@@ -963,6 +963,29 @@ it('the skill states the session\'s points, the verdict over them, the breakdown
     'No verdict reads them']) expect(skill).toContain(fact)
 })
 
+it('the skill states the cost model\'s estimate of each new image or launch as facts, beside the slow tier\'s verdict (nexus-compiler#421)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/nexus-compiler#421 (R17, R18; gate #816 item 5): each build, restart or queued launch turn returns the cost model's
+  // estimate of its launch, its rank and what it rests on, what it does not price, and once judged the verdict and the top-k
+  // regret beside it; facts and costs, never a gate, and no rule for the agent.
+  for (const fact of ['`not_produced` (each field the turn did not produce, and why), `cost_model_estimate` (below)',
+    '`cost_model_estimate` is the cost model\'s estimate of the launch, on a build or restart turn and on an image or launch queued for its block (sonle5/nexus-compiler#421; feature `cost_model_estimate`)',
+    'with the lock\'s recorded inputs, as `cb cost-model` ranks them, beside turn 0\'s launch\'s',
+    'A hot reload brings no new image or launch, so its row holds none',
+    'the checkpoint\'s headers are read and every scheme App. D admits is ranked, seconds to tens of seconds',
+    'the estimate never refuses, orders or stops a turn',
+    '`rank`: by role, the launch\'s place (`rank`) among the `of` schemes App. D admits and prunes in no phase',
+    'Each scheme is priced at the concurrency the SLA and HBM allow it (App. D\'s Eq. 3), not at the session\'s windows',
+    '`point`: at the lock\'s measured decode point (`distributions.level3` in lock.json',
+    '`outside`: what SGLang resolves or the turn brings that the estimate does not price',
+    '`changed`: each option, and for a prefill+decode role each env variable, set unlike turn 0\'s launch, as given. An option reaches the estimate only as SGLang resolves it',
+    '`source`: the checkpoint the lock was ranked on, and the model file, deployment.json and chip files, each by its sha256',
+    '`predicted_gain_pct`, the estimate\'s phase gains at each level weighed by the same shares',
+    '`regret` orders the measured alternatives on turn 0\'s image, turn 0\'s launch at no gain and each judged launch there',
+    'It is null with fewer than two alternatives']) expect(skill).toContain(fact)
+  expect(skill).not.toMatch(/cost_model_estimate[^\n]*\b(try|prefer|pick|should|must)\b/)  // facts, never a rule
+})
+
 it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // tools of either vendor's profiling stack, their envs, AMD's counters and register names: the vendor file's, never the agent's
