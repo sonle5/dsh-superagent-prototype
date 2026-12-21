@@ -100,17 +100,13 @@ it('names what a stop would end: the worker\'s shell jobs, and its subagents tha
   const subagents = subagentRuntime(agents as never)
   const worker = { id: 'worker-t1', status: 'idle' } as unknown as Agent
   const working = subagents.spawn('worker-t1', 'a1'), waiting = subagents.spawn('worker-t1'), ended = subagents.spawn('worker-t1', 'a3')
-  const grandchild = subagents.spawn(working, 'a1/w')
   ;(agents.get(waiting) as unknown as { status: string }).status = 'idle'
   subagents.settle(ended)
   jobs.run('worker-t1', 'sleep 575\nsecond line'); jobs.run(waiting, 'cb submit --root /r'); jobs.end(jobs.run('worker-t1', 'done'))
-  // A subagent of a subagent is listed under its own parent: the worker's listing reads its tree at every depth.
-  const list = subagents.service.listDescendants.getMockImplementation()!
-  subagents.service.listDescendants.mockImplementation(async (id: string) => [...await list(id), ...await list(working)])
   const services: Record<string, unknown> = { jobs: jobs.service, subagents: subagents.service }
   const ctx = { get: (name: string) => services[name], agents } as unknown as Context
   expect(await runningWork(ctx, worker)).toEqual({ jobs: ['bash-1 (sleep 575)'], subagents: [
-    { id: working, name: 'a1', jobs: [] }, { id: waiting, jobs: ['bash-2 (cb submit --root /r)'] }, { id: grandchild, name: 'a1/w', jobs: [] }] })
+    { id: working, name: 'a1', jobs: [] }, { id: waiting, jobs: ['bash-2 (cb submit --root /r)'] }] })
   expect(await runningWork({ get: () => undefined, agents } as unknown as Context, worker)).toEqual({ jobs: [], subagents: [] })
 })
 

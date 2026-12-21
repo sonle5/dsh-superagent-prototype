@@ -146,8 +146,9 @@ async function working(ctx: Context, subagents: Subagents, agent: Agent): Promis
 }
 
 /**
- * What a stop of the worker's background work would end (#249): the shell jobs its Session runs, and its subagents at every
- * depth that work now or run shell jobs, each with its name and its jobs. None for a profile without subagents.
+ * What a stop of the worker's background work would end (#249): the shell jobs its Session runs, and its subagents that work
+ * now or run shell jobs, each with its name and its jobs: those DSH lists in the worker's tree, its own children at the
+ * bundle's default subagent depth of 1. None for a profile without subagents.
  */
 export async function runningWork(ctx: Context, agent: Agent): Promise<Omit<StoppedWork, 'at'>> {
   const subagents = subagentsOf(ctx)
