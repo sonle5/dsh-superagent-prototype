@@ -1016,6 +1016,15 @@ it('the skill states a prefill window\'s first sends, its stall share and its re
   expect(skill).not.toMatch(/prefill_stalled[^\n]*\b(submit it again|resubmit)\b/)  // a fact, never a rule
 })
 
+it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/nexus-compiler#805 (the user's ruling of 2026-12-21): a block inside the session's own booking keeps judging past the start
+  // of a block booked on none of its GPUs, splitting the queue; its horizon, a roll's next_opens, a join and a request read the same;
+  // sonle5/nexus-compiler#819: every block judges under its own slow engine and lock, never the fast tier's pair lock, and cb status
+  // gives the turn each block judges. Facts and costs, with no rule for the agent.
+  for (const fact of ['With feature `inside_beside` (sonle5/nexus-compiler#805), a block inside the session\'s own booking keeps judging past the start of a block booked on none of its GPUs: each judges the turns it holds, the inside one on GPUs the booking already holds', 'A block on one of its GPUs still stops it at its start', 'While both are open and taking turns, such a forward joins the one booked first, the one `next_block.warm` names', 'With feature `block_key` (sonle5/nexus-compiler#819), every block judges under a slow engine and lock of its own, never the lock of the pair\'s fast-tier engines, as the slow place does', 'a block\'s judge neither waits in a pair\'s line nor shows there; and two blocks open at once each keep their own engine of a pair', 'With feature `inside_beside`, a block inside the session\'s own booking keeps judging beside one booked on other GPUs (above)', 'the turn it judges now, since when and until when as planned (`judging`; feature `block_key`)', 'never past the session\'s booking end (with feature `inside_beside`, a block inside the session\'s own booking counts only a next block on one of its GPUs)', 'past which it could not extend (`next_opens`), for a block inside the session\'s own booking only one on one of its GPUs (feature `inside_beside`)', 'With feature `inside_beside`, into a block inside the session\'s own booking, a block of ours on none of its GPUs refuses no join', 'With feature `inside_beside`, it does not wait for a block open inside the session\'s own booking on none of its GPUs, which runs on beside it', 'once our own blocks before it (with feature `inside_beside`, not one inside the session\'s own booking on none of its GPUs)']) expect(skill).toContain(fact)
+})
+
 it('names whose each error is, restates a launch past N, reports a block\'s outcome and reads each cluster\'s compiler (nexus-compiler#729)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // Item 2: the compiler names each error's owner; only a platform setup error stops the agent (#720), every other is its to recover.
