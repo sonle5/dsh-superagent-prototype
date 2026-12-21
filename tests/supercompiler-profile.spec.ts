@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { PromptConfigSchema, defaultPrompts } from '../src/app/prompts.ts'
+import { PromptConfigSchema, Prompts, defaultPrompts } from '../src/app/prompts.ts'
+import { Store } from '../src/app/store.ts'
 import { ExecutorConfigSchema, PolicyConfigSchema } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
 
@@ -38,6 +39,16 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench')
   expect(prompts.skills['compiler-bench']).toContain('CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB")')
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
+})
+
+it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
+  // The README has the deployment set promptMaxChars to this; above it, saving prompts.json fails with promptTooLong.
+  const PROMPT_MAX_CHARS = 250_000
+  const state = mkdtempSync(join(tmpdir(), 'supercompiler-prompts-')), store = new Store(join(state, 'db'))
+  try {
+    const saved = new Prompts(store, () => Number.MAX_SAFE_INTEGER, () => undefined, () => true).validate(json('prompts.json'))
+    expect(JSON.stringify(saved).length).toBeLessThanOrEqual(PROMPT_MAX_CHARS)
+  } finally { store.close(); rmSync(state, { recursive: true, force: true }) }
 })
 
 /** Runs prepare.sh with stub `gh`, `git`, `kubectl` and `setsid` that log their arguments, on an issue body and a cluster index. */
@@ -1014,6 +1025,18 @@ it('the skill states a prefill window\'s first sends, its stall share and its re
   // measured again once, then void (`prefill_stalled`); facts, intent and costs, with no rule for the agent.
   for (const fact of ['A prefill window opens 5 s after its senders start, and no sooner than each DP rank it sends to has finished two of its sends by that rank\'s own step records, so no rank\'s first sends at the window\'s shape are timed (sonle5/nexus-compiler#800; feature `prefill_stall`)', 'It reads those records every quarter second, as the step plugin writes them each second: while every rank has its two within the 5 s, the wait costs nothing', 'A slow boot\'s prefill level window, whose sends the engine routes as the final\'s, waits on each rank it ran them on', 'A rank short of two by the senders\' own timeout fails the window, its error naming each such rank and how many it finished', '`prefill_stall` and `nulls_prefill_stall_pct`: the same for the job\'s prefill window, over its pure prefill steps as the step records time them, and null without one (sonle5/nexus-compiler#800; feature `prefill_stall`)', '`prefill_remeasured` gives the attempt that a re-measure replaced (`prefill_stalled`, below): why it held a stall (`stalled`), its `stall` and its `realtime_ns`; null when there was none', '`prefill_stalled` (in `promotion.reason` or `not_banked`, as `fast tier: prefill_stalled` or `slow tier: prefill_stalled`; sonle5/nexus-compiler#800; feature `prefill_stall`): a prefill window held a stall, was measured again and held one again', 'A prefill window\'s time per send is its sends\' first-to-last span over their count, so a single long step counts at full weight', 'A window whose longest pure prefill step ran over 5 times its median step holds a stall: it is measured again at once, under the same swap, and the job keeps the second window, recording the first in `prefill_remeasured`', 'A second that holds a stall too is void and the job fails, after its restore; its error names both windows\' longest steps and medians', 'A slow boot\'s level window is measured again the same way', 'Each re-measure costs one more prefill window: its 5 s and more, the window itself and, on the fast tier, its kernel trace', 'A failed job\'s candidate has no verdict from it, neither faster nor slower', 'Each line also gives its prefill level windows\' stall shares (`prefill_stall_pct`), and `evidence` gives them with the attempt a re-measure replaced for each (`prefill_remeasured`, `prefill_stalled` below), null where none was (sonle5/nexus-compiler#800; feature `prefill_stall`)']) expect(skill).toContain(fact)
   expect(skill).not.toMatch(/prefill_stalled[^\n]*\b(submit it again|resubmit)\b/)  // a fact, never a rule
+})
+
+it('the skill states that a submit survives its client and where a lost line is read back (dsh-superagent-prototype#249)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients; each submit ran on to its row in
+  // turns.jsonl, and the workers read their lost lines back there. Facts only: what runs on, and where its line is.
+  for (const fact of ['A submit runs in the compiler\'s pod and does not end with its client: when the client ends first (its shell job killed, or a host restart), the submit runs on to its row',
+    '`cb status`\'s `lines` shows it holding or waiting in its pair\'s line meanwhile', 'Its JSON line is then its row in `$ROOT/session/turns.jsonl` (`pod cat`)',
+    'the last row with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`',
+    'That row is the JSON line but for `judged` and `flips`, which the lost line takes with it and no later line carries again',
+    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip']) expect(skill).toContain(fact)
+  expect(skill).not.toMatch(/does not end with its client[^\n]*\b(resubmit|submit it again|should|must)\b/)  // a fact, never a rule
 })
 
 it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {
