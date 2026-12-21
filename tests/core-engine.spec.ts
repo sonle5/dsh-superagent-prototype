@@ -3,6 +3,7 @@ import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssi
   waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 import { reportRelay } from '../src/app/notices.ts'
+import { restartNote } from '../src/core/assignments.ts'
 
 const member = { source: 'chat', id: 'alice' }
 const guest = { source: 'chat', id: 'guest' }
@@ -776,6 +777,35 @@ describe('interrupted assignments', () => {
     expect(running.deliveredAt! > running.report!.at).toBe(true)
     h.engine.assignmentInterrupted(other, running.id)
     expect(h.repo.tickets.get(other)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+  })
+  it('starts again with what the stop ended a worker that waited on its subagents or jobs, and keeps one the stop cut nothing of (#249)', () => {
+    const h = harness()
+    const cut = accepted(h).ticketId!, quiet = accepted(h, '2', 't2').ticketId!
+    for (const id of [cut, quiet]) h.engine.report(id, { state: 'waiting', summary: 'the subagents run' })
+    vi.mocked(h.executor.start).mockClear(); vi.mocked(h.executor.deliver).mockClear()
+    const stopped = { at: '2026-12-20T16:45:33.512Z', jobs: [], subagents: [{ id: 'child-3', name: 'a4', jobs: ['bash-7 (cb submit)'] }] }
+    h.engine.assignmentInterrupted(cut, runningAssignment(h.repo.tickets.get(cut)!)!.id, stopped)
+    h.engine.assignmentInterrupted(quiet, runningAssignment(h.repo.tickets.get(quiet)!)!.id, { at: stopped.at, jobs: [], subagents: [] })
+    const ticket = h.repo.tickets.get(cut)!
+    expect(ticket.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(ticket.inputs).toEqual([expect.objectContaining({ kind: 'text', text: restartNote(stopped) })])
+    expect(h.executor.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: cut }), ticket.assignments[1])
+    // A stop that ended nothing of a waiting worker leaves it as it was.
+    expect(h.repo.tickets.get(quiet)!.assignments.map(item => item.state)).toEqual(['running'])
+  })
+  it('states the restart as facts: what the stop ended, or that nothing records it, and that the worker continues (#249)', () => {
+    const facts = 'The host restarted during this ticket, and your Session resumes with its history. What ran before the stop may have '
+      + 'completed: the worktree, git history and GitHub hold what did.'
+    expect(restartNote({ at: '2026-12-20T16:45:33.512Z', jobs: ['bash-2 (sleep 575)', 'bash-5'], subagents: [
+      { id: 'child-1', name: 'a1', jobs: [] }, { id: 'child-4', jobs: ['bash-9 (cb submit --root /r)'] }] })).toBe(`${facts} The stop `
+      + '(2026-12-20T16:45:33.512Z) ended your shell jobs: bash-2 (sleep 575); bash-5. A job\'s command does not run again by itself. '
+      + 'It stopped your subagents a1 (child-1), child-4; dsh-superagent sends each a message that resumes it with its history. It '
+      + 'ended their shell jobs: child-4\'s bash-9 (cb submit --root /r). Continue the assignment.')
+    expect(restartNote({ at: '2026-12-20T16:45:33.512Z', jobs: [], subagents: [] })).toBe(`${facts} No shell job or subagent of yours `
+      + 'ran at the stop (2026-12-20T16:45:33.512Z). Continue the assignment.')
+    expect(restartNote()).toBe(`${facts} No record says what the stop ended, as when the host ended without its shutdown: `
+      + '`list_agents` gives your subagents now. Continue the assignment.')
+    expect(restartNote()).not.toMatch(/\bFinish\b|\bDo not\b|\bInspect\b/)
   })
 })
 describe('pause', () => {

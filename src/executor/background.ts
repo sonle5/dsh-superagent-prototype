@@ -5,6 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { StoppedWork } from '../core/index.ts'
 
 /** What the Executor uses of DSH's job registry: the jobs a Session can see, their events, a wait for one and a kill. */
 interface Jobs {
@@ -13,11 +14,15 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagent tree that works, its descendants, and interrupting one. */
+/**
+ * What the Executor uses of DSH's subagents: joining a worker's subagent tree that works, its descendants with their names,
+ * interrupting one, and a message from the worker to one, which resumes one that is not loaded with its history (#249).
+ */
 interface Subagents {
   waitForTreeWork(root: Agent): Promise<boolean>
-  listDescendants(rootSessionId: SessionId): Promise<readonly { id: string }[]>
+  listDescendants(rootSessionId: SessionId): Promise<readonly { id: string; name?: string; label?: string }[]>
   interrupt(targetSessionId: SessionId, authority: { kind: 'ancestor'; agent: Agent }): void
+  sendMessage(sender: Agent, targetId: SessionId, content: { type: 'text'; text: string }[], options: { signal: AbortSignal }): Promise<unknown>
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
@@ -138,6 +143,48 @@ async function working(ctx: Context, subagents: Subagents, agent: Agent): Promis
   // The catalogs list every subagent the tree had; one that ended has no agent, and an idle one has no work to stop.
   return (await subagents.listDescendants(agent.id)).map(entry => entry.id as SessionId)
     .filter(id => { const child = ctx.agents.get(id); return child !== undefined && child.status !== 'idle' })
+}
+
+/**
+ * What a stop of the worker's background work would end (#249): the shell jobs its Session runs, and its subagents at every
+ * depth that work now or run shell jobs, each with its name and its jobs. None for a profile without subagents.
+ */
+export async function runningWork(ctx: Context, agent: Agent): Promise<Omit<StoppedWork, 'at'>> {
+  const subagents = subagentsOf(ctx)
+  const rows = subagents ? await subagents.listDescendants(agent.id) : []
+  const stopped = rows.map(row => ({ row, jobs: runningJobs(ctx, row.id).map(job => job.name) })).filter(({ row, jobs }) => {
+    const child = ctx.agents.get(row.id as SessionId)
+    return jobs.length > 0 || (child !== undefined && child.status !== 'idle')
+  })
+  return { jobs: runningJobs(ctx, agent.id).map(job => job.name), subagents: stopped.map(({ row, jobs }) => {
+    const name = row.name ?? row.label
+    return { id: row.id, ...(name ? { name } : {}), jobs }
+  }) }
+}
+
+/** The message that resumes a subagent a host stop stopped (#249): what the stop ended of it, and that it continues. */
+export function resumeMessage(stopped: StoppedWork, subagent: StoppedWork['subagents'][number]): string {
+  const jobs = subagent.jobs.length ? ` It ended your shell jobs: ${subagent.jobs.join('; ')}. A job's command does not run again by itself.` : ''
+  return `dsh-superagent: the host restarted, and its stop (${stopped.at}) ended your turn. Your Session resumes with its history.`
+    + `${jobs} Continue your work.`
+}
+
+/**
+ * Send each subagent a host stop stopped its own facts (`resumeMessage`) from the worker, which resumes one that is not loaded
+ * with its history (DSH's cold resume). One failure stops none other.
+ * @returns each subagent DSH refused to resume, with why.
+ */
+export async function resumeSubagents(ctx: Context, agent: Agent, stopped: StoppedWork, signal: AbortSignal):
+  Promise<{ id: string; error: string }[]> {
+  const subagents = subagentsOf(ctx)
+  if (!subagents) return []
+  const failed: { id: string; error: string }[] = []
+  for (const subagent of stopped.subagents) {
+    try {
+      await subagents.sendMessage(agent, subagent.id as SessionId, [{ type: 'text', text: resumeMessage(stopped, subagent) }], { signal })
+    } catch (error) { failed.push({ id: subagent.id, error: String(error) }) }
+  }
+  return failed
 }
 
 /** Whether a subagent of the worker, at any depth, works now; false for a profile without subagents. */

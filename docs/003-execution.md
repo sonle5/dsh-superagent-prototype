@@ -254,9 +254,11 @@ worker persisted for an open Ticket. An explicit later model selection in a Sess
 again.
 ### Restart
 
-Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
+Running Assignments end with "host restarted" and new ones start, oldest Ticket first, with the restart's facts and that the Executor continues its assignment (#249): its Session resumes with its history; what ran before the stop may have completed, and the directory, git history and GitHub hold what did; and what the stop ended of its background work.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
+A host stop records, for each loaded worker that runs an Assignment, the shell jobs its Session ran and its subagents at every depth that worked or ran shell jobs, with theirs (`stopped-work:<ticket>` in the store), before it stops them. The restart's Input names them. Each of those subagents is sent its own facts from the worker once the worker launches again, which resumes it with its history (DSH's cold resume); a refused resume marks the `worker` health entry. A host that ended without its shutdown records nothing, and the Input says so.
+
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 
