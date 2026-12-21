@@ -6,7 +6,7 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Budget, Hold } from './app/limit-holds.ts'
-import type { ProviderCooldown } from './core/model.ts'
+import type { ProviderCooldown, StoppedWork } from './core/model.ts'
 import type { Retry } from './sources/github.ts'
 import type { MeterEntry } from './app/ticket-meter.ts'
 
@@ -41,6 +41,8 @@ export const KV = {
   limits: { holds: record<Hold[]>('limit-holds') },
   /** Ticket meter keys: what each metered Ticket asked the gateway for, until its key ended (`TicketMeters`). */
   meters: { ticket: family<MeterEntry, [ticket: string]>('ticket-meter:') },
+  /** Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents. */
+  executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -7,8 +7,9 @@ import { mkdir, rm, rmdir, stat } from 'node:fs/promises'
 import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, UserError, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, AssignmentFailure, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket,
-  TicketInput, Trigger } from '../core/index.ts'
+import type { AssessmentOutcome, Assignment, AssignmentFailure, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, StoppedWork,
+  Ticket, TicketInput, Trigger } from '../core/index.ts'
+import { KV } from '../kv.ts'
 import type { Machine } from '../deployment.ts'
 import { markReview, runAsWorker, ticketTemp, unmarkReview, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
@@ -19,7 +20,8 @@ import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, subagentsWork, until, untilQuiet } from './background.ts'
+import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningWork, stopBackground, stopSubagents, subagentsWork, until,
+  untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 
@@ -227,7 +229,7 @@ export interface ExecutorHost {
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted' | 'steered'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'keys' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'pending'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
@@ -826,13 +828,20 @@ export class DshExecutor implements Executor {
     if (stopping) await until(stopping, this.host.lifetime)
   }
   /**
-   * On a host stop, for a bounded time: stop each loaded worker's background work, keeping its inbox; then end the collecting
-   * of the jobs left to a person, which were killed, and cancel a worker turn that started meanwhile, keeping its inbox.
+   * On a host stop, for a bounded time: record what it ends of each loaded worker that runs an Assignment (`runningWork`,
+   * #249), which the Assignment the restart starts is told and whose subagents its launch resumes; stop each loaded worker's
+   * background work, keeping its inbox; then end the collecting of the jobs left to a person, which were killed, and cancel a
+   * worker turn that started meanwhile, keeping its inbox.
    */
   async shutdown(): Promise<void> {
-    const agents = this.host.store.tickets.list().map(ticket => this.host.context.agents.get(workerSessionId(ticket.id) as SessionId))
-      .filter((agent): agent is Agent => agent !== undefined)
+    const workers = this.host.store.tickets.list().map(ticket => ({ ticket, agent: this.host.context.agents.get(workerSessionId(ticket.id) as SessionId) }))
+      .filter((worker): worker is { ticket: Ticket; agent: Agent } => worker.agent !== undefined)
+    const agents = workers.map(worker => worker.agent)
     const stop = async () => {
+      const at = now()
+      await Promise.allSettled(workers.filter(({ ticket }) => runningAssignment(ticket)).map(async ({ ticket, agent }) => {
+        this.host.store.set(KV.executor.stopped(ticket.id), { at, ...await runningWork(this.host.context, agent) })
+      }))
       await Promise.allSettled(agents.map(agent => stopBackground(this.host.context, agent.id, 'dsh-superagent stopped', true)))
       for (const { collect } of this.left.values()) collect.abort()
       const running = agents.filter(agent => agent.status !== 'idle')
@@ -961,6 +970,18 @@ export class DshExecutor implements Executor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
     this.watch(ticket.id, assignment.id)
+    const stopped = this.host.store.get(KV.executor.stopped(ticket.id))
+    if (stopped?.subagents.length) void this.background(this.resumeStopped(ticket.id, agent, stopped))
+  }
+  /**
+   * Resume the subagents a host stop stopped of the ticket's worker, now loaded (#249): each gets its own facts from the
+   * worker, as the restart's Input names them. A refused resume marks the worker health entry, naming the subagent.
+   */
+  private async resumeStopped(ticketId: string, agent: Agent, stopped: StoppedWork): Promise<void> {
+    const failed = await resumeSubagents(this.host.context, agent, stopped, this.host.lifetime)
+    this.host.store.delete(KV.executor.stopped(ticketId))
+    if (failed.length) throw new Error(`Resuming the subagents a restart stopped of ${ticketId} failed: `
+      + failed.map(({ id, error }) => `${id}: ${error}`).join('; '))
   }
   /**
    * Gives a ticket whose directory states a token budget (`executor.tokenBudget`) a meter key with that budget as its
@@ -1089,6 +1110,11 @@ export class DshExecutor implements Executor {
    * while failed launches (`waitsForPerson`) wait for a person's message or a retry.
    */
   resume(): void {
+    // What the stop ended of a ticket that no longer runs an Assignment has no one to tell (#249).
+    for (const name of this.host.store.keys(KV.executor.stopped)) {
+      const ticket = this.host.store.tickets.get(name.slice(KV.executor.stopped.prefix.length))
+      if (!ticket || !liveTicket(ticket) || !runningAssignment(ticket)) this.host.store.delete(name)
+    }
     // Launch pending tickets oldest first (in acceptance order).
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
@@ -1097,7 +1123,10 @@ export class DshExecutor implements Executor {
         // Input that was handed over but not yet taken.
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
-        this.host.engine.assignmentInterrupted(ticket.id, running.id)
+        // #249: what the host stop ended, which the restart's Input names; its subagents are resumed once the worker launches.
+        const stopped = this.host.store.get(KV.executor.stopped(ticket.id))
+        this.host.engine.assignmentInterrupted(ticket.id, running.id, stopped)
+        if (stopped && !stopped.subagents.length) this.host.store.delete(KV.executor.stopped(ticket.id))
         // A worker under a hold has no turn to resume: it goes on once the hold ends. The hold itself is stored, so a
         // restart brings its worker back into the wait too.
         if (this.host.limits.executorWaiting()) this.held.set(ticket.id, running.id)

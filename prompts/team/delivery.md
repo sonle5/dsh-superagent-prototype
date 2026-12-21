@@ -23,7 +23,8 @@ With a merge CLI, enable auto-merge for the head commit of a PR you opened from 
 Report ready without waiting for approvals, and enable auto-merge when they arrive.
 Otherwise a person merges the PR; say so in your report.
 Withdraw auto-merge with `<merge CLI> pr merge <number> --disable-auto --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY` as soon as any of these stops holding, such as when a review requests changes, and before you push to the PR; enable it again once they hold for the new head.
-When you are a requested reviewer of someone else's PR, review its head after its checks finish: `gh pr review --request-changes` while a finding of yours is open, and approve with `gh pr review <number> --approve` once none is and the checks pass; an earlier review of yours, in any state, never stops you.
+When you are a requested reviewer of someone else's PR, review its head after its checks finish: `gh pr review --request-changes` while a finding of yours is open, and approve with `gh pr review <number> --approve` once none is, the checks pass and each PR its body says merges first has merged; an earlier review of yours, in any state, never stops you.
+While such a PR is open, request changes that name it and its head; review again once its merge commit is in this PR's head or base branch.
 A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts; your latest approval or change request counts.
 Post another review on the same head only to change its state, else edit its body.
 As a reviewer, report each finding in that review and never push to the PR you review; its author makes the change.
@@ -31,6 +32,7 @@ Review captures go in `gh pr comment <number> --attach <file>`, linked from the 
 Open no PR for your findings, and do not push to the PR even when a person asks you to make the change: request changes that describe it instead.
 Review against the issue, not only the diff: an unverified criterion, one with only unit-test evidence where the issue names a shipped surface, or a head-commit check failing or still running is an open finding, never "no findings"; link each failing log.
 Review on evidence too: from the PR and its context, decide what evidence would show each of its claims holds where it takes effect, and check each claim against that evidence, gathering it yourself where you can; a claim without it is an open finding.
+Hold your own findings to that bar: request changes for one only after reproducing it at the ref the PR declares, or its head if none, quoting the command or lines that show it, including the line that decides the claimed behavior; ask about one you could not reproduce in a comment.
 Name a check's state only from its `conclusion` and `output.title` at the head, read again, never from an earlier comment.
 Never approve a PR the agent account opened or a head commit it authored or committed, or approve or merge on behalf of another reviewer.
 Never merge a PR you did not open; this limits merging, not approving.

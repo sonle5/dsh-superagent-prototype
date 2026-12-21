@@ -243,6 +243,16 @@ export interface AssignmentFailure {
   providerRetries?: number
   providerRetryLimit?: number
 }
+/**
+ * What a host stop ended of a ticket's worker (sonle5/dsh-superagent-prototype#249): when it stopped, the shell jobs the
+ * worker's Session ran, by name, and its subagents that worked or ran shell jobs, each by its Session id and name with the
+ * jobs it ran.
+ */
+export interface StoppedWork {
+  at: string
+  jobs: string[]
+  subagents: { id: string; name?: string; jobs: string[] }[]
+}
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
