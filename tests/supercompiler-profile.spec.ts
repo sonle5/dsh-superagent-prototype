@@ -1073,16 +1073,24 @@ it('the skill states the facts sonle5/sglang#56\'s lead lacked: gains on the fin
   expect(skill).not.toMatch(/(baseline_scale|baseline_gain|unbilled|hours_to_end|job_seconds)[^\n]*\b(withdraw it|keep it|should|must|stop when)\b/)  // facts, never a rule
 })
 
-it('the skill states that a submit survives its client and where a lost line is read back (dsh-superagent-prototype#249)', () => {
+it('the skill states that a submit runs detached, survives its client and is read back (dsh-superagent-prototype#249, nexus-compiler#836)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
-  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients; each submit ran on to its row in
-  // turns.jsonl, and the workers read their lost lines back there. Facts only: what runs on, and where its line is.
-  for (const fact of ['A submit runs in the compiler\'s pod and does not end with its client: when the client ends first (its shell job killed, or a host restart), the submit runs on to its row',
-    '`cb status`\'s `lines` shows it holding or waiting in its pair\'s line meanwhile', 'Its JSON line is then its row in `$ROOT/session/turns.jsonl` (`pod cat`)',
-    'the last row with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`',
-    'That row is the JSON line but for `judged` and `flips`, which the lost line takes with it and no later line carries again',
-    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip']) expect(skill).toContain(fact)
-  expect(skill).not.toMatch(/does not end with its client[^\n]*\b(resubmit|submit it again|should|must)\b/)  // a fact, never a rule
+  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients, whose submits ran on to their rows because
+  // their output fit the pipe; #597 L110's orphan blocked on one that did not. nexus-compiler#836 runs each submit detached: facts only,
+  // what runs on, where its line and log are, how one is read back, and what a cluster without the feature does.
+  for (const fact of ['With feature `detached_submit` (sonle5/nexus-compiler#836), a submit runs detached in the compiler\'s pod',
+    '`cb submit` starts it under its own attempt, prints `[compiler-bench] submit <attempt> runs detached: …` first, and then follows it: its log as it grows, then its JSON line, and it exits with the submit\'s status',
+    'When the client ends first (its shell job killed, or a host restart), the submit runs on to its row and writes only to its own files, so nothing it holds waits on a client; once it reaches its pair\'s line, `cb status`\'s `lines` shows it holding or waiting there',
+    '`cb status`\'s `submits` gives the session\'s last 20 submits, newest first, each with its `attempt`, its forward\'s sha256 (`candidate`), whether it is `running` and its `exit` once it ended',
+    '`cb follow <attempt> --root "$ROOT"` reads one back: its log from the start, then its JSON line, and it exits with the submit\'s status',
+    'A TERM sent in the pod to a submit\'s process group, `pod sh -c \'kill -TERM -- -<pid>\'` with the pid in `$ROOT/session/submits/<attempt>/run.pid` (its wrapper\'s, the group\'s leader), ends its turn, which releases what it holds, and its status is recorded',
+    'On a cluster without that feature, a submit runs attached to its client and runs on past it only while its output fits the pipe',
+    'its JSON line is its row in `$ROOT/session/turns.jsonl` (`pod cat`) but for `judged` and `flips`',
+    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip',
+    'Its row is the last with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`']) expect(skill).toContain(fact)
+  // #260's sentence held only while a submit's output fit the pipe (#836).
+  expect(skill).not.toContain('A submit runs in the compiler\'s pod and does not end with its client')
+  expect(skill).not.toMatch(/runs detached in the compiler's pod[^\n]*\b(resubmit|submit it again|should|must)\b/)  // facts, never a rule
 })
 
 it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {
