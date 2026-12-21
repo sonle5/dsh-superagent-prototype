@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { PromptConfigSchema, defaultPrompts } from '../src/app/prompts.ts'
+import { PromptConfigSchema, Prompts, defaultPrompts } from '../src/app/prompts.ts'
+import { Store } from '../src/app/store.ts'
 import { ExecutorConfigSchema, PolicyConfigSchema } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
 
@@ -38,6 +39,16 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench')
   expect(prompts.skills['compiler-bench']).toContain('CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB")')
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
+})
+
+it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
+  // The README has the deployment set promptMaxChars to this; above it, saving prompts.json fails with promptTooLong.
+  const PROMPT_MAX_CHARS = 250_000
+  const state = mkdtempSync(join(tmpdir(), 'supercompiler-prompts-')), store = new Store(join(state, 'db'))
+  try {
+    const saved = new Prompts(store, () => Number.MAX_SAFE_INTEGER, () => undefined, () => true).validate(json('prompts.json'))
+    expect(JSON.stringify(saved).length).toBeLessThanOrEqual(PROMPT_MAX_CHARS)
+  } finally { store.close(); rmSync(state, { recursive: true, force: true }) }
 })
 
 /** Runs prepare.sh with stub `gh`, `git`, `kubectl` and `setsid` that log their arguments, on an issue body and a cluster index. */
