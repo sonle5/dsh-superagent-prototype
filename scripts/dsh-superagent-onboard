@@ -10,6 +10,7 @@ import base64
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,15 @@ MODEL_PROXY_PROVIDER_BASE_URLS = {
     "one-nexus": "https://catalog.onenexus.cloud/v1",
     "openai": "https://api.openai.com/v1",
 }
+# Subscription sign-ins by CLIProxyAPI OAuth provider, which is also the `type` of the credentials it saves, with the
+# names this helper's messages give the sign-in and its accounts.
+SUBSCRIPTION_LOGINS = {
+    "claude": {"login": "Claude", "account": "Anthropic"},
+    "codex": {"login": "ChatGPT", "account": "OpenAI"},
+}
+# Codex's own approval-review model, which every ChatGPT plan serves; it is not offered to deployments.
+CODEX_REVIEW_MODEL = "codex-auto-review"
+ACCOUNT_STATES = ("missing", "sign-in-required", "auth-expired", "connected")
 MAX_LOG_LINES = 80
 MAX_OUTPUT = 64 * 1024
 GRACEFUL_STOP_SECONDS = 300
@@ -78,6 +88,9 @@ AGENT_SERVICE_ACCOUNT = "nexus-compiler-agent"
 AGENT_TOKEN_SECONDS = 86400
 CLUSTER_TUNNEL_WAIT_SECONDS = 20
 CLUSTER_STATES = {"connected", "tunnel-down", "auth-failed", "minter-expired"}
+# ssh's warning for a host key other than the one in known_hosts, about 16 lines; the list reads the unit's last 40.
+HOST_KEY_CHANGED = "REMOTE HOST IDENTIFICATION HAS CHANGED"
+TUNNEL_JOURNAL_LINES = 40
 
 
 class OnboardingError(Exception):
@@ -660,7 +673,10 @@ def ensure_model_proxy(request, dry):
                 if not isinstance(data, dict):
                     raise OnboardingError("model proxy config must be a YAML mapping")
             else:
-                data = {}
+                # A new proxy forces model prefixes: a prefixed subscription account serves only "<prefix>/<model>",
+                # so a ChatGPT account never answers the bare model ids of the OpenAI API key. CLIProxyAPI v8 reads
+                # this legacy key, like the others written here, and moves it under routing when it saves the config.
+                data = {"force-model-prefix": True}
             management_secret_path = state / "management-secret"
             if management_secret_path.exists():
                 management_secret = management_secret_path.read_text().strip()
@@ -774,7 +790,7 @@ def model_proxy_forces_prefix(state):
 
 
 def account_prefix(email, stem, taken):
-    """Return a stable model-name prefix for one Anthropic account that no other account in taken uses."""
+    """Return a stable model-name prefix for one subscription account that no other account in taken uses."""
     source = email.split("@", 1)[0] if email else stem
     base = re.sub(r"[^a-z0-9]+", "-", source.lower()).strip("-")[:24].strip("-") or "account"
     candidate = base
@@ -833,70 +849,14 @@ def model_proxy_status(request, dry):
     # With force-model-prefix, a prefixed credential serves only "<prefix>/<model>" names, so it is
     # outside the shared Anthropic pool that unprefixed claude-* model ids balance across.
     force_prefix = model_proxy_forces_prefix(state)
-    auth_dir = state / "auth"
-    auth = []
-    accounts = []
-    pool = {"id": "claude", "label": "Anthropic", "state": "missing"}
-    pool_expires = []
-    pool_refreshes = []
-    items = []
-    if auth_dir.exists():
-        for path in sorted(auth_dir.glob("*.json")):
-            if path.name.startswith("._"):
-                continue
-            try:
-                item = json.loads(path.read_text())
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(item, dict) and item.get("type") == "claude" and item.get("disabled") is not True:
-                items.append((path, item))
-    taken = {item["prefix"].strip() for _path, item in items if isinstance(item.get("prefix"), str)}
-    for path, item in items:
-        prefix = item.get("prefix").strip() if isinstance(item.get("prefix"), str) else ""
-        # Each account gets its own "<prefix>/<model>" route. Without force-model-prefix a prefixed account still
-        # serves bare model ids, so it stays in the shared pool; with it, the account leaves the pool.
-        if prefix == "":
-            email = item.get("email") if isinstance(item.get("email"), str) else ""
-            candidate = account_prefix(email, path.stem, taken)
-            try:
-                management_request(state, "PATCH", "/credentials/fields", {"name": path.name, "prefix": candidate})
-            except ManagementHTTPError as error:
-                # The account stays reachable through the shared pool only; the Access page shows why.
-                item["prefixError"] = f"Prefix assignment failed with HTTP {error.code}"
-            else:
-                prefix = candidate
-                taken.add(candidate)
-        item["prefix"] = prefix
-    for path, item in items:
-        prefix = item["prefix"]
-        prefix_error = item.get("prefixError")
-        connected = bool(item.get("access_token"))
-        expires_at = parse_auth_time(item.get("expired"))
-        last_refresh = parse_auth_time(item.get("last_refresh"))
-        account_state = "sign-in-required" if not connected \
-            else "auth-expired" if expires_at is not None and expires_at <= datetime.now(timezone.utc) \
-            else "connected"
-        shared = prefix.strip() == "" or not force_prefix
-        email = item.get("email")
-        accounts.append({"id": path.name, "name": email if isinstance(email, str) and email else path.stem,
-                         "state": account_state, "sharedPool": shared, "prefix": prefix,
-                         **({"prefixError": prefix_error} if prefix_error else {})})
-        auth.append({"name": path.name, "provider": "claude", "connected": connected})
-        if not shared:
-            continue
-        # The pool serves requests while any shared account is connected.
-        rank = ("missing", "sign-in-required", "auth-expired", "connected")
-        if rank.index(account_state) > rank.index(pool["state"]):
-            pool["state"] = account_state
-        if expires_at is not None:
-            pool_expires.append(expires_at)
-        if last_refresh is not None:
-            pool_refreshes.append(last_refresh)
-    if pool_expires:
-        pool["expiresAt"] = auth_time_text(min(pool_expires))
-    if pool_refreshes:
-        pool["lastRefreshAt"] = auth_time_text(max(pool_refreshes))
-    statuses.append(pool)
+    anthropic = subscription_accounts(state, "claude", force_prefix)
+    openai = subscription_accounts(state, "codex", force_prefix)
+    subscription_models(state, openai)
+    # The pool serves requests while any shared account is connected.
+    statuses.append(account_card({"id": "claude", "label": "Anthropic", "state": "missing"},
+                                 [account for account in anthropic if account[0]["sharedPool"]]))
+    # OpenAI accounts form no pool: their bare model ids are also the OpenAI API key's, so each is picked by its prefix.
+    statuses.append(account_card({"id": "codex", "label": "ChatGPT", "state": "missing"}, openai))
     raw_ids = request.get("deploymentIds", [])
     if not isinstance(raw_ids, list):
         raise OnboardingError("deploymentIds must be a list")
@@ -909,20 +869,126 @@ def model_proxy_status(request, dry):
     )
     return {**plan, "status": "ready", "baseURL": f"http://127.0.0.1:{port}/v1", "providers": statuses,
             "deployments": [{"id": item, "keyConfigured": True} for item in deployment_ids],
-            "anthropicAccounts": accounts, "authFiles": auth}
+            "anthropicAccounts": [account for account, _expires, _refresh in anthropic],
+            "openaiAccounts": [account for account, _expires, _refresh in openai],
+            "authFiles": [{"name": account["id"], "provider": provider, "connected": account["state"] != "sign-in-required"}
+                          for provider, accounts in (("claude", anthropic), ("codex", openai))
+                          for account, _expires, _refresh in accounts]}
 
 
-def claude_start(request, dry):
+def subscription_accounts(state, provider, force_prefix):
+    """List the enabled credentials of one subscription provider, in file name order, and give each unprefixed one a
+    stable prefix that no other account of that provider uses.
+
+    Returns (account, expires_at, last_refresh) triples: the account as the Access page lists it, then when its access
+    token expires and was last refreshed, each None when the credential does not say."""
+    auth_dir = state / "auth"
+    items = []
+    if auth_dir.exists():
+        for path in sorted(auth_dir.glob("*.json")):
+            if path.name.startswith("._"):
+                continue
+            try:
+                item = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(item, dict) and item.get("type") == provider and item.get("disabled") is not True:
+                items.append((path, item))
+    taken = {item["prefix"].strip() for _path, item in items if isinstance(item.get("prefix"), str)}
+    accounts = []
+    for path, item in items:
+        prefix = item.get("prefix").strip() if isinstance(item.get("prefix"), str) else ""
+        prefix_error = None
+        # Each account gets its own "<prefix>/<model>" route. Without force-model-prefix a prefixed account still
+        # serves bare model ids, so it stays in the shared pool; with it, the account leaves the pool.
+        if prefix == "":
+            email = item.get("email") if isinstance(item.get("email"), str) else ""
+            candidate = account_prefix(email, path.stem, taken)
+            try:
+                management_request(state, "PATCH", "/credentials/fields", {"name": path.name, "prefix": candidate})
+            except ManagementHTTPError as error:
+                # The account stays reachable through the shared pool only; the Access page shows why.
+                prefix_error = f"Prefix assignment failed with HTTP {error.code}"
+            else:
+                prefix = candidate
+                taken.add(candidate)
+        expires_at = parse_auth_time(item.get("expired"))
+        account_state = "sign-in-required" if not item.get("access_token") \
+            else "auth-expired" if expires_at is not None and expires_at <= datetime.now(timezone.utc) \
+            else "connected"
+        email = item.get("email")
+        plan = item.get("plan_type")
+        accounts.append(({"id": path.name, "name": email if isinstance(email, str) and email else path.stem,
+                          "state": account_state, "sharedPool": prefix == "" or not force_prefix, "prefix": prefix,
+                          **({"plan": plan} if isinstance(plan, str) and plan else {}),
+                          **({"prefixError": prefix_error} if prefix_error else {})},
+                         expires_at, parse_auth_time(item.get("last_refresh"))))
+    return accounts
+
+
+def subscription_models(state, accounts):
+    """Give each prefixed OpenAI account, of the triples from subscription_accounts, `models`: the chat models the proxy
+    serves it, in the proxy's order and without the prefix. The proxy's model definitions, the Pro plan's, size each
+    model, though another plan may serve it with a smaller context window; a model they give no context window or output
+    limit, such as an image model, is left out."""
+    prefixed = [account for account, _expires, _refresh in accounts if account["prefix"]]
+    if not prefixed:
+        return
+    definitions = {item["id"]: item
+                   for item in management_request(state, "GET", "/routing/model-definitions/codex").get("models", [])
+                   if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    for account in prefixed:
+        query = urllib.parse.urlencode({"name": account["id"]})
+        served = management_request(state, "GET", f"/credentials/models?{query}")
+        models = []
+        for item in served.get("models", []):
+            served_id = item.get("id") if isinstance(item, dict) else None
+            # A proxy that does not force prefixes also lists the account's models under their bare ids.
+            if not isinstance(served_id, str) or not served_id.startswith(f"{account['prefix']}/"):
+                continue
+            model_id = served_id[len(account["prefix"]) + 1:]
+            definition = definitions.get(model_id, {})
+            context, output = definition.get("context_length"), definition.get("max_completion_tokens")
+            if model_id == CODEX_REVIEW_MODEL or not isinstance(context, int) or not isinstance(output, int) \
+                    or context <= 0 or output <= 0:
+                continue
+            name, modalities = item.get("display_name"), definition.get("supportedInputModalities")
+            image = isinstance(modalities, list) and "image" in modalities
+            thinking = definition.get("thinking") if isinstance(definition.get("thinking"), dict) else {}
+            levels = thinking.get("levels") if isinstance(thinking.get("levels"), list) else []
+            models.append({"id": model_id, "name": name if isinstance(name, str) and name else model_id,
+                           "contextWindow": context, "maxTokens": output, "input": ["text", "image"] if image else ["text"],
+                           "efforts": [level for level in levels if isinstance(level, str)]})
+        account["models"] = models
+
+
+def account_card(card, accounts):
+    """Give a provider card the best state among accounts, triples from subscription_accounts, with their earliest
+    access-token expiry and latest refresh."""
+    expires = [expires_at for _account, expires_at, _refresh in accounts if expires_at is not None]
+    refreshes = [last_refresh for _account, _expires, last_refresh in accounts if last_refresh is not None]
+    for account, _expires, _refresh in accounts:
+        if ACCOUNT_STATES.index(account["state"]) > ACCOUNT_STATES.index(card["state"]):
+            card["state"] = account["state"]
+    if expires:
+        card["expiresAt"] = auth_time_text(min(expires))
+    if refreshes:
+        card["lastRefreshAt"] = auth_time_text(max(refreshes))
+    return card
+
+
+def subscription_start(request, dry, provider):
+    """Start a subscription sign-in for provider, a SUBSCRIPTION_LOGINS key, in the person's model proxy."""
     login = require(request.get("login"), LOGIN, "login")
     _gateway_user, _gateway_group, _checkout, base = config(request)
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
-        return {"status": "unchanged", "url": "https://claude.example/authorize", "state": "dry-state",
+        return {"status": "unchanged", "url": f"https://{provider}.example/authorize", "state": "dry-state",
                 "expiresAt": "2099-01-01T00:00:00Z"}
-    response = management_request(state, "GET", "/oauth/auth-url?provider=claude")
+    response = management_request(state, "GET", f"/oauth/auth-url?provider={provider}")
     if not isinstance(response, dict) or response.get("status") != "ok" \
             or not isinstance(response.get("url"), str) or not isinstance(response.get("state"), str):
-        raise OnboardingError("model proxy did not return a Claude login URL")
+        raise OnboardingError(f"model proxy did not return a {SUBSCRIPTION_LOGINS[provider]['login']} login URL")
     expires_at = response.get("expires_at") or response.get("expiresAt")
     if not isinstance(expires_at, str):
         expires_at = auth_time_text(datetime.now(timezone.utc) + timedelta(minutes=5))
@@ -933,7 +999,8 @@ def claude_start(request, dry):
     return {"url": response["url"], "state": response["state"], "expiresAt": expires_at}
 
 
-def claude_callback(request, dry):
+def subscription_callback(request, dry, provider):
+    """Hand the proxy the code or error a provider's sign-in page returned for a pending sign-in."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     code = request.get("code")
@@ -948,7 +1015,7 @@ def claude_callback(request, dry):
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
         return {"accepted": True}
-    body = {"provider": "claude", "state": state_token}
+    body = {"provider": provider, "state": state_token}
     if code is not None:
         body["code"] = code
     else:
@@ -957,7 +1024,8 @@ def claude_callback(request, dry):
     return {"accepted": True}
 
 
-def claude_status(request, dry):
+def subscription_status(request, dry):
+    """Read a pending sign-in's progress; the proxy finds the sign-in by its state, whatever its provider."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -970,7 +1038,8 @@ def claude_status(request, dry):
     return response
 
 
-def claude_cancel(request, dry):
+def subscription_cancel(request, dry):
+    """Cancel a pending sign-in, found by its state whatever its provider."""
     login = require(request.get("login"), LOGIN, "login")
     state_token = require(request.get("state"), MODEL_PROXY_KEY, "OAuth state")
     _gateway_user, _gateway_group, _checkout, base = config(request)
@@ -982,9 +1051,11 @@ def claude_cancel(request, dry):
     return {"cancelled": bool(response.get("cancelled", True)) if isinstance(response, dict) else True}
 
 
-def claude_remove(request, dry):
+def subscription_remove(request, dry, provider):
+    """Remove one account of provider from the proxy; a credential of another type is refused."""
+    label = SUBSCRIPTION_LOGINS[provider]["account"]
     login = require(request.get("login"), LOGIN, "login")
-    account = require(request.get("account"), AUTH_FILE, "Anthropic account")
+    account = require(request.get("account"), AUTH_FILE, f"{label} account")
     _gateway_user, _gateway_group, _checkout, base = config(request)
     _user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
@@ -993,11 +1064,11 @@ def claude_remove(request, dry):
     try:
         item = json.loads(path.read_text())
     except FileNotFoundError:
-        raise OnboardingError("Anthropic account is not signed in to the model proxy") from None
+        raise OnboardingError(f"{label} account is not signed in to the model proxy") from None
     except (OSError, json.JSONDecodeError):
-        raise OnboardingError("Anthropic account file is unreadable") from None
-    if not isinstance(item, dict) or item.get("type") != "claude":
-        raise OnboardingError("credential is not an Anthropic account")
+        raise OnboardingError(f"{label} account file is unreadable") from None
+    if not isinstance(item, dict) or item.get("type") != provider:
+        raise OnboardingError(f"credential is not an {label} account")
     management_request(state, "DELETE", f"/credentials?{urllib.parse.urlencode({'name': account})}")
     return {"removed": True}
 
@@ -1217,7 +1288,7 @@ def ticket_usage(request, dry):
     _gateway_user, _gateway_group, checkout, base = config(request)
     user, state, _legacy, _plan = model_proxy_plan(login, base)
     if dry:
-        return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0,
+        return {"ticket": ticket, "state": "unknown", "inputTokens": 0, "outputTokens": 0, "requests": 0, "models": [],
                 "limit": None, "asOf": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     # The reader is a checkout file, so it runs as the models user that owns the ledger, never as root.
     result = subprocess.run(
@@ -1286,11 +1357,16 @@ def model_proxy(request, dry):
         return ensure_model_proxy(request, dry)
     handlers = {
         "status": model_proxy_status,
-        "claude-start": claude_start,
-        "claude-callback": claude_callback,
-        "claude-status": claude_status,
-        "claude-cancel": claude_cancel,
-        "claude-remove": claude_remove,
+        "claude-start": partial(subscription_start, provider="claude"),
+        "claude-callback": partial(subscription_callback, provider="claude"),
+        "claude-status": subscription_status,
+        "claude-cancel": subscription_cancel,
+        "claude-remove": partial(subscription_remove, provider="claude"),
+        "codex-start": partial(subscription_start, provider="codex"),
+        "codex-callback": partial(subscription_callback, provider="codex"),
+        "codex-status": subscription_status,
+        "codex-cancel": subscription_cancel,
+        "codex-remove": partial(subscription_remove, provider="codex"),
         "deployment-key-create": deployment_key_create,
         "deployment-key-revoke": deployment_key_revoke,
         "deployment-key-prune": deployment_key_prune,
@@ -1655,6 +1731,62 @@ def cluster_index_entry(settings):
             "state": state if state in CLUSTER_STATES else "tunnel-down", "expiresAt": settings.get("expiresAt")}
 
 
+def unit_properties(unit):
+    """What systemd records of a unit now, as `systemctl show` prints it."""
+    result = subprocess.run(["systemctl", "show", unit, "--property=ActiveState,SubState,NRestarts"],
+                            capture_output=True, text=True, timeout=15)
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def unit_journal(unit):
+    """The last lines a unit's own processes wrote, oldest first, as (microseconds since the epoch, pid, text).
+    journalctl's JSON gives a message that is not printable text as a list of bytes."""
+    result = subprocess.run(["journalctl", f"_SYSTEMD_UNIT={unit}", "-n", str(TUNNEL_JOURNAL_LINES), "-o", "json",
+                             "--output-fields=MESSAGE,_PID", "-q", "--no-pager"],
+                            capture_output=True, text=True, timeout=15)
+    lines = []
+    for row in result.stdout.splitlines():
+        entry = json.loads(row)
+        message = entry.get("MESSAGE", "")
+        text = bytes(message).decode(errors="replace") if isinstance(message, list) else message
+        lines.append((int(entry["__REALTIME_TIMESTAMP"]), entry.get("_PID"), text.strip()))
+    return lines
+
+
+def port_is_listening(port):
+    """Whether a socket listens on the port, read from the kernel's table, so nothing connects to it."""
+    rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    return any(fields[1].endswith(f":{port:04X}") and fields[3] == "0A" for fields in map(str.split, rows))
+
+
+def cluster_list_entry(login, directory, settings):
+    """A listed cluster: its index entry and its tunnel unit as it is now, read without contacting the cluster. The
+    tunnel is up only while the unit is active and its ssh listens on the tunnel port, which ssh opens once it has
+    verified and logged in to the bastion. While the tunnel is down that replaces the state the last check recorded:
+    `host-key-changed`, with the fingerprint ssh was shown, when the far end's host key is no longer the confirmed one,
+    else `tunnel-down`. Nothing here accepts a key; only a connect carrying the new fingerprint does."""
+    entry = cluster_index_entry(settings)
+    unit = cluster_unit(login, settings["name"])
+    properties = unit_properties(unit)
+    tunnel = {"systemd": f"{properties.get('ActiveState', 'unknown')} ({properties.get('SubState', 'unknown')})",
+              "restarts": int(properties.get("NRestarts") or 0), "lastError": None}
+    if properties.get("ActiveState") == "active" and port_is_listening(settings["port"]):
+        return {**entry, "tunnel": tunnel}
+    # The latest ssh run that wrote anything since connect last wrote the confirmed key, just before it restarted the
+    # unit: a run still connecting leaves the one before it standing, while lines older than the key it checks against,
+    # such as a warning a connect then confirmed the new key for, don't count.
+    confirmed = (directory / "tunnel" / "known_hosts").stat().st_mtime_ns // 1000
+    journal = [(pid, text) for at, pid, text in unit_journal(unit) if at >= confirmed]
+    pid = journal[-1][0] if journal else None
+    lines = [text for owner, text in journal if owner == pid]
+    changed = any(HOST_KEY_CHANGED in text for text in lines)
+    # ssh prints the fingerprint of the key it was shown on a line of its own, ending the sentence with a period.
+    fingerprint = next((text.rstrip(".") for text in lines if HOST_KEY_FINGERPRINT.fullmatch(text.rstrip("."))), None)
+    return {**entry, "state": "host-key-changed" if changed else "tunnel-down",
+            "tunnel": {**tunnel, "lastError": lines[-1] if lines else None},
+            **({"hostKeyFingerprint": fingerprint} if changed and fingerprint else {})}
+
+
 def cluster_kubeconfig(entries):
     clusters, users, contexts = [], [], []
     for directory, settings in entries:
@@ -1811,10 +1943,11 @@ def cluster_status(request, dry):
     _gateway_user, _gateway_group, _checkout, base = config(request)
     name = request.get("name")
     if name is None:
-        # Without a name: the recorded index, with no call to any cluster.
+        # Without a name: the recorded index with each tunnel unit as it is now, with no call to any cluster.
         if dry:
             return {"clusters": []}
-        return {"clusters": [cluster_index_entry(settings) for _directory, settings in cluster_entries(login, base)]}
+        return {"clusters": [cluster_list_entry(login, directory, settings)
+                             for directory, settings in cluster_entries(login, base)]}
     require(name, CLUSTER_NAME, "cluster name")
     if dry:
         return {"name": name, "state": "tunnel-down", "expiresAt": None}

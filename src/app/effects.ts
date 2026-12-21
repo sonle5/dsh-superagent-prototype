@@ -15,6 +15,11 @@ export interface EffectPayloads {
   launch: { ticketId: string; assignmentId: string }
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
+  /**
+   * Wake the worker of a ticket reported waiting at `reportAt`, on a change in the `executor.wake` command's output since
+   * `read`, its first read after that report, or `executor.wakeMinutes` after it; the key is the Ticket ID.
+   */
+  wake: { ticketId: string; assignmentId: string; reportAt: string; read?: { output: string; at: string } }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string; result?: ResultSettlement }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
@@ -69,11 +74,14 @@ export class Effects {
   constructor(private readonly store: Store, private readonly board: Pick<HealthBoard, 'claim'>, private readonly now = () => Date.now()) {
     this.seq = Number(store.db.prepare('SELECT IFNULL(MAX(seq), 0) AS seq FROM effect').get()?.seq ?? 0)
   }
-  /** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
-  enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K]): void {
+  /**
+   * Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its
+   * queue position; it is due `delayMs` from now.
+   */
+  enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K], delayMs = 0): void {
     this.store.db.prepare(`INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
       SET value = excluded.value, generation = generation + 1, attempts = 0, error = '', due = excluded.due`)
-      .run(kind, key, JSON.stringify(payload), ++this.seq, this.now(), new Date(this.now()).toISOString())
+      .run(kind, key, JSON.stringify(payload), ++this.seq, this.now() + delayMs, new Date(this.now()).toISOString())
     this.kick()
   }
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {

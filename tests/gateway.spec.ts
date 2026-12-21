@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import WebSocket from 'ws'
 import { WebSocketServer } from 'ws'
 import { registerGateway } from '../src/app/gateway.ts'
@@ -189,14 +189,18 @@ elif request['operation'] == 'model-proxy':
             'url': 'https://claude.example/authorize', 'state': 'a' * 24,
             'expiresAt': '2099-01-01T00:05:00Z',
         }))
-    elif action == 'claude-status':
+    elif action == 'codex-start':
+        print(json.dumps({'url': 'https://codex.example/authorize', 'state': 'b' * 32}))
+    elif action in ('claude-status', 'codex-status'):
         print(json.dumps({'status': 'ok'}))
-    elif action == 'claude-callback':
+    elif action in ('claude-callback', 'codex-callback'):
         print(json.dumps({'accepted': True}))
-    elif action == 'claude-cancel':
+    elif action in ('claude-cancel', 'codex-cancel'):
         print(json.dumps({'cancelled': True}))
     elif action == 'claude-remove':
         print(json.dumps({'removed': request['account'] == 'bob@example.com.json'}))
+    elif action == 'codex-remove':
+        print(json.dumps({'removed': request['account'] == 'codex-carol@example.com-plus.json'}))
     elif action == 'provider-key-set':
         print(json.dumps({'provider': request['provider'], 'configured': True}))
     elif action == 'deployment-key-create':
@@ -221,9 +225,16 @@ elif request['operation'] == 'model-proxy':
     elif action == 'ticket-usage':
         import os
         revoked = os.path.exists(${JSON.stringify(join(state, 'revoked-'))} + request['ticket'])
+        # The Ticket-end read gives the spend per model too (sonle5/nexus-compiler#774); the read so far, a meter's from before
+        # it, gives none.
+        models = {'models': [
+            {'model': 'claude-opus-5-5', 'inputTokens': 1200, 'outputTokens': 50, 'requests': 2,
+             'firstCallAt': '2026-12-11T04:01:02Z', 'lastCallAt': '2026-12-11T04:30:00Z'},
+            {'model': 'dsv41f', 'inputTokens': 34, 'outputTokens': 6, 'requests': 1,
+             'firstCallAt': '2026-12-11T05:00:00Z', 'lastCallAt': '2026-12-11T05:00:00Z'}]} if revoked else {}
         print(json.dumps({'ticket': request['ticket'], 'state': 'revoked' if revoked else 'active',
                           'inputTokens': 1234 if revoked else 1001, 'outputTokens': 56 if revoked else 44, 'requests': 3 if revoked else 2,
-                          'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
+                          **models, 'limit': {'inputTokens': 40000000, 'outputTokens': 2000001}, 'asOf': '2026-12-11T05:07:09Z'}))
     else:
         print(json.dumps({'status': 'accepted'}))
 elif request['operation'] == 'cluster':
@@ -235,7 +246,10 @@ elif request['operation'] == 'cluster':
         print(json.dumps({**entry, 'authorizedKey': 'restrict ssh-ed25519 AAAAfixture', 'minterToken': request['minterToken'],
                           'caData': request.get('caData')}))
     elif action == 'status' and 'name' not in request:
-        print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}]}))
+        refused = {**entry, 'name': 'b', 'context': 'b', 'state': 'host-key-changed',
+                   'tunnel': {'systemd': 'activating (auto-restart)', 'restarts': 170, 'lastError': 'Host key verification failed.'},
+                   'hostKeyFingerprint': 'SHA256:' + 'K' * 43}
+        print(json.dumps({'clusters': [{**entry, 'minterToken': 'leaked-minter-token-000000'}, refused]}))
     elif action == 'status':
         print(json.dumps(entry))
     elif action == 'renew':
@@ -435,6 +449,90 @@ it('keeps model-provider operations behind the trusted controller and never retu
   expect(JSON.stringify(JSON.parse(readFileSync(join(state, 'gateway.json'), 'utf8')))).not.toContain('dsh-widgets-private-proxy-key')
 })
 
+it('runs a ChatGPT sign-in through the codex helper actions beside a pending Claude sign-in, each with its own state', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-subscriptions-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch())
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  const native = { cookie, 'x-dsh-superagent-native': session.body.nativeToken as string }
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, { cookie })).toMatchObject({ status: 403 })
+  // The proxy names no expiry for a ChatGPT sign-in; the gateway gives it the proxy's five-minute wait.
+  const codex = await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)
+  expect(codex).toMatchObject({ status: 200, body: { url: 'https://codex.example/authorize' } })
+  expect(Date.parse(codex.body.expiresAt as string) - Date.now()).toBeGreaterThan(4 * 60_000)
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/claude/connect', undefined, native))
+    .toMatchObject({ status: 200, body: { url: 'https://claude.example/authorize', expiresAt: '2099-01-01T00:05:00.000Z' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native))
+    .toMatchObject({ status: 200, body: { url: 'https://codex.example/authorize' } })
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'a'.repeat(24), code: 'one-time-code' }, native))
+    .toMatchObject({ status: 409, body: { error: 'ChatGPT login state is not pending for this person' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'b'.repeat(32), code: 'one-time-code' }, native))
+    .toMatchObject({ status: 202, body: { accepted: true } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'connected' } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'idle' } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/claude/session', undefined, native))
+    .toMatchObject({ status: 200, body: { cancelled: true } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/codex/accounts/codex-carol%40example.com-plus.json', undefined, native))
+    .toMatchObject({ status: 200, body: { removed: true } })
+  expect(await gateway.call('DELETE', '/gateway/api/model-proxy/codex/accounts/%E0', undefined, native))
+    .toMatchObject({ status: 400, body: { error: 'The OpenAI account id has a malformed escape' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/gemini/connect', undefined, native)).toMatchObject({ status: 404 })
+
+  const actions = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(request => request.operation === 'model-proxy')
+    .map(({ action, state: oauthState, code, account }) => ({ action, ...oauthState === undefined ? {} : { state: oauthState },
+      ...code === undefined ? {} : { code }, ...account === undefined ? {} : { account } }))
+  // A pending sign-in is answered again without a new proxy session; the callback reaches the proxy only with its own state.
+  expect(actions).toEqual([
+    { action: 'ensure' }, { action: 'codex-start' },
+    { action: 'ensure' }, { action: 'claude-start' },
+    { action: 'codex-callback', state: 'b'.repeat(32), code: 'one-time-code' },
+    { action: 'codex-status', state: 'b'.repeat(32) },
+    { action: 'claude-cancel', state: 'a'.repeat(24) },
+    { action: 'codex-remove', account: 'codex-carol@example.com-plus.json' },
+  ])
+})
+
+it('expires a pending ChatGPT sign-in for its callback and its status alike', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['Date'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-subscription-expiry-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const helper = onboardingHelper(state, 'http://127.0.0.1:10')
+  onboardingRegistry(state, helper, 'http://127.0.0.1:9')
+  const gateway = await serveGateway(state, gatewayFetch())
+  await gateway.call('POST', '/gateway/api/device')
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const cookie = session.setCookie!.split(';', 1)[0]!
+  await gateway.call('POST', '/gateway/api/person', undefined, { cookie })
+  const native = { cookie, 'x-dsh-superagent-native': session.body.nativeToken as string }
+
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)).toMatchObject({ status: 200 })
+  vi.setSystemTime(Date.now() + 6 * 60_000)
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/callback', { state: 'b'.repeat(32), code: 'late-code' }, native))
+    .toMatchObject({ status: 410, body: { error: 'ChatGPT login expired' } })
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'idle' } })
+  expect(await gateway.call('POST', '/gateway/api/model-proxy/codex/connect', undefined, native)).toMatchObject({ status: 200 })
+  vi.setSystemTime(Date.now() + 6 * 60_000)
+  expect(await gateway.call('GET', '/gateway/api/model-proxy/codex/status', undefined, native))
+    .toMatchObject({ status: 200, body: { state: 'error', error: 'ChatGPT login expired' } })
+  const actions = readFileSync(join(state, 'onboard-requests'), 'utf8').trim().split('\n')
+    .map(line => (JSON.parse(line) as { action?: string }).action)
+  expect(actions).not.toContain('codex-callback')
+  expect(actions).not.toContain('codex-status')
+})
+
 it('adds connected proxy upstreams to a person\'s deployments on its own timer without a Desktop client', async () => {
   const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-proxy-sync-'))
   cleanup.push(() => rmSync(state, { recursive: true, force: true }))
@@ -602,7 +700,12 @@ it('keys a deployment\'s metered Ticket with its budget through the root helper 
   expect(meterRequests().slice(6).map(({ action, ticket }) => ({ action, ticket }))).toEqual([
     { action: 'ticket-key-revoke', ticket: metered }, { action: 'ticket-usage', ticket: metered }])
   expect(answers[3]).toEqual({ ticket: metered, answer: { usage: { ticket: metered, state: 'revoked', inputTokens: 1234, outputTokens: 56,
-    requests: 3, limit, asOf: '2026-12-11T05:07:09Z' } } })
+    requests: 3, models: [
+      { model: 'claude-opus-5-5', inputTokens: 1200, outputTokens: 50, requests: 2, firstCallAt: '2026-12-11T04:01:02Z',
+        lastCallAt: '2026-12-11T04:30:00Z' },
+      { model: 'dsv41f', inputTokens: 34, outputTokens: 6, requests: 1, firstCallAt: '2026-12-11T05:00:00Z',
+        lastCallAt: '2026-12-11T05:00:00Z' },
+    ], limit, asOf: '2026-12-11T05:07:09Z' } } })
   expect(providers).not.toHaveProperty(`dsh-ticket-${metered}`)
   expect(credentials).toEqual({})
   expect(JSON.stringify(answers)).not.toContain('private-meter-key')
@@ -879,7 +982,10 @@ it('routes the person\'s clusters to the helper and never answers with the minte
   expect(await gateway.call('POST', base, { ...form, script: 'id' }, { cookie })).toMatchObject({ status: 400 })
   expect(await gateway.call('POST', base, { ...form, name: '../etc' }, { cookie })).toMatchObject({ status: 400 })
   const listed = await gateway.call('GET', base, undefined, { cookie })
-  expect(listed).toMatchObject({ status: 200, body: { clusters: [{ name: 'a', state: 'connected' }] } })
+  // The list carries each tunnel unit's reading and, for a changed host key, the fingerprint ssh was shown.
+  expect(listed).toMatchObject({ status: 200, body: { clusters: [{ name: 'a', state: 'connected' }, { name: 'b',
+    state: 'host-key-changed', tunnel: { systemd: 'activating (auto-restart)', restarts: 170, lastError: 'Host key verification failed.' },
+    hostKeyFingerprint: `SHA256:${'K'.repeat(43)}` }] } })
   const status = await gateway.call('GET', `${base}/mi355x-a/status`, undefined, { cookie })
   const renewed = await gateway.call('POST', `${base}/mi355x-a/renew`, undefined, { cookie })
   const removed = await gateway.call('DELETE', `${base}/mi355x-a`, undefined, { cookie })

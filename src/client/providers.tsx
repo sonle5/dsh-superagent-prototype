@@ -1,6 +1,6 @@
 /** Deployment-scoped provider, credential, and model management backed by DSH's native settings APIs. */
 import { useEffect, useState, type FormEvent } from 'react'
-import type { ApiResponse } from '../app/api.ts'
+import { accountProviderId, type ApiResponse } from '../app/api.ts'
 import { usePoll } from './api.ts'
 import { Button, Icon, Input, Modal, Tag } from './controls.tsx'
 import { usePanel } from './provider.tsx'
@@ -62,6 +62,7 @@ const providerDraft = (provider?: Provider): ProviderDraft => provider ? {
 }
 
 type AnthropicAccount = ApiResponse<'GET gateway/model-proxy'>['anthropicAccounts'][number]
+type OpenAIAccount = ApiResponse<'GET gateway/model-proxy'>['openaiAccounts'][number]
 const accountTone = (state: AnthropicAccount['state']) => state === 'connected' ? 'success' : state === 'auth-expired' ? 'danger' : 'quiet'
 
 /**
@@ -86,8 +87,35 @@ export function AnthropicAccounts({ accounts, onRemoved, holds = [], behind = []
       {account.prefixError && <Tag tone="danger" title={account.prefixError}>{t('accessAnthropicNoPrefix')}</Tag>}
       <ConfirmButton icon="trash" label={t('accessAnthropicRemove')} title={t('accessAnthropicRemoveTitle')}
         message={t('accessAnthropicRemoveMessage', { account: account.name })} onConfirm={async () => {
-          await call('DELETE gateway/model-proxy/claude/accounts/:id', { id: account.id })
+          await call('DELETE gateway/model-proxy/:provider/accounts/:id', { provider: 'claude', id: account.id })
           notify(t('accessAnthropicRemoved', { account: account.name }))
+          await onRemoved()
+        }} />
+    </li>)}
+  </ul>
+}
+
+/**
+ * OpenAI subscription accounts in the model proxy, each with its ChatGPT plan and removable after confirmation. Each
+ * shows its credential state and whether its own `codex-<prefix>` route can be used. An account that unprefixed model
+ * ids still reach is marked: those ids are also the OpenAI API key's.
+ */
+export function OpenAIAccounts({ accounts, onRemoved, holds = [] }: { accounts: OpenAIAccount[]
+  onRemoved: () => Promise<unknown>; holds?: Hold[] }) {
+  const { t, call, notify } = usePanel()
+  if (accounts.length === 0) return null
+  return <ul className="dt-access-accounts" aria-label={t('accessOpenAIAccounts')}>
+    {accounts.map(account => <li key={account.id}>
+      <span>{account.name}</span>
+      {account.plan && <Tag tone="quiet">{account.plan}</Tag>}
+      <Tag tone={accountTone(account.state)}>{account.state}</Tag>
+      <UsabilityTag hold={heldBy(holds, [accountProviderId('codex', account.prefix)])} />
+      {account.sharedPool && <Tag tone="warning">{t('accessOpenAIUnprefixed')}</Tag>}
+      {account.prefixError && <Tag tone="danger" title={account.prefixError}>{t('accessOpenAINoPrefix')}</Tag>}
+      <ConfirmButton icon="trash" label={t('accessOpenAIRemove')} title={t('accessOpenAIRemoveTitle')}
+        message={t('accessOpenAIRemoveMessage', { account: account.name })} onConfirm={async () => {
+          await call('DELETE gateway/model-proxy/:provider/accounts/:id', { provider: 'codex', id: account.id })
+          notify(t('accessOpenAIRemoved', { account: account.name }))
           await onRemoved()
         }} />
     </li>)}

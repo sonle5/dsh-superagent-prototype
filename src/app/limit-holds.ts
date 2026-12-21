@@ -140,8 +140,8 @@ export interface LimitHoldsHost {
   /** When the deployment's main Session is busy with work of its own, so no spare turn of it is free to probe in. */
   mainBusy(): boolean
   /**
-   * Probes `route` with one spare turn of `sessionId`, which runs on it: the promise resolves once that turn ended without a
-   * failure and rejects with the failure it ended on. An error of starting the probe is no result of the route. A Session the
+   * Probes `route` with one spare turn of `sessionId`, which runs on it: the promise resolves once that turn completed and
+   * rejects with the failure it ended on. An error of starting the probe is no result of the route. A Session the
    * deployment has not yet, such as a spare probe Session, is created on the way.
    */
   probe(sessionId: string, route: RouteIdentity, text: string): Promise<void>
@@ -340,7 +340,9 @@ export class LimitHolds {
   /** The error a hold keeps: one line, at most 300 characters, with anything that looks like a secret taken out. */
   private shown(error: unknown): string {
     const name = error instanceof Error && error.name !== 'Error' ? `${error.name}: ` : ''
-    return `${name}${error instanceof Error ? error.message : String(error)}`.replace(/\s+/g, ' ').trim().slice(0, 300)
+    // The failure a turn's end carries is a plain object with its own message, not an Error.
+    const message = error instanceof Error ? error.message : record(error) && typeof error.message === 'string' ? error.message : String(error)
+    return `${name}${message}`.replace(/\s+/g, ' ').trim().slice(0, 300)
   }
   /**
    * Schedules the next probe of a held route on its backoff, and one more at a stated reset beyond it. Each wait is one
@@ -395,12 +397,13 @@ export class LimitHolds {
     })
   }
   /**
-   * Records how the probe turn ends: a turn that ended without a failure proves its route works and ends the hold; one that
-   * failed holds the route again with its failure.
+   * Records how the probe turn in Session `sessionId` ended: a turn that completed proves its route works and ends the hold;
+   * one that failed holds the route again with its failure. A turn of another Session settles nothing, such as one of the
+   * main Session that an earlier probe was still waiting in while this one runs in a spare Session.
    */
-  probeEnded(failure?: unknown): void {
+  probeEnded(sessionId: string, failure?: unknown): void {
     const turn = this.turn
-    if (!turn) return
+    if (!turn || turn.sessionId !== sessionId) return
     this.replace()
     const current = this.list().find(item => item.key === turn.key)
     if (!current) return

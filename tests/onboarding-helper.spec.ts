@@ -1,8 +1,10 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { z } from 'zod'
+import { SubscriptionAccount } from '../src/app/fleet.ts'
 
 const script = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
 
@@ -387,6 +389,42 @@ it('plans a protected model proxy on a dedicated Linux identity', async () => {
   expect(plan.unitContent).toContain(`ReadWritePaths=${baseDir}/model-proxies/alice`)
 })
 
+it('creates a model proxy that forces model prefixes and keeps an existing proxy\'s setting', () => {
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    'import yaml',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'helper = module["ensure_model_proxy"].__globals__',
+    // The steps that need root: the proxy user, ownership, backups, systemd and the unit file.
+    'helper["create_model_proxy_user"] = lambda *_args: None',
+    'helper["chown_proxy_tree"] = lambda *_args: None',
+    'helper["backup_proxy_state"] = lambda *_args: None',
+    'helper["run_checked"] = lambda _command: None',
+    'helper["subprocess"] = types.SimpleNamespace(DEVNULL=None, run=lambda *_args, **_kwargs: types.SimpleNamespace(stdout=b""))',
+    'helper["management_request"] = lambda *_args, **_kwargs: []',
+    'write = helper["write"]',
+    'helper["write"] = lambda path, content, **_options: None if str(path).startswith("/etc/") else write(path, content)',
+    'with tempfile.TemporaryDirectory() as base:',
+    '    request = {"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", "checkout": "/opt/dsh-superagent",',
+    '               "baseDir": base, "modelProxy": {"binary": sys.executable, "portRange": {"start": 8317, "end": 9316}}}',
+    '    state = Path(base) / "model-proxies" / "alice"',
+    '    module["ensure_model_proxy"](request, False)',
+    '    created = yaml.safe_load((state / "config.yaml").read_text())',
+    '    forces = [module["model_proxy_forces_prefix"](state)]',
+    '    (state / "config.yaml").write_text(yaml.safe_dump({"port": created["port"], "routing": {"force-model-prefix": False}}))',
+    '    module["ensure_model_proxy"](request, False)',
+    '    forces.append(module["model_proxy_forces_prefix"](state))',
+    '    kept = yaml.safe_load((state / "config.yaml").read_text())',
+    '    print(json.dumps({"created": created, "kept": kept, "forces": forces}))',
+  ].join('\n')], { encoding: 'utf8' }))
+  expect(result).toMatchObject({
+    created: { 'force-model-prefix': true, host: '127.0.0.1' },
+    kept: { routing: { 'force-model-prefix': false }, host: '127.0.0.1' },
+    forces: [true, false],
+  })
+})
+
 it('derives a short model-proxy user for long GitHub logins', async () => {
   const result = await run({
     operation: 'model-proxy', action: 'ensure', login: 'A'.repeat(39),
@@ -417,29 +455,60 @@ it('rejects unbounded model-proxy configuration', async () => {
   expect(invalid).toMatchObject({ code: 1, stderr: expect.stringContaining('absolute path') })
 })
 
-it('defaults Claude login expiry when the proxy omits it', () => {
+it('starts each subscription sign-in through its own proxy OAuth provider and defaults its expiry when the proxy omits it', () => {
   const result = JSON.parse(execFileSync('python3', ['-c', [
     'import json, runpy',
     `module = runpy.run_path(${JSON.stringify(script)})`,
-    'overrides = module["claude_start"].__globals__',
+    'overrides = module["subscription_start"].__globals__',
     'overrides["config"] = lambda _request: ('
       + '"gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
     'overrides["model_proxy_plan"] = lambda _login, _base: ("model-user", "/tmp", None, {})',
-    'overrides["management_request"] = lambda _state, _method, _suffix: {'
-      + '"status": "ok", "url": "https://claude.example/authorize", "state": "state-token", "expires_at": None}',
-    'value = module["claude_start"]({'
-      + '"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", '
-      + '"checkout": "/opt/dsh-superagent", "baseDir": "/tmp"'
-      + '}, False)',
-    'print(json.dumps(value))',
-  ].join('\n')], { encoding: 'utf8' }))
+    'calls = []',
+    'def management_request(_state, method, suffix):',
+    '    calls.append([method, suffix])',
+    '    return {"status": "ok", "url": "https://login.example/authorize", "state": "state-token", "expires_at": None}',
+    'overrides["management_request"] = management_request',
+    'request = {"login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway", '
+      + '"checkout": "/opt/dsh-superagent", "baseDir": "/tmp"}',
+    'handlers = {"claude": module["subscription_start"], "codex": module["subscription_start"]}',
+    'print(json.dumps({"logins": {provider: start(request, False, provider) for provider, start in handlers.items()}, '
+      + '"calls": calls}))',
+  ].join('\n')], { encoding: 'utf8' })) as { logins: Record<string, { url: string; state: string; expiresAt: string }>
+    calls: string[][] }
 
-  expect(result).toMatchObject({
-    url: 'https://claude.example/authorize',
-    state: 'state-token',
+  expect(result.calls).toEqual([['GET', '/oauth/auth-url?provider=claude'], ['GET', '/oauth/auth-url?provider=codex']])
+  for (const login of Object.values(result.logins)) {
+    expect(login).toMatchObject({ url: 'https://login.example/authorize', state: 'state-token' })
+    expect(login.expiresAt).toMatch(/Z$/)
+    expect(new Date(login.expiresAt).getTime()).toBeGreaterThan(Date.now())
+  }
+})
+
+it('hands a ChatGPT sign-in callback to the proxy as the codex provider, and refuses one without a code or error', async () => {
+  const request = {
+    operation: 'model-proxy', login: 'alice', state: 'a'.repeat(32), gatewayUser: 'gateway', gatewayGroup: 'gateway',
+    checkout: '/opt/dsh-superagent', baseDir: '/var/lib/dsh-superagent',
+    modelProxy: { binary: '/opt/cliproxyapi/cli-proxy-api', portRange: { start: 8317, end: 9316 } },
+  }
+  expect(await run({ ...request, action: 'codex-callback', code: 'one-time-code' })).toMatchObject({
+    code: 0, stdout: expect.stringContaining('"accepted": true'),
   })
-  expect(result.expiresAt).toMatch(/Z$/)
-  expect(new Date(result.expiresAt).getTime()).toBeGreaterThan(Date.now())
+  expect(await run({ ...request, action: 'codex-callback' })).toMatchObject({
+    code: 1, stderr: expect.stringContaining('OAuth callback needs code or error'),
+  })
+  const callback = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'overrides = module["subscription_callback"].__globals__',
+    'overrides["config"] = lambda _request: ("gateway", "gateway", "/opt/dsh-superagent", "/tmp")',
+    'overrides["model_proxy_plan"] = lambda _login, _base: ("model-user", "/tmp", None, {})',
+    'calls = []',
+    'overrides["management_request"] = lambda _state, method, suffix, body=None: calls.append([method, suffix, body])',
+    `module["subscription_callback"]({"login": "alice", "state": ${JSON.stringify('a'.repeat(32))}, "code": "one-time-code"}, `
+      + 'False, "codex")',
+    'print(json.dumps(calls))',
+  ].join('\n')], { encoding: 'utf8' }))
+  expect(callback).toEqual([['POST', '/oauth/callback', { provider: 'codex', state: 'a'.repeat(32), code: 'one-time-code' }]])
 })
 
 it('reports expired Claude authorization as auth-expired', () => {
@@ -495,6 +564,7 @@ it('reports expired Claude authorization as auth-expired', () => {
     expect.objectContaining({ id: 'one-nexus', state: 'missing' }),
     expect.objectContaining({ id: 'openai', state: 'missing' }),
     expect.objectContaining({ id: 'claude', label: 'Anthropic', state: 'auth-expired', expiresAt: '2026-01-01T00:00:00Z' }),
+    { id: 'codex', label: 'ChatGPT', state: 'missing' },
   ])
   expect(result.anthropicAccounts).toEqual([
     { id: 'claude.json', name: 'claude', state: 'auth-expired', sharedPool: true, prefix: '',
@@ -558,21 +628,127 @@ it('gives each unprefixed Anthropic account its own stable model prefix while th
   ])
 })
 
-it('removes only an existing Anthropic credential through the proxy management API', () => {
+it('lists each OpenAI account with its plan, own prefix and the chat models the proxy serves it, apart from the Anthropic pool', () => {
+  const result = JSON.parse(execFileSync('python3', ['-c', [
+    'import json, runpy, tempfile, urllib.parse',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})`,
+    'overrides = module["model_proxy_status"].__globals__',
+    'overrides["config"] = lambda _request: ('
+      + '"gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
+    'overrides["model_proxy_config"] = lambda _request: ("/opt/cliproxyapi/cli-proxy-api", 8317, 8416)',
+    'def model_proxy_plan(_login, _base):',
+    '    return ("model-user", Path(_base) / "model-proxies" / "alice", None, {"unit": "unit.service"})',
+    'overrides["model_proxy_plan"] = model_proxy_plan',
+    'overrides["allocate_model_proxy_port"] = lambda _login, _state, _start, _end: 8317',
+    'overrides["systemctl_state"] = lambda _unit: "active"',
+    'patches = []',
+    // The proxy's model definitions are the Pro plan's.
+    'definitions = [',
+    '    {"id": "gpt-6.1-sol", "context_length": 272000, "max_completion_tokens": 128000,',
+    '     "thinking": {"levels": ["low", "max"]}, "supportedInputModalities": ["text", "image"]},',
+    '    {"id": "gpt-5.6-sol", "context_length": 921000, "max_completion_tokens": 128000, "supportedInputModalities": ["text"]},',
+    '    {"id": "codex-auto-review", "context_length": 272000, "max_completion_tokens": 128000},',
+    '    {"id": "gpt-image-2"},',
+    ']',
+    'served = {',
+    '    "codex-1a2b3c4d-bob@example.com-plus.json": [{"id": "gpt-6.1-sol"},',
+    '        {"id": "bob/gpt-6.1-sol", "display_name": "GPT 6.1 Sol"}, {"id": "bob/gpt-5.6-sol", "display_name": "GPT 5.6 Sol"},',
+    '        {"id": "bob/codex-auto-review"}, {"id": "bob/gpt-image-2"}, {"id": "bob/gpt-7-unsized"}],',
+    '    "codex-5e6f7a8b-carol@example.com-free.json": [{"id": "carol/gpt-5.6-sol", "display_name": "GPT 5.6 Sol"}],',
+    '    "codex-7a8b9c0d-erin@example.com-pro.json": [{"id": "erin/gpt-5.6-sol"}],',
+    '}',
+    'def management_request(_state, method, suffix, body=None):',
+    '    if suffix == "/config/access/api-keys": return []',
+    '    if suffix == "/config/api-keys/openai-compatibility": return []',
+    '    if method == "PATCH" and suffix == "/credentials/fields":',
+    '        patches.append(body)',
+    '        return {"status": "ok"}',
+    '    if suffix == "/routing/model-definitions/codex": return {"channel": "codex", "models": definitions}',
+    '    if suffix.startswith("/credentials/models?"):',
+    '        return {"models": served[urllib.parse.parse_qs(suffix.split("?", 1)[1])["name"][0]]}',
+    '    raise AssertionError(suffix)',
+    'overrides["management_request"] = management_request',
+    'with tempfile.TemporaryDirectory() as base:',
+    '    state = Path(base) / "model-proxies" / "alice"',
+    '    auth = state / "auth"',
+    '    auth.mkdir(parents=True)',
+    '    (state / "config.yaml").write_text("routing:\\n  force-model-prefix: true\\n")',
+    '    (auth / "claude-bob@example.com.json").write_text(json.dumps({',
+    '        "type": "claude", "email": "bob@example.com", "prefix": "bob", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z"}))',
+    '    (auth / "codex-1a2b3c4d-bob@example.com-plus.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "bob@example.com", "plan_type": "plus", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z", "last_refresh": "2098-12-31T00:00:00Z"}))',
+    '    (auth / "codex-5e6f7a8b-carol@example.com-free.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "carol@example.com", "plan_type": "free", "access_token": "opaque",',
+    '        "expired": "2026-01-01T00:00:00Z"}))',
+    '    (auth / "codex-7a8b9c0d-erin@example.com-pro.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "erin@example.com", "prefix": "erin", "plan_type": "pro", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z"}))',
+    '    (auth / "codex-9c0d1e2f-dave@example.com-pro.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "dave@example.com", "prefix": "dave", "disabled": True, "access_token": "opaque"}))',
+    '    value = module["model_proxy_status"]({',
+    '        "login": "alice", "gatewayUser": "gateway", "gatewayGroup": "gateway",',
+    '        "checkout": "/opt/dsh-superagent", "baseDir": base, "deploymentIds": []',
+    '    }, False)',
+    '    print(json.dumps({"value": value, "patches": patches}))',
+  ].join('\n')], { encoding: 'utf8' })) as {
+    value: { providers: { id: string }[]; anthropicAccounts: unknown[]; openaiAccounts: unknown[]
+      authFiles: { name: string; provider: string }[] }
+    patches: { name: string; prefix: string }[]
+  }
+
+  // An OpenAI account may reuse an Anthropic account's prefix: the two serve no model id in common.
+  expect(result.patches).toEqual([{ name: 'codex-1a2b3c4d-bob@example.com-plus.json', prefix: 'bob' },
+    { name: 'codex-5e6f7a8b-carol@example.com-free.json', prefix: 'carol' }])
+  // Each account lists only its own prefixed models, sized by the proxy's definitions whatever its plan, without the
+  // review and image models or a model the definitions do not size.
+  expect(result.value.openaiAccounts).toEqual([
+    { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false,
+      prefix: 'bob', plan: 'plus', models: [
+        { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', contextWindow: 272000, maxTokens: 128000, input: ['text', 'image'],
+          efforts: ['low', 'max'] },
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
+    { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'auth-expired', sharedPool: false,
+      prefix: 'carol', plan: 'free', models: [
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
+    { id: 'codex-7a8b9c0d-erin@example.com-pro.json', name: 'erin@example.com', state: 'connected', sharedPool: false,
+      prefix: 'erin', plan: 'pro', models: [
+        { id: 'gpt-5.6-sol', name: 'gpt-5.6-sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
+  ])
+  // The gateway and the Desktop read accounts with this schema, which keeps every field the helper reports.
+  expect(z.array(SubscriptionAccount).parse(result.value.openaiAccounts)).toEqual(result.value.openaiAccounts)
+  expect(result.value.anthropicAccounts).toEqual([
+    { id: 'claude-bob@example.com.json', name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob' },
+  ])
+  // The ChatGPT card is the best of its accounts, every one counted: OpenAI accounts form no pool.
+  expect(result.value.providers.find(item => item.id === 'codex')).toEqual({ id: 'codex', label: 'ChatGPT', state: 'connected',
+    expiresAt: '2026-01-01T00:00:00Z', lastRefreshAt: '2098-12-31T00:00:00Z' })
+  expect(result.value.providers.find(item => item.id === 'claude')).toEqual({ id: 'claude', label: 'Anthropic', state: 'missing' })
+  expect(result.value.authFiles.map(({ name, provider }) => [provider, name])).toEqual([
+    ['claude', 'claude-bob@example.com.json'], ['codex', 'codex-1a2b3c4d-bob@example.com-plus.json'],
+    ['codex', 'codex-5e6f7a8b-carol@example.com-free.json'], ['codex', 'codex-7a8b9c0d-erin@example.com-pro.json']])
+})
+
+it('removes only an existing credential of the named subscription provider through the proxy management API', () => {
   const result = JSON.parse(execFileSync('python3', ['-c', [
     'import json, runpy, tempfile',
     'from pathlib import Path',
     `module = runpy.run_path(${JSON.stringify(script)})`,
-    'overrides = module["claude_remove"].__globals__',
+    'overrides = module["subscription_remove"].__globals__',
     'overrides["config"] = lambda _request: ("gateway", "gateway", "/opt/dsh-superagent", _request["baseDir"])',
     'def model_proxy_plan(_login, _base):',
     '    return ("model-user", Path(_base) / "model-proxies" / "alice", None, {})',
     'overrides["model_proxy_plan"] = model_proxy_plan',
     'calls = []',
     'overrides["management_request"] = lambda _state, method, suffix, _body=None: calls.append([method, suffix])',
-    'def attempt(account):',
+    'def attempt(account, provider="claude"):',
     '    try:',
-    '        return module["claude_remove"]({"login": "alice", "account": account, "baseDir": base}, False)',
+    '        return module["subscription_remove"]({"login": "alice", "account": account, "baseDir": base}, False, provider)',
     '    except module["OnboardingError"] as error:',
     '        return str(error)',
     'with tempfile.TemporaryDirectory() as base:',
@@ -585,6 +761,9 @@ it('removes only an existing Anthropic credential through the proxy management A
     '        "missing": attempt("absent.json"),',
     '        "other": attempt("codex.json"),',
     '        "traversal": attempt("../alice.json"),',
+    '        "openaiRemoved": attempt("codex.json", "codex"),',
+    '        "openaiOther": attempt("claude-bob@example.com.json", "codex"),',
+    '        "openaiMissing": attempt("absent.json", "codex"),',
     '        "calls": calls,',
     '    }))',
   ].join('\n')], { encoding: 'utf8' })) as Record<string, unknown>
@@ -594,7 +773,10 @@ it('removes only an existing Anthropic credential through the proxy management A
     missing: 'Anthropic account is not signed in to the model proxy',
     other: 'credential is not an Anthropic account',
     traversal: expect.stringContaining('Anthropic account'),
-    calls: [['DELETE', '/credentials?name=claude-bob%40example.com.json']],
+    openaiRemoved: { removed: true },
+    openaiOther: 'credential is not an OpenAI account',
+    openaiMissing: 'OpenAI account is not signed in to the model proxy',
+    calls: [['DELETE', '/credentials?name=claude-bob%40example.com.json'], ['DELETE', '/credentials?name=codex.json']],
   })
 })
 
@@ -1059,6 +1241,211 @@ it('drops a status probe whose cluster was removed or reconnected while it ran',
     // A renew that ran meanwhile keeps its token and times; the probe's older token does not replace them.
     renewed: ['connected', '2026-12-07T12:00:00Z', '2026-12-06T12:00:00Z', '2026-12-07T12:00:00Z', 'renewed-agent-token', 2],
   })
+})
+
+/** What the list reads of the tunnel unit at one moment: `systemctl show`, the unit's journal, and its port's listener.
+ * `recorded` is the state the last check wrote, connected unless given; `keyWrittenAt` is when connect last wrote the
+ * tunnel's known_hosts, in microseconds since the epoch, long before the lines unless given. */
+interface TunnelAnswer {
+  show: Record<string, string | number>; journal: Record<string, unknown>[]; listening: boolean; recorded?: string
+  keyWrittenAt?: number
+}
+/** Microseconds since the epoch, as journald stamps a line. */
+const micros = (time: string) => Date.parse(time) * 1000
+/** A line the tunnel's ssh wrote, as journald's JSON gives it: journald keeps each line without its trailing whitespace,
+ * so ssh's carriage return is gone and MESSAGE is text. */
+const sshLine = (pid: number, text: string, at = micros('2026-12-18T07:01:35Z')) =>
+  ({ __REALTIME_TIMESTAMP: String(at), _PID: String(pid), MESSAGE: text })
+const tunnelUnit = 'dsh-superagent-person-alice-cluster-a.service'
+const tunnelCommands = {
+  show: ['systemctl', 'show', tunnelUnit, '--property=ActiveState,SubState,NRestarts'],
+  journal: ['journalctl', `_SYSTEMD_UNIT=${tunnelUnit}`, '-n', '40', '-o', 'json', '--output-fields=MESSAGE,_PID', '-q', '--no-pager'],
+}
+
+/** Lists the person's cluster `a` once per answer; a call toward the cluster fails the run. Each result is the listed
+ * entry, the commands run, and whether cluster.json is as it was. */
+function listTunnel(answers: TunnelAnswer[]) {
+  const output = execFileSync('python3', ['-c', [
+    'import json, os, runpy, sys, tempfile, types',
+    'from pathlib import Path',
+    `module = runpy.run_path(${JSON.stringify(script)})['cluster_status'].__globals__`,
+    'base = Path(tempfile.mkdtemp())',
+    "directory = base / 'clusters' / 'alice' / 'a'",
+    "(directory / 'tunnel').mkdir(parents=True)",
+    "(directory / 'tunnel' / 'known_hosts').write_text('192.0.2.10 ssh-ed25519 AAAAconfirmed\\n')",
+    "settings = {'name': 'a', 'namespace': 'supercompiler', 'port': 8400, 'caData': 'Q0E=', 'tlsServerName': '10.0.0.10',",
+    "            'expiresAt': '2026-12-18T12:00:00Z'}",
+    'def contact(*args, **kwargs):',
+    "    raise AssertionError('the list contacted the cluster')",
+    "module['cluster_call'] = module['wait_for_port'] = module['discover_cluster_ca'] = contact",
+    `answers = json.loads(${JSON.stringify(JSON.stringify(answers))})`,
+    "request = {'operation': 'cluster', 'action': 'status', 'login': 'alice', 'gatewayUser': 'gateway',",
+    "           'gatewayGroup': 'gateway', 'checkout': '/opt/dsh-superagent', 'baseDir': str(base)}",
+    'results = []',
+    'for answer in answers:',
+    "    recorded = json.dumps({**settings, 'state': answer.get('recorded', 'connected')})",
+    "    (directory / 'cluster.json').write_text(recorded)",
+    "    written = answer.get('keyWrittenAt', 0) * 1000",
+    "    os.utime(directory / 'tunnel' / 'known_hosts', ns=(written, written))",
+    '    commands = []',
+    '    def run(command, **kwargs):',
+    '        commands.append(command)',
+    "        show = ''.join(f'{key}={value}\\n' for key, value in answer['show'].items())",
+    "        journal = ''.join(json.dumps(row) + '\\n' for row in answer['journal'])",
+    "        return types.SimpleNamespace(stdout=show if command[0] == 'systemctl' else journal, returncode=0)",
+    "    module['subprocess'] = types.SimpleNamespace(run=run)",
+    "    module['port_is_listening'] = lambda port: port == 8400 and answer['listening']",
+    "    listed = module['cluster_status'](request, False)['clusters']",
+    "    results.append({'listed': listed, 'commands': commands,",
+    "                    'unchanged': (directory / 'cluster.json').read_text() == recorded})",
+    'sys.stdout.write(json.dumps(results))',
+  ].join('\n')], { encoding: 'utf8' })
+  return JSON.parse(output) as { listed: Record<string, unknown>[]; commands: string[][]; unchanged: boolean }[]
+}
+
+it('lists a tunnel unit that keeps failing as tunnel-down, with its restarts and last error, without contacting the cluster', () => {
+  const failed = [sshLine(4101, 'Timeout, server 192.0.2.10 not responding.'),
+    sshLine(4102, 'ssh: connect to host 192.0.2.10 port 22: Connection timed out'),
+    sshLine(4103, 'ssh: connect to host 192.0.2.10 port 22: No route to host')]
+  const [restarting, connecting, up] = listTunnel([
+    { show: { ActiveState: 'activating', SubState: 'auto-restart', NRestarts: 12 }, journal: failed, listening: false },
+    // systemd reports the unit active while its next ssh is still connecting: no listener yet, so still down.
+    { show: { ActiveState: 'active', SubState: 'running', NRestarts: 13 }, journal: failed, listening: false },
+    { show: { ActiveState: 'active', SubState: 'running', NRestarts: 13 }, journal: failed, listening: true },
+  ])
+  const entry = { name: 'a', context: 'a', namespace: 'supercompiler', chips: [], expiresAt: '2026-12-18T12:00:00Z' }
+  expect(restarting!.listed).toEqual([{ ...entry, state: 'tunnel-down', tunnel: { systemd: 'activating (auto-restart)',
+    restarts: 12, lastError: 'ssh: connect to host 192.0.2.10 port 22: No route to host' } }])
+  expect(connecting!.listed).toEqual([{ ...entry, state: 'tunnel-down', tunnel: { systemd: 'active (running)',
+    restarts: 13, lastError: 'ssh: connect to host 192.0.2.10 port 22: No route to host' } }])
+  // Up again: the state the last check recorded stands, and the journal is not read.
+  expect(up!.listed).toEqual([{ ...entry, state: 'connected', tunnel: { systemd: 'active (running)', restarts: 13, lastError: null } }])
+  expect(restarting!.commands).toEqual([tunnelCommands.show, tunnelCommands.journal])
+  expect(up!.commands).toEqual([tunnelCommands.show])
+  // The list records nothing.
+  expect([restarting, connecting, up].every(result => result!.unchanged)).toBe(true)
+})
+
+/** OpenSSH 9.6's warning when the far end presents a host key other than the confirmed one, as one run of the tunnel's
+ * ssh writes it: ric1-rd's on 2026-12-18, for the person alice's cluster `a`. */
+const hostKeyWarning = (pid: number, fingerprint: string, at?: number) => [
+  '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @',
+  '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', 'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!',
+  'Someone could be eavesdropping on you right now (man-in-the-middle attack)!',
+  'It is also possible that a host key has just been changed.',
+  'The fingerprint for the ED25519 key sent by the remote host is', `${fingerprint}.`,
+  'Please contact your system administrator.',
+  'Add correct host key in /var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts to get rid of this message.',
+  'Offending ED25519 key in /var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts:1', '  remove with:',
+  "  ssh-keygen -f '/var/lib/dsh-superagent/clusters/alice/a/tunnel/known_hosts' -R '192.0.2.10'",
+  'Host key for 192.0.2.10 has changed and you have requested strict checking.',
+  'Host key verification failed.'].map(text => sshLine(pid, text, at))
+
+it('lists a changed host key from ssh\'s runs since connect last wrote the confirmed key, and an unknown key as tunnel-down', () => {
+  const fingerprint = `SHA256:${'K'.repeat(43)}`
+  const warned = hostKeyWarning(4200, fingerprint, micros('2026-12-18T07:01:35Z'))
+  const restarting = { ActiveState: 'activating', SubState: 'auto-restart' }, connecting = { ActiveState: 'active', SubState: 'running' }
+  const [failed, retrying, confirmed, unknown] = listTunnel([
+    { show: { ...restarting, NRestarts: 1 }, journal: warned, listening: false, keyWrittenAt: micros('2026-12-17T09:00:00Z') },
+    // After an automatic restart the next run is still connecting and has written nothing: the key it checks against is
+    // the one the run before was refused with, so that warning stands.
+    { show: { ...connecting, NRestarts: 2 }, journal: warned, listening: false, keyWrittenAt: micros('2026-12-17T09:00:00Z') },
+    // A connect confirmed the new key at 07:20Z and restarted the unit, whose ssh has written nothing yet. The warning is
+    // older than the key, so it no longer counts, whatever the restart counter says.
+    { show: { ...connecting, NRestarts: 158 }, journal: warned, listening: false, keyWrittenAt: micros('2026-12-18T07:20:00Z') },
+    // A key that known_hosts lacks fails verification too, but nothing says it changed.
+    { show: { ...restarting, NRestarts: 4 }, journal: [...warned,
+      sshLine(4305, 'No ED25519 host key is known for 192.0.2.10 and you have requested strict checking.', micros('2026-12-18T07:01:41Z')),
+      sshLine(4305, 'Host key verification failed.', micros('2026-12-18T07:01:41Z'))], listening: false },
+  ])
+  const refused = { state: 'host-key-changed', hostKeyFingerprint: fingerprint }
+  expect(failed!.listed[0]).toMatchObject({ ...refused,
+    tunnel: { systemd: 'activating (auto-restart)', restarts: 1, lastError: 'Host key verification failed.' } })
+  expect(retrying!.listed[0]).toMatchObject({ ...refused,
+    tunnel: { systemd: 'active (running)', restarts: 2, lastError: 'Host key verification failed.' } })
+  expect(confirmed!.listed[0]).toMatchObject({ state: 'tunnel-down', tunnel: { restarts: 158, lastError: null } })
+  expect(unknown!.listed[0]).toMatchObject({ state: 'tunnel-down', tunnel: { restarts: 4, lastError: 'Host key verification failed.' } })
+  expect([confirmed, unknown].map(result => 'hostKeyFingerprint' in result!.listed[0]!)).toEqual([false, false])
+})
+
+it('reads the unit\'s journal lines as text, or from bytes for a message that is not printable', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, types',
+    `module = runpy.run_path(${JSON.stringify(script)})['unit_journal'].__globals__`,
+    // A far end's disconnect text with a bell, which ssh passes through and journald gives as bytes.
+    "rows = [{'__REALTIME_TIMESTAMP': '1797577295886000', '_PID': '4101', 'MESSAGE': '  remove with:'},",
+    "        {'__REALTIME_TIMESTAMP': '1797577301300000', '_PID': '4102',",
+    "         'MESSAGE': list('Received disconnect from 192.0.2.10 port 22:2: \\x07bye'.encode())}]",
+    "run = lambda command, **kwargs: types.SimpleNamespace(stdout=''.join(json.dumps(row) + '\\n' for row in rows), returncode=0)",
+    "module['subprocess'] = types.SimpleNamespace(run=run)",
+    "sys.stdout.write(json.dumps(module['unit_journal']('a.service')))",
+  ].join('\n')], { encoding: 'utf8' })
+  expect(JSON.parse(output)).toEqual([[1797577295886000, '4101', 'remove with:'],
+    [1797577301300000, '4102', 'Received disconnect from 192.0.2.10 port 22:2: \u0007bye']])
+})
+
+it('reads the tunnel port\'s listener from the kernel\'s table, so nothing connects to it', () => {
+  const output = execFileSync('python3', ['-c', [
+    'import json, runpy, sys, types',
+    `module = runpy.run_path(${JSON.stringify(script)})['port_is_listening'].__globals__`,
+    'table = "\\n".join([',
+    "    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',",
+    "    '   0: 0100007F:20D0 00000000:0000 0A 00000000:00000000 00:00000000 00000000   999        0 30412 1 0 100 0 0 10 0',",
+    "    '   1: 0100007F:20D1 0100007F:9C40 01 00000000:00000000 00:00000000 00000000   999        0 30413 1 0 20 4 30 10 -1',",
+    '])',
+    "module['Path'] = lambda path: types.SimpleNamespace(read_text=lambda: table if path == '/proc/net/tcp' else None)",
+    "sys.stdout.write(json.dumps([module['port_is_listening'](port) for port in (8400, 8401, 8402)]))",
+  ].join('\n')], { encoding: 'utf8' })
+  // 8400 listens; 8401 is only a connection's local end; nothing holds 8402.
+  expect(JSON.parse(output)).toEqual([true, false, false])
+})
+
+/** A row of a unit's journal as `journalctl -o json` prints it. */
+interface JournalRow { __REALTIME_TIMESTAMP: string; SYSLOG_IDENTIFIER: string; _PID: string; N_RESTARTS?: string; MESSAGE: string }
+/** ric1-rd's tunnel unit on 2026-12-18 between 07:00 and 07:18Z, in four windows; see the fixture's PROVENANCE.md. */
+const ric1rd = readFileSync(join(import.meta.dirname, 'fixtures', 'ric1-rd-tunnel-2026-12-18', 'journal.jsonl'), 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line) as JournalRow)
+
+/** What the list read of ric1-rd's tunnel at `time` (UTC), rebuilt from systemd's own rows. The unit is active (running)
+ * from a "Started" row until its run exits. Before systemd's first row, the run that was up before the window still
+ * listens. The tunnel's key was confirmed before the window, and the 07:08:49Z renew recorded tunnel-down. */
+function ric1rdAt(time: string): TunnelAnswer {
+  const at = micros(`2026-12-18T${time}Z`), when = (row: JournalRow) => Number(row.__REALTIME_TIMESTAMP)
+  const systemd = ric1rd.filter(row => row.SYSLOG_IDENTIFIER === 'systemd' && when(row) <= at)
+  const ended = ric1rd.filter(row => row.SYSLOG_IDENTIFIER === 'ssh' && when(row) <= at)
+  const running = systemd.length === 0 || systemd.at(-1)!.MESSAGE.startsWith('Started ')
+  return {
+    show: { ActiveState: running ? 'active' : 'activating', SubState: running ? 'running' : 'auto-restart',
+      NRestarts: systemd.filter(row => row.N_RESTARTS).at(-1)?.N_RESTARTS ?? 0 },
+    journal: ended.slice(-40).map(row => ({ __REALTIME_TIMESTAMP: row.__REALTIME_TIMESTAMP, _PID: row._PID, MESSAGE: row.MESSAGE })),
+    listening: systemd.length === 0,
+    recorded: at < micros('2026-12-18T07:08:49Z') ? 'connected' : 'tunnel-down',
+  }
+}
+
+it('replays ric1-rd\'s tunnel journal of 2026-12-18: tunnel-down from the drop, then host-key-changed with the presented key', () => {
+  const moments = ['07:00:20', '07:00:25', '07:01:00', '07:01:36', '07:08:49', '07:14:00', '07:15:10', '07:17:59']
+  const listed = listTunnel(moments.map(ric1rdAt)).map(result => result.listed[0] as {
+    state: string; tunnel?: { systemd: string; restarts: number; lastError: string | null }; hostKeyFingerprint?: string })
+  const fingerprint = 'SHA256:KiERivyeMJOAseyE4ftNMlnzmcetU+mpZDrVGNDtVEA'
+  const timeout = 'Timeout, server 192.0.2.10 not responding.', refused = 'Host key verification failed.'
+  expect(listed.map(({ state, tunnel, hostKeyFingerprint }) => [state, tunnel?.systemd, tunnel?.restarts, tunnel?.lastError, hostKeyFingerprint]))
+    .toEqual([
+      // The tunnel opened before the window still listens, so the recorded state stands.
+      ['connected', 'active (running)', 0, null, undefined],
+      // ServerAlive ended it at 07:00:22Z.
+      ['tunnel-down', 'activating (auto-restart)', 0, timeout, undefined],
+      // systemd shows the next run active for the 68 s it spends connecting to the rebuilt node; nothing listens.
+      ['tunnel-down', 'active (running)', 1, timeout, undefined],
+      // From the first run that reached the rebuilt node, at 07:01:35Z.
+      ['host-key-changed', 'activating (auto-restart)', 1, refused, fingerprint],
+      // At the renew, which recorded tunnel-down.
+      ['host-key-changed', 'activating (auto-restart)', 81, refused, fingerprint],
+      // While a run spends 136 s connecting through the node's reboot, the warning of the run before stands.
+      ['host-key-changed', 'active (running)', 127, refused, fingerprint],
+      ['tunnel-down', 'activating (auto-restart)', 127, 'ssh: connect to host 192.0.2.10 port 22: Connection timed out', undefined],
+      ['host-key-changed', 'activating (auto-restart)', 158, refused, fingerprint],
+    ])
 })
 
 it('defaults the TLS server name to the API host', () => {

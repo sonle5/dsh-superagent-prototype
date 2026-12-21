@@ -95,7 +95,7 @@ it('probes the held route in a spare Session of its own, never a worker\'s, and 
   // A probe sent, and a Session that took it, prove nothing: the hold is still there until the turn ends.
   expect(limits.list()).toHaveLength(1)
   probes[0]!.done.resolve()
-  limits.probeEnded()
+  limits.probeEnded(probes[0]!.sessionId)
   await settleTurn()
   expect(limits.list()).toEqual([])
   // Nothing probes a route that is no longer held.
@@ -111,17 +111,43 @@ it('keeps the turn that failed a hold, and backs off, until a later probe works'
   expect(probes).toHaveLength(1)
   const failureOfTurn = Object.assign(new Error('still cooling down'), { status: 429 })
   probes[0]!.done.reject(failureOfTurn)
-  limits.probeEnded(failureOfTurn)
+  limits.probeEnded(probes[0]!.sessionId, failureOfTurn)
   expect(limits.list()[0]).toMatchObject({ probes: 1, error: expect.stringContaining('still cooling down') })
   // The next probe waits twice as long, and its turn ends without a failure: the route works, and the hold ends.
   await settleTurn()
   expect(probes).toHaveLength(2)
   probes[1]!.done.resolve()
-  limits.probeEnded()
+  limits.probeEnded(probes[1]!.sessionId)
   expect(limits.list()).toEqual([])
   // Nothing probes a route that is no longer held.
   await settleTurns(3)
   expect(probes).toHaveLength(2)
+})
+it('keeps the message of a probe turn that failed as DSH reports it, a plain failure rather than an Error', async () => {
+  hardTimers()
+  limits.holdModel(route, failure(), new Date().toISOString())
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  // A turn's end carries its failure as facts, a message and a code, with no Error around them.
+  const failureOfTurn = { message: '429 rate_limit_error: still cooling down', code: 'UNKNOWN', status: 429 }
+  probes[0]!.done.reject(failureOfTurn)
+  limits.probeEnded(probes[0]!.sessionId, failureOfTurn)
+  expect(limits.list()[0]).toMatchObject({ probes: 1, error: '429 rate_limit_error: still cooling down' })
+})
+
+it('settles a probe only by a turn of the Session it runs in', async () => {
+  hardTimers()
+  busy = true
+  limits.holdModel(route, failure(), new Date().toISOString())
+  await settleTurn()
+  expect(probes).toHaveLength(1)
+  // The probe runs in its spare Session: a turn that ends in the main Session, such as one an earlier probe was still
+  // waiting in, says nothing of it.
+  limits.probeEnded('master')
+  expect(limits.list()).toMatchObject([{ probes: 0 }])
+  probes[0]!.done.resolve()
+  limits.probeEnded(probes[0]!.sessionId)
+  expect(limits.list()).toEqual([])
 })
 
 it('counts a probe it could not start as a failed check and checks again on the backoff, until a later probe works', async () => {
@@ -137,7 +163,7 @@ it('counts a probe it could not start as a failed check and checks again on the 
   await settleTurn()
   expect(probes).toHaveLength(2)
   probes[1]!.done.resolve()
-  limits.probeEnded()
+  limits.probeEnded(probes[1]!.sessionId)
   expect(limits.list()).toEqual([])
 })
 

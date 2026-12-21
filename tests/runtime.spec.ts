@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, onTestFinish
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry } from './helpers/host.ts'
+import { jobRegistry, subagentRuntime } from './helpers/host.ts'
+import { resumeMessage } from '../src/executor/background.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions, UNPUSHED_WORK } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -939,6 +940,33 @@ it('reads resources recorded under the pre-vocabulary names', async () => {
   expect(await runTool(sessionId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
+it('keeps a waiting worker\'s wake, with its first read, through a restart, and wakes the worker on a change after it (#224)', async () => {
+  const wake = 'sh wake.sh'
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, wake, wakeMinutes: 0 } })
+  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"reserved"}]}'
+  const { ticket, sessionId } = await acceptedTicket()
+  // The worker's turn ends with nothing running: it is reported waiting, and its wake takes its first read.
+  const agent = agents.get(sessionId)!
+  agent.status = 'idle'
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
+  await runtime.idle()
+  const stored = () => runtime.store.db.prepare('SELECT value FROM effect WHERE kind = ? AND key = ?').get('wake', ticket.id) as { value: string } | undefined
+  expect(JSON.parse(stored()!.value)).toMatchObject({ read: { output: answers[`sh -c ${wake}`] } })
+  const next = await restart()
+  await next.ready
+  // The wake waits on in the store, and the block it reads ends while the deployment is down.
+  expect(next.effects.pending('wake', ticket.id)).toBe(true)
+  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"done","judged":[3]}]}'
+  deliveries.mockClear()
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3 * 60_000 })
+  try { await next.idle() } finally { vi.useRealTimers() }
+  expect(relays(sessionId).map(item => item.text)).toEqual([expect.stringMatching(new RegExp('^The deployment\'s wake check \\(executor\\.wake\\) '
+    + 'reads a change since your last turn ended, by \\S+; no subagent or shell job of yours runs now\\.\\nAt \\S+ it read:\\n.*"reserved".*\\n'
+    + 'At \\S+ it reads:\\n.*"done","judged":\\[3\\].*$'))])
+  expect(next.effects.pending('wake', ticket.id)).toBe(false)
+})
+
 it('leaves waiting and blocked assignments alone after a restart and keeps blocked workers paused', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'need credentials' })
@@ -1236,8 +1264,9 @@ it('lets the agent approve as a requested reviewer, but never its own PR or for 
   expect(delivery).toContain('no rule makes its approval unusable')
   // A review reports the request or refusal it actually met, never one the PR does not show (issue #119).
   expect(delivery).toContain('report the request or refusal you met')
-  // A review left COMMENTED at the head is approved with another review on that same head commit (#119), once no finding is open there and the checks pass (#7).
-  expect(delivery).toContain('once none is and the checks pass')
+  // A review left COMMENTED at the head is approved with another review on that same head commit (#119), once no finding is open there, the checks pass (#7)
+  // and each PR the body says merges first has merged (#239).
+  expect(delivery).toContain('once none is, the checks pass and each PR its body says merges first has merged')
   expect(delivery).toContain('an earlier review of yours, in any state, never stops you')
   expect(delivery).toContain('A `COMMENTED` review stays so until another review on that same head commit')
   expect(delivery).not.toContain('review each head once')
@@ -1492,7 +1521,11 @@ it('writes a metered ticket\'s spend so far through the spend command when its w
   const written = runTool(sessionId, 'orchestrator_token_spend', {})
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
   expect(writes('write the spend')).toEqual([])
-  const usage = { ticket: ticket.id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, limit: BUDGET_LIMIT, asOf: AS_OF }
+  // With the spend per model, which the meter gives beside the totals (sonle5/nexus-compiler#774).
+  const usage = { ticket: ticket.id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, models: [
+    { model: 'claude-opus-5-5', inputTokens: 1000, outputTokens: 40, requests: 1, firstCallAt: '2026-12-11T04:01:02Z', lastCallAt: '2026-12-11T04:01:02Z' },
+    { model: null, inputTokens: 1, outputTokens: 4, requests: 1, firstCallAt: '2026-12-11T04:30:00Z', lastCallAt: '2026-12-11T04:30:00Z' },
+  ], limit: BUDGET_LIMIT, asOf: AS_OF }
   expect(await meterApi('PUT', `meter/${ticket.id}`, { usage })).toEqual({ status: 200, body: { accepted: true } })
   // The command gets the spend verbatim, as the gateway read it, under the execution root with the ticket's environment, and
   // the worker gets it back.
@@ -2463,6 +2496,40 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   const recovered = next.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
   expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+})
+
+it('names what the host stop ended in the restart\'s Input and resumes the subagents it stopped, a waiting worker\'s too (#249)', async () => {
+  // A host whose DSH runs subagents, now and after the restart.
+  const subagents = subagentRuntime(agents as never)
+  services.subagents = subagents.service
+  ;(runtime as unknown as { ctx: Context }).ctx.reflect.provide('subagents', subagents.service)
+  const { ticket, sessionId } = await acceptedTicket()
+  // Its turn ended while its subagents run, which the Executor reports as waiting.
+  runtime.engine.report(ticket.id, { state: 'waiting', summary: 'a1 and a2 run the turns' }); await runtime.idle()
+  const a1 = subagents.spawn(sessionId, 'a1'), a2 = subagents.spawn(sessionId, 'a2'), done = subagents.spawn(sessionId, 'a3')
+  subagents.settle(done)
+  const poll = jobs.run(sessionId, 'sleep 575'), submit = jobs.run(a2, 'cb submit --root /r')
+  // The host stops and starts again: the stop records what it ends, and the restart names it.
+  const next = await restart()
+  await next.ready
+  const recovered = next.store.tickets.get(ticket.id)!
+  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
+  const [input] = recovered.inputs
+  expect(input).toMatchObject({ kind: 'text' })
+  const note = (input as { text: string }).text
+  expect(note).toContain(`ended your shell jobs: ${poll} (sleep 575). A job's command does not run again by itself.`)
+  expect(note).toContain(`It stopped your subagents a1 (${a1}), a2 (${a2}); dsh-superagent sends each a message`)
+  expect(note).toContain(`It ended their shell jobs: a2's ${submit} (cb submit --root /r). Continue the assignment.`)
+  expect(note).not.toContain('a3')
+  // The worker's launch resumes each, from the worker, with its own facts; then nothing of the stop is kept.
+  await next.pump(); await next.idle()
+  await vi.waitFor(() => expect(subagents.messages.map(message => [message.sender, message.target])).toEqual([[sessionId, a1], [sessionId, a2]]))
+  const stopped = { at: expect.any(String), jobs: [`${poll} (sleep 575)`], subagents: [{ id: a1, name: 'a1', jobs: [] },
+    { id: a2, name: 'a2', jobs: [`${submit} (cb submit --root /r)`] }] }
+  expect(subagents.messages[1]!.text).toBe(resumeMessage({ ...stopped, at: note.match(/stop \(([^)]+)\)/)![1]! },
+    { id: a2, name: 'a2', jobs: [`${submit} (cb submit --root /r)`] }))
+  await vi.waitFor(() => expect(next.store.get(KV.executor.stopped(ticket.id))).toBeUndefined())
+  expect([subagents.live(a1), subagents.live(a2), subagents.live(done)]).toEqual([true, true, false])
 })
 
 it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {

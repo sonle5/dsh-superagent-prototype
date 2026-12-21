@@ -36,13 +36,22 @@ The main Session uses `dsh-superagent-router`, with the same 5-second shell and 
 
 When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
 
-After each turn, background work has at most 30 minutes to finish. At that limit, shell jobs are killed and subagents are allowed to continue. The first time jobs are killed, the Executor is woken once with the list of killed jobs, so it can check what they were doing, such as a CI run its watcher was following, and continue. If jobs are killed again before one of its turns ends with no background work, or only subagents remain at the limit, the Ticket is reported waiting instead. The report includes the Executor's last words and which jobs were killed or subagents remain active, and the Executor reads killed-job results on its next turn.
+After each turn, background work has at most 60 minutes to finish. At that limit, shell jobs are killed and subagents are allowed to continue. The first time jobs are killed, the Executor is woken once with the list of killed jobs, so it can check what they were doing, such as a CI run its watcher was following, and continue. If jobs are killed again before one of its turns ends with no background work, or only subagents remain at the limit, the Ticket is reported waiting instead. The report includes the Executor's last words and which jobs were killed or subagents remain active, and the Executor reads killed-job results on its next turn.
 
 A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after any `blocked` or `failed` Report.
 
-At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
+At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 60-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
+
+### Waking a worker reported waiting
+
+A Ticket reported waiting stays open with nothing of its Executor's running, and only an Input or a person wakes it. Two settings, both off by default, wake it too. When either is set, each waiting Report arms a wake for its Ticket, kept in the effect queue, so a restart keeps it.
+
+- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes, every two minutes. Its first output after the Report is kept. A later output that differs wakes the Executor, with both outputs and their times. A failed run wakes no one.
+- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since the Report, the Executor is woken at the next look, with what the check read, or that it failed or is not set.
+
+The wake message states what changed, never what to do. The wake waits while a subagent or a shell job of the Executor's runs, whose end wakes it, and it is dropped once the Ticket ends, the Executor runs again, or an Input is on its way; the next turn that ends waiting arms another. A wake reaches the Executor once, whatever retries its effect takes.
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
@@ -62,7 +71,7 @@ A failed command fails the Ticket and records its output. A retry or a person's 
 
 With `executor.tokenBudget` set to a path inside the Ticket directory, every Ticket is metered. After preparation, a launch reads that file's `budget_tokens`, `{input, output}` or null for no limit, and asks the gateway, which alone can mint keys, for a meter key with those limits, or with none. The gateway adds a provider profile `dsh-ticket-<ticket id>` that copies the provider of the Executor model and calls the person's meter with the key. The Ticket's worker and every subagent it starts take that profile, whatever route they name; the Executor model's provider must call the person's model proxy, the only upstream the meter forwards to. A missing or invalid file, an Executor without a model, or a key the gateway refuses fails the launch; a key that does not come within two minutes, as on a deployment no gateway serves, is a passing failure the launch tries again. No worker starts unmetered.
 
-The meter refuses a call once the Ticket's spend reaches either limit; a Ticket with no limit is never refused, and its spend is still recorded. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, limit, asOf}` with `asOf` the UTC time of the read, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
+The meter refuses a call once the Ticket's spend reaches either limit; a Ticket with no limit is never refused, and its spend is still recorded. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, models, limit, asOf}` with `asOf` the UTC time of the read and `models` the same spend per model with each model's first and last call, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
 
 While the Ticket runs, its worker's `orchestrator_token_spend` call has the gateway read the spend so far, which keeps the key, and runs the spend command (`executor.spend`) once with that spend as `DSH_SUPERAGENT_TOKEN_SPEND`: with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The call returns the spend. It fails with no spend command, for a Ticket with no key, when the gateway cannot read the spend within two minutes, or with the command's output when the command fails. A profile uses it to write the spend where a record reads it before the record is written.
 
@@ -76,7 +85,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish and spend commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare, finish, spend and wake commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -217,7 +226,7 @@ A 401, or a credential that cannot be used, is no such limit: waiting does not r
 A hold ends on whichever comes first:
 
 1. **The settings change the route.** A save that switches the deployment's provider or model ends the holds on the old route at once through `Settings`' save listeners. A credential rotated through the provider's own profile is picked up by the next call, whose failure holds the route again.
-2. **A probe turn works.** The held route is probed with one spare turn that runs on it, in a spare probe Session of the deployment's own — never a Ticket's worker Session or a person's main Session, so nothing the probe says reaches them — or in the main Session while that one is idle and runs on the held route. The turn goes out on a backoff of 2 minutes doubling to 15, one spare turn at a time; a stated reset (`Retry-After`, a cooldown, `x-ratelimit-reset`) names one more check at that time and never keeps a hold alive. Only the turn's own end settles the probe: a turn that fails holds the route again with its failure, and a turn DSH never reports the end of settles nothing (`Sessions.probe` rejects with the failure; `LimitHolds.probeEnded` records it). A probe that cannot start its turn, such as one of a model its provider no longer serves, counts as a failed check: the hold keeps its failure and the next check goes out on the backoff.
+2. **A probe turn works.** The held route is probed with one spare turn that runs on it, in a spare probe Session of the deployment's own — never a Ticket's worker Session or a person's main Session, so nothing the probe says reaches them — or in the main Session while that one is idle and runs on the held route. The turn goes out on a backoff of 2 minutes doubling to 15, one spare turn at a time; a stated reset (`Retry-After`, a cooldown, `x-ratelimit-reset`) names one more check at that time and never keeps a hold alive. Only a turn of the probe's Session that completes or fails settles the probe: a turn that fails holds the route again with its failure (`Sessions.probe` rejects with the failure; `LimitHolds.probeEnded` records it), and any other end, such as that of a turn cancelled before the probe's own turn ran, settles nothing, as does a turn DSH never reports the end of. A probe that cannot start its turn, such as one of a model its provider no longer serves, counts as a failed check: the hold keeps its failure and the next check goes out on the backoff.
 3. **The Ticket is keyed again.** A launch that gives a metered Ticket a new key, such as the first launch after the settings switched the Executor to another provider, ends the holds on the Ticket's profile (`dsh-ticket-<id>`): the profile now copies the provider it was keyed for, so the route held on it before is one it no longer serves.
 4. **A person resumes it.** `POST limits/resume`, or **Resume now** in the panel, lifts every hold.
 
@@ -245,9 +254,11 @@ worker persisted for an open Ticket. An explicit later model selection in a Sess
 again.
 ### Restart
 
-Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
+Running Assignments end with "host restarted" and new ones start, oldest Ticket first, with the restart's facts and that the Executor continues its assignment (#249): its Session resumes with its history; what ran before the stop may have completed, and the directory, git history and GitHub hold what did; and what the stop ended of its background work.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
+A host stop records, for each loaded worker that runs an Assignment, the shell jobs its Session ran and its subagents that worked or ran shell jobs, with theirs (at the bundle's default subagent depth of 1, the worker's own children) (`stopped-work:<ticket>` in the store), before it stops them. The restart's Input names them. Each of those subagents is sent its own facts from the worker once the worker launches again, which resumes it with its history (DSH's cold resume); a refused resume marks the `worker` health entry. A host that ended without its shutdown records nothing, and the Input says so.
+
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

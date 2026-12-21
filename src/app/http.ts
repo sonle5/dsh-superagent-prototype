@@ -3,8 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { DEPLOYMENT_ROUTES, INTERNAL_ROUTES, THREAD_FILTERS, TICKET_FILTERS, matchesRoute, type Api, type ApiResponse,
-  type RouteParams } from './api.ts'
+import { DEPLOYMENT_ROUTES, INTERNAL_ROUTES, SUBSCRIPTION_PROVIDERS, THREAD_FILTERS, TICKET_FILTERS, matchesRoute, type Api,
+  type ApiResponse, type RouteParams, type SubscriptionProvider } from './api.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -175,8 +175,8 @@ interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
 type GatewayRouteKey = 'GET gateway/status' | 'POST gateway/device' | 'POST gateway/session' | 'DELETE gateway/session'
-  | 'GET gateway/model-proxy' | 'POST gateway/model-proxy/claude/connect' | 'GET gateway/model-proxy/claude/status'
-  | 'DELETE gateway/model-proxy/claude/session' | 'DELETE gateway/model-proxy/claude/accounts/:id'
+  | 'GET gateway/model-proxy' | 'POST gateway/model-proxy/:provider/connect' | 'GET gateway/model-proxy/:provider/status'
+  | 'DELETE gateway/model-proxy/:provider/session' | 'DELETE gateway/model-proxy/:provider/accounts/:id'
   | 'PUT gateway/model-proxy/provider/:provider'
   | 'POST gateway/person' | 'POST gateway/deployment' | 'DELETE gateway/deployment/:id' | 'POST gateway/deployment/:id/credentials'
   | 'POST gateway/deployment/:id/agent-device' | 'POST gateway/deployment/:id/agent-session'
@@ -192,6 +192,12 @@ type RouteHandler<K extends keyof Api> = (input: Input<K>) => ApiResponse<K> | P
 type Routes = { [K in Exclude<keyof Api, GatewayRouteKey | ProviderRouteKey>]: RouteHandler<K> }
 type ControllerRoutes = { [K in ControllerRouteKey | ProviderRouteKey]: RouteHandler<K> }
 type RouteTable = { [K in keyof Api]?: RouteHandler<K> }
+/** The subscription provider a route's `:provider` names; another value names no route. */
+function subscriptionProvider(value: string): SubscriptionProvider {
+  const provider = SUBSCRIPTION_PROVIDERS.find(item => item === value)
+  if (provider === undefined) throw new RouteError(404, 'Unknown operation')
+  return provider
+}
 const ClusterConnectBody = z.object({
   name: z.string().regex(/^[a-z0-9-]{1,32}$/, 'cluster name'),
   namespace: z.string().min(1).optional(),
@@ -349,15 +355,17 @@ function controllerRoutes(fleet: Fleet): ControllerRoutes {
     }),
     'DELETE gateway/session': () => gateway(() => fleet.signOutGateway()),
     'GET gateway/model-proxy': () => gateway(() => fleet.modelProxyStatus()),
-    'POST gateway/model-proxy/claude/connect': () => gateway(() => fleet.startClaudeLogin()),
-    'GET gateway/model-proxy/claude/status': () => gateway(async () => {
-      const status = await fleet.claudeLoginStatus()
+    'POST gateway/model-proxy/:provider/connect': ({ params }) => gateway(() =>
+      fleet.startSubscriptionLogin(subscriptionProvider(params.provider))),
+    'GET gateway/model-proxy/:provider/status': ({ params }) => gateway(async () => {
+      const status = await fleet.subscriptionLoginStatus(subscriptionProvider(params.provider))
       if (status.state === 'connected') await sync()
       return status
     }),
-    'DELETE gateway/model-proxy/claude/session': () => gateway(() => fleet.cancelClaudeLogin()),
-    'DELETE gateway/model-proxy/claude/accounts/:id': ({ params }) => gateway(async () => {
-      const removed = await fleet.removeAnthropicAccount(params.id)
+    'DELETE gateway/model-proxy/:provider/session': ({ params }) => gateway(() =>
+      fleet.cancelSubscriptionLogin(subscriptionProvider(params.provider))),
+    'DELETE gateway/model-proxy/:provider/accounts/:id': ({ params }) => gateway(async () => {
+      const removed = await fleet.removeSubscriptionAccount(subscriptionProvider(params.provider), params.id)
       await sync()
       return removed
     }),

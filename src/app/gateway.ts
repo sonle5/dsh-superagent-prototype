@@ -9,11 +9,11 @@ import { isAbsolute, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import { z } from 'zod'
-import { DEPLOYMENT_ROUTES, matchesRoute } from './api.ts'
+import { DEPLOYMENT_ROUTES, SUBSCRIPTION_PROVIDERS, matchesRoute, type SubscriptionProvider } from './api.ts'
 import { nativeToken } from './native-auth.ts'
 import { INTERNAL_HEADER, INTERNAL_REQUEST_HEADER } from './native-transport.ts'
 import { LIMITS } from '../limits.ts'
-import { redactSensitive, type FleetNativeTarget } from './fleet.ts'
+import { SUBSCRIPTION_LOGINS, SubscriptionAccount, redactSensitive, type FleetNativeTarget } from './fleet.ts'
 import { setTicketProvider, syncProxyProviders, unsetTicketProvider, type ProxyFleet } from './providers.ts'
 import { MeterWant, TicketUsage, type MeterAnswer } from './ticket-meter.ts'
 
@@ -136,8 +136,11 @@ const ClusterEntry = z.object({
   context: z.string(),
   namespace: z.string(),
   chips: z.array(z.string()),
-  state: z.enum(['connected', 'tunnel-down', 'auth-failed', 'minter-expired']),
+  state: z.enum(['connected', 'tunnel-down', 'host-key-changed', 'auth-failed', 'minter-expired']),
   expiresAt: z.string().nullable(),
+  /** The list's reading of the tunnel unit from systemd and its journal. */
+  tunnel: z.object({ systemd: z.string(), restarts: z.number().int().nonnegative(), lastError: z.string().nullable() }).optional(),
+  hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/).optional(),
 })
 /** The connect form. Only the helper validates it fully; the minter token goes on to the helper and nowhere else. */
 const ClusterConnectRequest = z.object({
@@ -209,7 +212,7 @@ const DeploymentLogs = z.object({
   tail: z.string(),
 })
 const ModelProxyProvider = z.object({
-  id: z.enum(['claude', 'one-nexus', 'openai']),
+  id: z.enum(['claude', 'codex', 'one-nexus', 'openai']),
   label: z.string().min(1),
   state: z.enum(['connected', 'configured', 'sign-in-required', 'auth-expired', 'missing', 'error']),
   expiresAt: z.string().datetime().optional(),
@@ -219,25 +222,19 @@ const ModelProxyStatus = z.object({
   status: z.string().min(1),
   baseURL: z.string().url(),
   providers: z.array(ModelProxyProvider).default([]),
-  anthropicAccounts: z.array(z.object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    state: z.enum(['connected', 'sign-in-required', 'auth-expired']),
-    sharedPool: z.boolean(),
-    prefix: z.string().max(64).default(''),
-    prefixError: z.string().max(256).optional(),
-  })).default([]),
+  anthropicAccounts: z.array(SubscriptionAccount).default([]),
+  openaiAccounts: z.array(SubscriptionAccount).default([]),
   deployments: z.array(z.object({
     id: z.string().min(1),
     keyConfigured: z.boolean(),
   })).default([]),
 }).passthrough()
-const ClaudeLoginStart = z.object({
+const LoginStart = z.object({
   url: z.string().url().refine(value => new URL(value).protocol === 'https:', 'HTTPS URL'),
   state: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/),
   expiresAt: z.string().datetime().optional(),
 })
-const ClaudeLoginStatus = z.object({
+const LoginStatus = z.object({
   status: z.enum(['ok', 'wait', 'error']),
   error: z.string().optional(),
 }).passthrough()
@@ -782,7 +779,7 @@ async function modelProxyOperation(
 
 /**
  * Proxy-provider sync operations for one person's deployments, run by the gateway itself so new proxy upstreams and
- * Anthropic accounts reach deployments without a signed-in Desktop client.
+ * subscription accounts reach deployments without a signed-in Desktop client.
  */
 function gatewayProxyFleet(registry: RegistryConfig, login: string): ProxyFleet {
   const deployment = (id: string): DeploymentConfig => {
@@ -1062,7 +1059,8 @@ export function registerGateway(
   const proxyDeploymentPath = /^\/gateway\/api\/model-proxy\/deployment\/([a-z0-9][a-z0-9-]*)\/key$/
   const proxyDeploymentFinalizePath = /^\/gateway\/api\/model-proxy\/deployment\/([a-z0-9][a-z0-9-]*)\/key\/finalize$/
   const proxyProviderPath = /^\/gateway\/api\/model-proxy\/provider\/([a-z0-9-]+)$/
-  const proxyAccountPath = /^\/gateway\/api\/model-proxy\/claude\/accounts\/([^/]+)$/
+  const proxyAccountPath = /^\/gateway\/api\/model-proxy\/([a-z]+)\/accounts\/([^/]+)$/
+  const subscriptionPath = /^\/gateway\/api\/model-proxy\/([a-z]+)\/(connect|callback|status|session)$/
   const lifecyclePath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/lifecycle$/
   const logsPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/logs$/
   const statusPath = /^\/gateway\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/status$/
@@ -1093,7 +1091,9 @@ export function registerGateway(
   }
   let onboardingBusy = false
   const lifecycleBusy = new Set<string>()
-  const pendingClaude = new Map<string, { login: string; state: string; url: string; expiresAt: number }>()
+  /** Each person's pending subscription sign-in per provider, keyed by `pendingKey`. */
+  const pendingLogins = new Map<string, { state: string; url: string; expiresAt: number }>()
+  const pendingKey = (provider: SubscriptionProvider, login: string) => `${provider}:${login}`
   // Sign-in and Fleet requests reach the gateway without a DSH session; the handler checks the origin and the registry itself.
   // DSH hosts that predate route `auth` ignore the field, so the route is typed here.
   const gatewayRoute: GatewayRoute = { kind: 'prefix', path: '/gateway', auth: () => 'anonymous', handler: async (req, res) => {
@@ -1140,48 +1140,50 @@ export function registerGateway(
           providers: status.providers,
           deployments: status.deployments,
           anthropicAccounts: status.anthropicAccounts,
+          openaiAccounts: status.openaiAccounts,
         })
         return
       }
-      if (url.pathname === `${PREFIX}/model-proxy/claude/connect` && req.method === 'POST') {
+      const subscription = subscriptionPath.exec(url.pathname)
+      const subscriptionProvider = SUBSCRIPTION_PROVIDERS.find(provider => provider === subscription?.[1])
+      const subscriptionStep = subscriptionProvider === undefined ? undefined : `${subscription![2]} ${req.method ?? 'GET'}`
+      if (subscriptionProvider !== undefined && subscriptionStep === 'connect POST') {
         const controllerLogin = requireNativeLogin()
-        const current = pendingClaude.get(controllerLogin)
+        const key = pendingKey(subscriptionProvider, controllerLogin)
+        const current = pendingLogins.get(key)
         if (current !== undefined && current.expiresAt > Date.now()) {
           json(res, 200, { url: current.url, expiresAt: new Date(current.expiresAt).toISOString() })
           return
         }
         await modelProxyOperation(registry, controllerLogin, 'ensure')
-        const started = ClaudeLoginStart.parse(await modelProxyOperation(registry, controllerLogin, 'claude-start'))
+        const started = LoginStart.parse(await modelProxyOperation(registry, controllerLogin, `${subscriptionProvider}-start`))
         const expiresAt = started.expiresAt === undefined ? Date.now() + 5 * 60_000 : Date.parse(started.expiresAt)
         if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-          throw new GatewayError(502, 'The model proxy returned an expired Claude login')
+          throw new GatewayError(502, `The model proxy returned an expired ${SUBSCRIPTION_LOGINS[subscriptionProvider].login} login`)
         }
-        pendingClaude.set(controllerLogin, {
-          login: controllerLogin,
-          state: started.state,
-          url: started.url,
-          expiresAt,
-        })
+        pendingLogins.set(key, { state: started.state, url: started.url, expiresAt })
         json(res, 200, { url: started.url, expiresAt: new Date(expiresAt).toISOString() })
         return
       }
-      if (url.pathname === `${PREFIX}/model-proxy/claude/callback` && req.method === 'POST') {
+      if (subscriptionProvider !== undefined && subscriptionStep === 'callback POST') {
         const controllerLogin = requireNativeLogin()
+        const name = SUBSCRIPTION_LOGINS[subscriptionProvider].login
         const input = z.object({
           state: z.string().regex(/^[A-Za-z0-9_-]{16,256}$/),
           code: z.string().min(1).max(16_384).optional(),
           error: z.string().min(1).max(1024).optional(),
         }).refine(value => value.code !== undefined || value.error !== undefined, 'OAuth code or error is required')
           .parse(await jsonBody(req))
-        const pending = pendingClaude.get(controllerLogin)
+        const key = pendingKey(subscriptionProvider, controllerLogin)
+        const pending = pendingLogins.get(key)
         if (pending === undefined || pending.state !== input.state) {
-          throw new GatewayError(409, 'Claude login state is not pending for this person')
+          throw new GatewayError(409, `${name} login state is not pending for this person`)
         }
         if (pending.expiresAt <= Date.now()) {
-          pendingClaude.delete(controllerLogin)
-          throw new GatewayError(410, 'Claude login expired')
+          pendingLogins.delete(key)
+          throw new GatewayError(410, `${name} login expired`)
         }
-        await modelProxyOperation(registry, controllerLogin, 'claude-callback', {
+        await modelProxyOperation(registry, controllerLogin, `${subscriptionProvider}-callback`, {
           state: input.state,
           ...input.code === undefined ? {} : { code: input.code },
           ...input.error === undefined ? {} : { error: input.error },
@@ -1189,45 +1191,48 @@ export function registerGateway(
         json(res, 202, { accepted: true })
         return
       }
-      if (url.pathname === `${PREFIX}/model-proxy/claude/status` && req.method === 'GET') {
+      if (subscriptionProvider !== undefined && subscriptionStep === 'status GET') {
         const controllerLogin = requireNativeLogin()
-        const pending = pendingClaude.get(controllerLogin)
+        const key = pendingKey(subscriptionProvider, controllerLogin)
+        const pending = pendingLogins.get(key)
         if (pending === undefined) {
           json(res, 200, { state: 'idle' })
           return
         }
         if (pending.expiresAt <= Date.now()) {
-          pendingClaude.delete(controllerLogin)
-          json(res, 200, { state: 'error', error: 'Claude login expired' })
+          pendingLogins.delete(key)
+          json(res, 200, { state: 'error', error: `${SUBSCRIPTION_LOGINS[subscriptionProvider].login} login expired` })
           return
         }
-        const status = ClaudeLoginStatus.parse(await modelProxyOperation(registry, controllerLogin, 'claude-status', {
+        const status = LoginStatus.parse(await modelProxyOperation(registry, controllerLogin, `${subscriptionProvider}-status`, {
           state: pending.state,
         }))
-        if (status.status !== 'wait') pendingClaude.delete(controllerLogin)
+        if (status.status !== 'wait') pendingLogins.delete(key)
         json(res, 200, { state: status.status === 'ok' ? 'connected' : status.status === 'error' ? 'error' : 'waiting',
           ...status.error === undefined ? {} : { error: redactSensitive(status.error) } })
         return
       }
-      if (url.pathname === `${PREFIX}/model-proxy/claude/session` && req.method === 'DELETE') {
+      if (subscriptionProvider !== undefined && subscriptionStep === 'session DELETE') {
         const controllerLogin = requireNativeLogin()
-        const pending = pendingClaude.get(controllerLogin)
+        const key = pendingKey(subscriptionProvider, controllerLogin)
+        const pending = pendingLogins.get(key)
         if (pending === undefined) {
           json(res, 200, { cancelled: false })
           return
         }
-        await modelProxyOperation(registry, controllerLogin, 'claude-cancel', { state: pending.state })
-        pendingClaude.delete(controllerLogin)
+        await modelProxyOperation(registry, controllerLogin, `${subscriptionProvider}-cancel`, { state: pending.state })
+        pendingLogins.delete(key)
         json(res, 200, { cancelled: true })
         return
       }
       const proxyAccount = proxyAccountPath.exec(url.pathname)
-      if (proxyAccount && req.method === 'DELETE') {
+      const accountProvider = SUBSCRIPTION_PROVIDERS.find(provider => provider === proxyAccount?.[1])
+      if (accountProvider !== undefined && req.method === 'DELETE') {
         const controllerLogin = requireNativeLogin()
         let account: string
-        try { account = decodeURIComponent(proxyAccount[1]!) }
-        catch { throw new GatewayError(400, 'The Anthropic account id has a malformed escape') }
-        const result = await modelProxyOperation(registry, controllerLogin, 'claude-remove', { account })
+        try { account = decodeURIComponent(proxyAccount![2]!) }
+        catch { throw new GatewayError(400, `The ${SUBSCRIPTION_LOGINS[accountProvider].account} account id has a malformed escape`) }
+        const result = await modelProxyOperation(registry, controllerLogin, `${accountProvider}-remove`, { account })
         if (!isRecord(result) || result.removed !== true) {
           throw new GatewayError(502, 'Model proxy returned an invalid account removal result')
         }
@@ -1649,7 +1654,7 @@ export function registerGateway(
     clearInterval(syncTimer)
     clearInterval(refreshTimer)
     clearInterval(meterTimer)
-    pendingClaude.clear()
+    pendingLogins.clear()
     for (const id of [...nativeRoutes.keys()].reverse()) disposeNativeRoute(id)
     disposeHttp()
   }
