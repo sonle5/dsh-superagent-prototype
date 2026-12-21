@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, onTestFinish
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry } from './helpers/host.ts'
+import { jobRegistry, subagentRuntime } from './helpers/host.ts'
+import { resumeMessage } from '../src/executor/background.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions, UNPUSHED_WORK } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -2492,6 +2493,40 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   const recovered = next.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
   expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
+})
+
+it('names what the host stop ended in the restart\'s Input and resumes the subagents it stopped, a waiting worker\'s too (#249)', async () => {
+  // A host whose DSH runs subagents, now and after the restart.
+  const subagents = subagentRuntime(agents as never)
+  services.subagents = subagents.service
+  ;(runtime as unknown as { ctx: Context }).ctx.reflect.provide('subagents', subagents.service)
+  const { ticket, sessionId } = await acceptedTicket()
+  // Its turn ended while its subagents run, which the Executor reports as waiting.
+  runtime.engine.report(ticket.id, { state: 'waiting', summary: 'a1 and a2 run the turns' }); await runtime.idle()
+  const a1 = subagents.spawn(sessionId, 'a1'), a2 = subagents.spawn(sessionId, 'a2'), done = subagents.spawn(sessionId, 'a3')
+  subagents.settle(done)
+  const poll = jobs.run(sessionId, 'sleep 575'), submit = jobs.run(a2, 'cb submit --root /r')
+  // The host stops and starts again: the stop records what it ends, and the restart names it.
+  const next = await restart()
+  await next.ready
+  const recovered = next.store.tickets.get(ticket.id)!
+  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
+  const [input] = recovered.inputs
+  expect(input).toMatchObject({ kind: 'text' })
+  const note = (input as { text: string }).text
+  expect(note).toContain(`ended your shell jobs: ${poll} (sleep 575). A job's command does not run again by itself.`)
+  expect(note).toContain(`It stopped your subagents a1 (${a1}), a2 (${a2}); dsh-superagent sends each a message`)
+  expect(note).toContain(`It ended their shell jobs: a2's ${submit} (cb submit --root /r). Continue the assignment.`)
+  expect(note).not.toContain('a3')
+  // The worker's launch resumes each, from the worker, with its own facts; then nothing of the stop is kept.
+  await next.pump(); await next.idle()
+  await vi.waitFor(() => expect(subagents.messages.map(message => [message.sender, message.target])).toEqual([[sessionId, a1], [sessionId, a2]]))
+  const stopped = { at: expect.any(String), jobs: [`${poll} (sleep 575)`], subagents: [{ id: a1, name: 'a1', jobs: [] },
+    { id: a2, name: 'a2', jobs: [`${submit} (cb submit --root /r)`] }] }
+  expect(subagents.messages[1]!.text).toBe(resumeMessage({ ...stopped, at: note.match(/stop \(([^)]+)\)/)![1]! },
+    { id: a2, name: 'a2', jobs: [`${submit} (cb submit --root /r)`] }))
+  await vi.waitFor(() => expect(next.store.get(KV.executor.stopped(ticket.id))).toBeUndefined())
+  expect([subagents.live(a1), subagents.live(a2), subagents.live(done)]).toEqual([true, true, false])
 })
 
 it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {
