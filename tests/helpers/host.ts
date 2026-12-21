@@ -91,10 +91,12 @@ export function jobRegistry(owner: (sessionId: string) => FakeAgent | undefined 
  * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while it lives, which a drain of
  * the Session's descendants refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one
  * before a wait for the parent's tree work returns. Interrupting a child settles it; a drain of descendants
- * injects their ends. The catalog lists every child a Session had.
+ * injects their ends. The catalog lists every child a Session had, with its name. A message to a child that ended resumes it
+ * (DSH's cold resume), and `messages` keeps each with its sender.
  */
 export function subagentRuntime(agents: Map<string, FakeAgent>) {
-  const children = new Map<string, { parent: string; live: boolean; settled: PromiseWithResolvers<void> }>()
+  const children = new Map<string, { parent: string; name?: string; live: boolean; settled: PromiseWithResolvers<void> }>()
+  const messages: { sender: string; target: string; text: string }[] = []
   const closed = new Set<string>()
   const settle = (id: string, wake = true) => {
     const child = children.get(id)
@@ -113,7 +115,8 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
       await Promise.all(live.map(child => child.settled.promise))
       return live.length > 0
     }),
-    listDescendants: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id).map(([childId]) => ({ id: childId }))),
+    listDescendants: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id)
+      .map(([childId, child]) => ({ id: childId, ...(child.name ? { name: child.name } : {}) }))),
     drainDescendants: vi.fn(async (parents: readonly { id: string }[]) => {
       for (const parent of parents) {
         closed.add(parent.id)
@@ -121,15 +124,22 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
       }
     }),
     interrupt: vi.fn((id: string) => { settle(id) }),
+    sendMessage: vi.fn(async (sender: { id: string }, target: string, content: { type: string; text: string }[]) => {
+      const child = children.get(target)
+      if (!child) throw new Error('NOT_FOUND: no such member of the tree')
+      messages.push({ sender: sender.id, target, text: content.map(block => block.text).join('') })
+      if (!child.live) { child.live = true; child.settled = Promise.withResolvers<void>(); agents.set(target, { id: target, status: 'running', session: { header: { parentSession: child.parent } } } as never) }
+      return `message-${messages.length}`
+    }),
   }
-  const spawn = (parent: string) => {
+  const spawn = (parent: string, name?: string) => {
     if (closed.has(parent)) throw new Error('DRAINING: the Session admits no new subagents')
     const id = `child-${children.size + 1}`
-    children.set(id, { parent, live: true, settled: Promise.withResolvers<void>() })
+    children.set(id, { parent, ...(name ? { name } : {}), live: true, settled: Promise.withResolvers<void>() })
     agents.set(id, { id, status: 'running', session: { header: { parentSession: parent } } } as never)
     return id
   }
-  return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
+  return { service, settle, spawn, messages, live: (id: string) => !!children.get(id)?.live }
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
