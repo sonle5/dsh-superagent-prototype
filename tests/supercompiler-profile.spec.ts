@@ -974,6 +974,31 @@ it('the skill states the session\'s points, the verdict over them, the breakdown
     'No verdict reads them']) expect(skill).toContain(fact)
 })
 
+it('the skill states the cost model\'s estimate of each new image or launch as facts, beside the slow tier\'s verdict (nexus-compiler#421)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/nexus-compiler#421 (R17, R18; gate #816 item 5): each build, restart or queued launch turn returns the cost model's
+  // estimate of its launch, its rank and what it rests on, what it does not price, and once judged the verdict and the top-k
+  // regret beside it; facts and costs, never a gate, and no rule for the agent.
+  for (const fact of ['`not_produced` (each field the turn did not produce, and why), `cost_model_estimate` (below)',
+    '`cost_model_estimate` is the cost model\'s estimate of the launch, on a build or restart turn and on an image or launch queued for its block (sonle5/nexus-compiler#421; feature `cost_model_estimate`)',
+    'with the lock\'s recorded inputs, as `cb cost-model` ranks them, beside turn 0\'s launch\'s',
+    'Its row holds none on a hot reload, which brings no new image or launch, nor on a row no engine measured (a withdrawn or refused ticket)',
+    'the checkpoint\'s headers are read and every scheme App. D admits is ranked, seconds to tens of seconds',
+    'the estimate never refuses, orders or stops a turn',
+    '`rank`: by role, the launch\'s place (`rank`) among the `of` schemes App. D admits and prunes in no phase, fewest chip-seconds per request first in the role\'s own form (both phases summed for one server, its own phase for a prefill or decode server)',
+    'For a layout App. D has no scheme for, `rank` and `levels` are empty and `point` null, and `outside` says why',
+    '`pruned`, each phase App. D prunes the launch\'s scheme in (`launch`) or turn 0\'s (`baseline`) at that level, and why',
+    'Each scheme is priced at the concurrency the SLA and HBM allow it (App. D\'s Eq. 3), not at the session\'s windows',
+    '`point`: at the lock\'s measured decode point (`distributions.level3` in lock.json',
+    '`outside`: what SGLang resolves or the turn brings that the estimate does not price',
+    '`changed`: each option set unlike turn 0\'s launch, and each env variable a prefill+decode role restates unlike turn 0\'s, as given. An option reaches the estimate only as SGLang resolves it',
+    '`source`: the checkpoint the lock was ranked on, and the model file, deployment.json and chip files, each by its sha256',
+    '`predicted_gain_pct`, the estimate\'s phase gains at each level weighed by the same shares',
+    '`regret` orders the measured alternatives on turn 0\'s image, turn 0\'s launch at no gain and each judged launch there',
+    'It is null with fewer than two alternatives']) expect(skill).toContain(fact)
+  expect(skill).not.toMatch(/cost_model_estimate[^\n]*\b(try|prefer|pick|should|must)\b/)  // facts, never a rule
+})
+
 it('the skill names no vendor profiling tool, env, counter or register, as the compiler core names none (nexus-compiler#643 G36)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // tools of either vendor's profiling stack, their envs, AMD's counters and register names: the vendor file's, never the agent's
@@ -1048,16 +1073,24 @@ it('the skill states the facts sonle5/sglang#56\'s lead lacked: gains on the fin
   expect(skill).not.toMatch(/(baseline_scale|baseline_gain|unbilled|hours_to_end|job_seconds)[^\n]*\b(withdraw it|keep it|should|must|stop when)\b/)  // facts, never a rule
 })
 
-it('the skill states that a submit survives its client and where a lost line is read back (dsh-superagent-prototype#249)', () => {
+it('the skill states that a submit runs detached, survives its client and is read back (dsh-superagent-prototype#249, nexus-compiler#836)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
-  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients; each submit ran on to its row in
-  // turns.jsonl, and the workers read their lost lines back there. Facts only: what runs on, and where its line is.
-  for (const fact of ['A submit runs in the compiler\'s pod and does not end with its client: when the client ends first (its shell job killed, or a host restart), the submit runs on to its row',
-    '`cb status`\'s `lines` shows it holding or waiting in its pair\'s line meanwhile', 'Its JSON line is then its row in `$ROOT/session/turns.jsonl` (`pod cat`)',
-    'the last row with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`',
-    'That row is the JSON line but for `judged` and `flips`, which the lost line takes with it and no later line carries again',
-    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip']) expect(skill).toContain(fact)
-  expect(skill).not.toMatch(/does not end with its client[^\n]*\b(resubmit|submit it again|should|must)\b/)  // a fact, never a rule
+  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients, whose submits ran on to their rows because
+  // their output fit the pipe; #597 L110's orphan blocked on one that did not. nexus-compiler#836 runs each submit detached: facts only,
+  // what runs on, where its line and log are, how one is read back, and what a cluster without the feature does.
+  for (const fact of ['With feature `detached_submit` (sonle5/nexus-compiler#836), a submit runs detached in the compiler\'s pod',
+    '`cb submit` starts it under its own attempt, prints `[compiler-bench] submit <attempt> runs detached: …` first, and then follows it: its log as it grows, then its JSON line, and it exits with the submit\'s status',
+    'When the client ends first (its shell job killed, or a host restart), the submit runs on to its row and writes only to its own files, so nothing it holds waits on a client; once it reaches its pair\'s line, `cb status`\'s `lines` shows it holding or waiting there',
+    '`cb status`\'s `submits` gives the session\'s last 20 submits, newest first, each with its `attempt`, its forward\'s sha256 (`candidate`), whether it is `running` and its `exit` once it ended',
+    '`cb follow <attempt> --root "$ROOT"` reads one back: its log from the start, then its JSON line, and it exits with the submit\'s status',
+    'A TERM sent in the pod to a submit\'s process group, `pod sh -c \'kill -TERM -- -<pid>\'` with the pid in `$ROOT/session/submits/<attempt>/run.pid` (its wrapper\'s, the group\'s leader), ends its turn, which releases what it holds, and its status is recorded',
+    'On a cluster without that feature, a submit runs attached to its client and runs on past it only while its output fits the pipe',
+    'its JSON line is its row in `$ROOT/session/turns.jsonl` (`pod cat`) but for `judged` and `flips`',
+    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip',
+    'Its row is the last with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`']) expect(skill).toContain(fact)
+  // #260's sentence held only while a submit's output fit the pipe (#836).
+  expect(skill).not.toContain('A submit runs in the compiler\'s pod and does not end with its client')
+  expect(skill).not.toMatch(/runs detached in the compiler's pod[^\n]*\b(resubmit|submit it again|should|must)\b/)  // facts, never a rule
 })
 
 it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {
