@@ -1121,6 +1121,15 @@ it('the skill states that a profile takes an idle engine and pays its restart, a
   expect(skill).not.toContain('its engine\'s boot included, is the turn\'s, in its `cost`')  // one price per boot (#267 review)
 })
 
+it('the skill states a profile\'s wait as its job\'s own bound, and its errors as its own, as facts (nexus-compiler#854)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/nexus-compiler#854 (#816 16(c)'s T4): a turn waits for its profile for that job's own bound, never a fixed 180 s, and an
+  // error anywhere in the profile is the profile's alone. Facts, with no rule for the agent.
+  for (const fact of ['without feature `profile_job_bound` the turn waits for its profile at most 180 s', 'With it (sonle5/nexus-compiler#854), the turn waits instead for that job\'s own bound: its swap and restore as the compiler plans them, and each phase it profiles to that phase\'s limit', 'Past it the profiling engine is stopped, once, and the counters are those the job collected by then, else unavailable (`reason` ends `profile not done in <bound> s`)', 'An error anywhere in the profile, the profiling engine\'s stop included, is the profile\'s alone: the turn\'s verdict, its own engines and the rest of its feedback, `profile.evicted` included, stand, and counters it never collected read unavailable with why']) expect(skill).toContain(fact)
+  expect(skill).not.toContain('Once the profiling engine is up, the turn waits for its profile at most 180 s')  // scoped to compilers without the feature
+  expect(skill).not.toMatch(/profile_job_bound[^\n]*\b(should|prefer|worth it when|always profile)\b/)  // facts, never a strategy
+})
+
 it('the skill states free sockets beyond N, an away fast-tier engine, its booking and its charge as facts (nexus-compiler#820)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // sonle5/nexus-compiler#820 (the user's ruling of 2026-12-21 on free sockets beyond the session's N): either tier may run on a
