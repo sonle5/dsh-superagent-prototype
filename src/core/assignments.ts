@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { AssignmentFailure, ReportState, Ticket } from './model.ts'
+import type { AssignmentFailure, ReportState, StoppedWork, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -20,7 +20,28 @@ export interface WorkerReport {
   /** Provider-neutral diagnostics retained when the Executor records a failed report. */
   failure?: AssignmentFailure
 }
-const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+/**
+ * The Input that starts again a worker a host restart interrupted (#249): facts, and that the worker continues its assignment.
+ * With what the stop ended as the Executor recorded it (`stopped`), it names the worker's shell jobs and its subagents with
+ * theirs; without a record, as after a host that ended without its shutdown, it says so.
+ */
+export function restartNote(stopped?: StoppedWork): string {
+  const facts = ['The host restarted during this ticket, and your Session resumes with its history.',
+    'What ran before the stop may have completed: the worktree, git history and GitHub hold what did.']
+  if (!stopped) facts.push('No record says what the stop ended, as when the host ended without its shutdown: `list_agents` gives your subagents now.')
+  else if (!stopped.jobs.length && !stopped.subagents.length) facts.push(`No shell job or subagent of yours ran at the stop (${stopped.at}).`)
+  else {
+    if (stopped.jobs.length) facts.push(`The stop (${stopped.at}) ended your shell jobs: ${stopped.jobs.join('; ')}. A job's command does not run again by itself.`)
+    if (stopped.subagents.length) {
+      const named = stopped.subagents.map(subagent => subagent.name ? `${subagent.name} (${subagent.id})` : subagent.id)
+      facts.push(`It stopped your subagents ${named.join(', ')}; dsh-superagent sends each a message that resumes it with its history.`)
+      const theirs = stopped.subagents.filter(subagent => subagent.jobs.length)
+        .map(subagent => `${subagent.name ?? subagent.id}'s ${subagent.jobs.join('; ')}`)
+      if (theirs.length) facts.push(`It ended their shell jobs: ${theirs.join(', ')}.`)
+    }
+  }
+  return [...facts, 'Continue the assignment.'].join(' ')
+}
 
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -78,18 +99,20 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * Handles a running assignment interrupted by a host restart: restarts it with the restart's facts (`restartNote`) unless
+   * its latest report is `waiting`, `ready`, `blocked`, or `failed`, no input was delivered after that report and the stop
+   * ended none of its worker's shell jobs or subagents (`stopped`, #249), in which case it keeps its session and flushes
+   * any waiting undelivered inputs.
    */
-  interrupted(ticketId: string, assignmentId: string): void {
+  interrupted(ticketId: string, assignmentId: string, stopped?: StoppedWork): void {
     const ticket = this.running(ticketId, assignmentId)
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
-    if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
+    const cut = !!stopped && (stopped.jobs.length > 0 || stopped.subagents.length > 0)
+    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy && !cut
+    if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', restartNote(stopped))
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
   /**

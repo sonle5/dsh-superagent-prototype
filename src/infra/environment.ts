@@ -140,7 +140,9 @@ export const WORKER_MARKER = '<!-- dsh-superagent:worker -->'
  *   `gh` as a marked copy; input that is not JSON passes unchanged.
  * Short options also take their value attached, as in `-bText`. A `gh pr review` without a body, such as `--approve`, and a
  * `gh pr comment` or `gh issue comment` with only `--attach` files, get the marker as their body. A body file that cannot be read stops the command, and so does a body or comment that is only `@`
- * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text. A body that links a
+ * and a file name, such as `--body @/tmp/reply.md`, which gh would post as that text, or one that starts, after any white
+ * space, with a JSON object with a `body` field, such as a `gh api --input` payload passed as a body file, which gh would
+ * post as JSON text. A body that links a
  * `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` file the agent's CLI cannot read at that ref, such as an image on a
  * branch that was never pushed, stops the command too; a ref containing `/` is matched by trying each split of the path.
  * The subcommand is found past the global `-R`/`--repo`/`--hostname` flags, so `gh -R o/r pr comment` is marked too.
@@ -151,11 +153,16 @@ const markWrites = (cli: string): string => [
   `mark=${shellQuote(WORKER_MARKER)}`,
   `marked() { if [ -n "$1" ]; then printf '%s\\n\\n%s' "$1" "$mark"; else printf '%s' "$mark"; fi; }`,
   // gh posts `--body @file` as the text `@file`; a body that is only `@` and a path names a file the worker meant to post.
+  // A body whose first JSON value, after any white space, is an object with a `body` field is a `gh api --input` payload,
+  // which gh would post as JSON text; jq reads only that first value, so text after it does not let the payload through.
   // This runs before the body is marked, and on a file's text before it is marked, so both forms are refused.
   'check() {',
   '  case "$1" in *[[:space:]]*) ;; @/*|@.*|@~*|@*.md|@*.txt)',
   `    printf 'gh: the body is only the file name %s; pass the file with --body-file, or with -F body=%s in gh api.\\n' "\${1#@}" "$1" >&2; exit 1;;`,
   '  esac',
+  `  if printf '%s' "$1" | jq -e -n 'try (input | type == "object" and has("body")) catch false' >/dev/null 2>&1; then`,
+  `    printf 'gh: the body starts with a JSON object with a body field, which gh would post as JSON text; pass the text itself, or send the object with gh api <path> --input <file>.\\n' >&2; exit 1`,
+  '  fi',
   '  links "$1" || exit 1',
   '}',
   // A raw link names `<owner>/<repo>/<ref>/<path>`, and a ref may contain `/`, so each split is tried until one reads.
@@ -256,12 +263,16 @@ const markWrites = (cli: string): string => [
  *   it other than a review gate failed or still runs. Review gates are exempt because they wait for this approval, and so is
  *   a check run that concluded `action_required`, GitHub's word for waiting on a person, which this approval is. A login
  *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
+ * - an approval while the body says a pull request merges (or must merge) first and one it names as `owner/repo#N`, in any
+ *   sentence, has not merged. A body that says so only of "this one", "this PR" or "this pull request" names no
+ *   prerequisite. Named issues and the pull request itself are skipped, and a bare `#N` is not read, since these bodies use
+ *   it for numbers in other repositories;
  * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
  *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
  *   state, such as requesting changes after a check failed on an approved commit, is let through, since GitHub cannot change
  *   the state of a submitted review. Dismissed and pending reviews do not count.
  * The reviewed commit is the API request's `commit_id`, or the pull request's head. The command stops when the pull request,
- * the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
+ * its body, a pull request read under that rule, the commit, its checks or the reviews cannot be read, when an `--input` is standard input or not JSON, and when
  * a present `commit_id`, empty included, is not a commit SHA. An API review without `event` is a pending draft and is not guarded. These checks need `jq`
  * for an `--input` file.
  *
@@ -384,6 +395,18 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     `    open=$(printf '%s\\n%s\\n' "$runs" "$statuses" | grep -v '^$'${gates.length ? ` | grep -vxF${gates.map(gate => ` -e ${shellQuote(gate)}`).join('')}` : ''} | sort -u | paste -sd, -)`,
     '    if [ -n "$open" ]; then',
     '      refuse "the head commit has checks that failed or still run ($open), so the approval was not sent. Request changes that link each failing log, or wait for the checks to finish."',
+    '    fi',
+    `    body=$(${cli} api "repos/$repopath/pulls/$number" --jq .body) ||`,
+    "      refuse 'could not read the body of the pull request, so the approval was not sent.'",
+    `    if printf '%s' "$body" | tr -s '[:space:]' ' ' | tr '[:upper:]' '[:lower:]' | sed -E 's/this (one|pr|pull request)( [a-z]+){0,2} merges? first//g' | grep -qE 'merges? first'; then`,
+    `      for ref in $(printf '%s\\n' "$body" | grep -oE '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+' | sort -u); do`,
+    '        [ "$ref" = "$repopath#$number" ] && continue',
+    `        merged=$(${cli} api "repos/\${ref%#*}/issues/\${ref##*#}" --jq 'if .pull_request then .pull_request.merged_at // "" else "issue" end') ||`,
+    '          refuse "could not read $ref, which the body names while it says another pull request merges first, so the approval was not sent."',
+    '        if [ -z "$merged" ]; then',
+    '          refuse "$ref has not merged, and the body says another pull request merges first, so the approval was not sent. Request changes that name $ref and its head, and review again once it has merged."',
+    '        fi',
+    '      done',
     '    fi',
     '  fi',
     `  reviews=$(${cli} api "repos/$repopath/pulls/$number/reviews" --paginate --jq ${shellQuote(reviewsOf)}) ||`,

@@ -95,6 +95,8 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    jq -c --argjson base "$base" '{config: ., baseRevision: $base}' prompts.json | curl -s -X PUT "${h[@]}" $api/prompts -d @-
    ```
 
+   `prompts.json` is longer than the default `promptMaxChars` of 100,000 characters, so first set `promptMaxChars: 250000` under the `dsh-superagent` entry's `config` in the deployment's profile patch, `dsh-home/profiles/<profile>/cordis.patch.yml` in the person's home; otherwise saving the prompts fails with `promptTooLong`. `tests/supercompiler-profile.spec.ts` fails once `prompts.json` no longer fits 250,000 characters.
+
    Saving the source runs the push check for the agent CLI on `sonle5/sglang`, which fails until the agent account's invitation is accepted. Set `executor.model` to the deployment's provider and model; the file copies the `sglang` deployment's. That provider must call the person's model proxy: the Ticket meter forwards only to that proxy, and the gateway refuses to key a Ticket for any other provider. The gateway sets the meter up for the first Ticket it keys.
 
 5. **user**: Run a first session. Open an agentic compiler issue with a tiny GPU-hour budget and assign it to the agent account. Watch turn 0, one submit and `final` arrive on the issue, then review and merge the resulting pull requests yourself.
