@@ -1149,6 +1149,9 @@ it('the skill states the buffer-fence check as facts: what it fences, what it ca
   // #823 met (sonle5/nexus-compiler#840 at 905e2568): a device fault the fence check's swap or restore meets ends the check and
   // blocks nothing, and the general bullet says so where it states the block.
   for (const fact of ['ends the check at once in the same way: no `engine_crash`, nothing blocked, and the record\'s `fault` quotes the log\'s fault lines', 'On the fence engine (`--fence`) it ends the check instead, and blocks nothing.']) expect(skill).toContain(fact)
+  // sonle5/nexus-compiler#843 (merged 2e444f1b): a turn on an away engine (#820) runs its fence check on the booking, under the
+  // pair's lock, as it runs its profile.
+  expect(skill).toContain('without blocks its slow tier, and with `--profile` its profile (with `--fence`, its fence check too). Those GPUs are the booking\'s')
 })
 
 it('names whose each error is, restates a launch past N, reports a block\'s outcome and reads each cluster\'s compiler (nexus-compiler#729)', () => {
