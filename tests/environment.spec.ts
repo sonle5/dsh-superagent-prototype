@@ -220,6 +220,10 @@ describe('worker shims', () => {
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Waits for x/y#6'])).stdout).toContain('pr|review|7|--request-changes|')
     expect(readFileSync(log, 'utf8')).toContain('api repos/x/y/issues/5 --jq')
     expect(readFileSync(log, 'utf8')).not.toContain('issues/9')
+    // A period inside a word, as in a file or repository name, does not end the sentence that says merges first.
+    const dotted = [`  "api repos/o/r/pulls/7 --jq .body") printf '%s\\n' 'Refs x/y.z#6 (it changes prompts.json), which merges first.';;`, issue('x/y.z/issues/6', open)]
+    program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow').replace('  *) for arg;', `${dotted.join('\n')}\n  *) for arg;`)}`)
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('x/y.z#6, which this pull request says merges first, has not merged') })
   })
   it('refuse an approval while a head-commit check that is no review gate fails or still runs', async () => {
     const shim = join(workerBin(dir), 'gh')

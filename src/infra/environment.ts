@@ -257,7 +257,8 @@ const markWrites = (cli: string): string => [
  *   a check run that concluded `action_required`, GitHub's word for waiting on a person, which this approval is. A login
  *   GitHub could not link to the commit reads as `null` and matches no account, so such a commit is not refused;
  * - an approval while a pull request that the body names as `owner/repo#N` or `#N`, in a sentence saying it merges (or
- *   must merge) first, has not merged; a named issue is skipped;
+ *   must merge) first, has not merged; a named issue is skipped. A sentence ends at a period followed by white space, so a
+ *   period inside a file or repository name does not end it;
  * - a second review of the same commit that keeps the state of the agent's latest review there, or any comment-only review
  *   of a commit the agent already reviewed, pointing to the body edit of that review instead. A review that changes the
  *   state, such as requesting changes after a check failed on an approved commit, is let through, since GitHub cannot change
@@ -389,7 +390,7 @@ function guardReviews(github: Pick<Deployment['github'], 'cli' | 'login'>, gates
     '    fi',
     `    body=$(${cli} api "repos/$repopath/pulls/$number" --jq .body) ||`,
     "      refuse 'could not read the body of the pull request, so the approval was not sent.'",
-    `    for ref in $(printf '%s\\n' "$body" | tr '\\n' ' ' | grep -oiE '[^.]*merges? first' | grep -oE '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+'); do`,
+    `    for ref in $(printf '%s\\n' "$body" | tr '\\n' ' ' | awk '{ n = split($0, part, /\\.[ \\t]+/); for (i = 1; i <= n; i++) if (tolower(part[i]) ~ /merges? first/) print part[i] }' | grep -oE '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+'); do`,
     '      case $ref in "#"*) ref=$repopath$ref;; esac',
     `      merged=$(${cli} api "repos/\${ref%#*}/issues/\${ref##*#}" --jq 'if .pull_request then .pull_request.merged_at // "" else "issue" end') ||`,
     '        refuse "could not read $ref, which this pull request says merges first, so the approval was not sent."',
