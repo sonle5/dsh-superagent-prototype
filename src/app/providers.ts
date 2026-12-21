@@ -10,8 +10,8 @@ import { redactSensitive, type Fleet, type FleetNativeTarget } from './fleet.ts'
  */
 export type ProxyFleet = Pick<Fleet, 'managementTarget' | 'modelProxyStatus' | 'createModelProxyKey'
   | 'revokeModelProxyKey' | 'finalizeModelProxyKey'> & { view(): Promise<{ deployments: { id: string }[] }> }
-import { SUBSCRIPTION_PROVIDERS, accountProviderId, type ModelProxyView, type SubscriptionAccountView, type SubscriptionProvider }
-  from './api.ts'
+import { SUBSCRIPTION_PROVIDERS, accountProviderId, type ModelProxyView, type SubscriptionAccountView,
+  type SubscriptionModelView, type SubscriptionProvider } from './api.ts'
 import { NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
 import { ticketProvider, ticketProviderId } from './ticket-meter.ts'
 
@@ -360,36 +360,36 @@ const PRESET_PROFILES: Record<ProxyPreset, JsonRecord> = {
   },
 }
 
-/**
- * GPT models offered through an OpenAI subscription account, sizes as the proxy's model registry gives them. The proxy
- * forwards `reasoning_effort` as the Responses API's `reasoning.effort`, whose levels these are.
- */
-const gptModel = (id: string, name: string, contextWindow: number): JsonRecord => ({ id, name, contextWindow, maxTokens: 128000,
-  input: ['text', 'image'], reasoningEfforts: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } })
-/** The models of {@link ACCOUNT_PROFILES}' `codex` profile that a free ChatGPT plan serves. */
-const FREE_PLAN_MODELS = new Set(['gpt-6.1-terra'])
+/** The reasoning efforts a DSH profile's schema accepts as `reasoningEfforts` keys. */
+const PROFILE_EFFORTS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
 
 /**
- * The profile each subscription account gets, by the model proxy's OAuth provider: a display name `<name> · <account>`
- * and `profile`, whose model ids the account's prefix precedes. `models` picks the models the account's plan serves.
+ * The profile model of a GPT model an OpenAI subscription account serves. The proxy forwards `reasoning_effort` as the
+ * Responses API's `reasoning.effort`, whose levels the model's efforts are; a level a DSH profile does not accept is left out.
+ */
+const gptModel = (model: SubscriptionModelView): JsonRecord => {
+  const efforts = model.efforts.filter(effort => PROFILE_EFFORTS.has(effort))
+  return { id: model.id, name: model.name, contextWindow: model.contextWindow, maxTokens: model.maxTokens, input: model.input,
+    reasoningEfforts: efforts.length > 0 ? Object.fromEntries(efforts.map(effort => [effort, effort])) : false }
+}
+
+/**
+ * The profile each subscription account gets, by the model proxy's OAuth provider: a display name `<name> · <account>`,
+ * `profile`, and the models the account serves, whose ids the account's prefix precedes: every Claude model for an
+ * Anthropic account, and the models the proxy reports for an OpenAI account, which its plan decides.
  */
 const ACCOUNT_PROFILES = {
-  claude: { name: 'Claude', profile: PRESET_PROFILES.claude, models: () => true },
+  claude: { name: 'Claude', profile: PRESET_PROFILES.claude, models: () => PRESET_PROFILES.claude.models as JsonRecord[] },
   codex: {
     name: 'ChatGPT',
     profile: {
       displayName: 'ChatGPT',
-      models: [
-        gptModel('gpt-6.1-sol', 'GPT 6.1 Sol', 272000),
-        gptModel('gpt-6.1-terra', 'GPT 6.1 Terra', 500000),
-        gptModel('gpt-5.6-sol', 'GPT 5.6 Sol', 372000),
-      ],
       compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'openai' },
     },
-    models: (account, model) => account.plan !== 'free' || FREE_PLAN_MODELS.has(String(model.id)),
+    models: account => (account.models ?? []).map(gptModel),
   },
 } satisfies Record<SubscriptionProvider, { name: string; profile: JsonRecord
-  models: (account: SubscriptionAccountView, model: JsonRecord) => boolean }>
+  models: (account: SubscriptionAccountView) => JsonRecord[] }>
 
 function presetProfile(preset: ProxyPreset, baseURL: string, credentialRef: string): JsonRecord {
   return { ...structuredClone(PRESET_PROFILES[preset]), api: 'openai-completions', baseURL, apiKeyEnv: credentialRef }
@@ -513,6 +513,9 @@ export interface ProxySyncResult {
  * `codex-<prefix>` for an OpenAI one, and unset account profiles whose account is gone, so Eval and Executor can pick a
  * specific account. While the proxy's shared Anthropic pool has no account and Anthropic accounts have their own
  * profiles, the pooled `claude` profile is unset with them, since every account is reachable only through its own profile.
+ * A profile lists the models its account serves, and a model it already lists keeps its entry, so limits a person set in
+ * the provider form stay; a newly served model gets its default entry. An account reported without models keeps the
+ * profile it has.
  * @returns The account provider ids added.
  */
 async function syncAccountProviders(fleet: ProxyFleet, deployment: string, target: FleetNativeTarget, proxy: ModelProxyView): Promise<string[]> {
@@ -520,21 +523,32 @@ async function syncAccountProviders(fleet: ProxyFleet, deployment: string, targe
   if (!namespace) return []
   const profiles = providerProfiles(namespace.value)
   const signedIn: Record<SubscriptionProvider, SubscriptionAccountView[]> = { claude: proxy.anthropicAccounts, codex: proxy.openaiAccounts }
-  const accounts = SUBSCRIPTION_PROVIDERS.flatMap(provider => signedIn[provider]
-    .filter(account => account.state === 'connected' && account.prefix !== '').map(account => ({ provider, account })))
-  const build = (credentialRef: string) => Object.fromEntries(accounts.map(({ provider, account }) => {
-    const { name, profile, models } = ACCOUNT_PROFILES[provider]
-    return [accountProviderId(provider, account.prefix), {
+  const listed = SUBSCRIPTION_PROVIDERS.flatMap(provider => signedIn[provider]
+    .filter(account => account.state === 'connected' && account.prefix !== '')
+    .map(account => ({ provider, account, models: ACCOUNT_PROFILES[provider].models(account) })))
+  // A gateway older than OpenAI account models, or a proxy that has not yet registered an account's models, reports none.
+  const kept = listed.filter(({ models }) => models.length === 0)
+    .map(({ provider, account }) => accountProviderId(provider, account.prefix))
+  const accounts = listed.filter(({ models }) => models.length > 0)
+  const build = (credentialRef: string) => Object.fromEntries(accounts.map(({ provider, account, models }) => {
+    const { name, profile } = ACCOUNT_PROFILES[provider]
+    const id = accountProviderId(provider, account.prefix)
+    const existing = profiles[id]?.models
+    const entries = new Map((Array.isArray(existing) ? existing : []).flatMap(model =>
+      isRecord(model) && typeof model.id === 'string' ? [[model.id, model] as const] : []))
+    return [id, {
       ...structuredClone(profile),
       displayName: `${name} · ${account.name}`,
-      models: (profile.models as JsonRecord[]).filter(model => models(account, model))
-        .map(model => ({ ...structuredClone(model), id: `${account.prefix}/${String(model.id)}` })),
+      models: models.map(model => {
+        const modelId = `${account.prefix}/${String(model.id)}`
+        return entries.get(modelId) ?? { ...structuredClone(model), id: modelId }
+      }),
       api: 'openai-completions', baseURL: proxy.baseURL, apiKeyEnv: credentialRef,
     } satisfies JsonRecord]
   }))
   const wanted = Object.keys(build(''))
   // An account profile is a claude-* or codex-* profile behind this proxy whose models all carry an account prefix.
-  const stale = Object.entries(profiles).filter(([id, profile]) => !wanted.includes(id)
+  const stale = Object.entries(profiles).filter(([id, profile]) => !wanted.includes(id) && !kept.includes(id)
     && SUBSCRIPTION_PROVIDERS.some(provider => id.startsWith(accountProviderId(provider, '')))
     && profile.baseURL === proxy.baseURL && Array.isArray(profile.models) && profile.models.length > 0
     && profile.models.every(model => isRecord(model) && typeof model.id === 'string' && model.id.includes('/')))

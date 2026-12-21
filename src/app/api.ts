@@ -55,6 +55,19 @@ export interface SubscriptionAccountView {
   prefixError?: string
   /** The ChatGPT plan of an OpenAI account, such as `plus` or `free`, which decides the models it serves. */
   plan?: string
+  /** The chat models the proxy serves a prefixed OpenAI account. */
+  models?: SubscriptionModelView[]
+}
+/** One chat model the model proxy serves an OpenAI account, as its model definitions describe it. */
+export interface SubscriptionModelView {
+  /** Model id without the account prefix. */
+  id: string
+  name: string
+  contextWindow: number
+  maxTokens: number
+  input: ('text' | 'image')[]
+  /** The model's reasoning efforts, such as `low` or `max`; empty for a model that does not reason. */
+  efforts: string[]
 }
 export interface ModelProxyView {
   status: string
