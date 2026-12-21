@@ -63,6 +63,8 @@ SUBSCRIPTION_LOGINS = {
     "claude": {"login": "Claude", "account": "Anthropic"},
     "codex": {"login": "ChatGPT", "account": "OpenAI"},
 }
+# Codex's own approval-review model, which every ChatGPT plan serves; it is not offered to deployments.
+CODEX_REVIEW_MODEL = "codex-auto-review"
 ACCOUNT_STATES = ("missing", "sign-in-required", "auth-expired", "connected")
 MAX_LOG_LINES = 80
 MAX_OUTPUT = 64 * 1024
@@ -849,6 +851,7 @@ def model_proxy_status(request, dry):
     force_prefix = model_proxy_forces_prefix(state)
     anthropic = subscription_accounts(state, "claude", force_prefix)
     openai = subscription_accounts(state, "codex", force_prefix)
+    subscription_models(state, openai)
     # The pool serves requests while any shared account is connected.
     statuses.append(account_card({"id": "claude", "label": "Anthropic", "state": "missing"},
                                  [account for account in anthropic if account[0]["sharedPool"]]))
@@ -921,6 +924,42 @@ def subscription_accounts(state, provider, force_prefix):
                           **({"prefixError": prefix_error} if prefix_error else {})},
                          expires_at, parse_auth_time(item.get("last_refresh"))))
     return accounts
+
+
+def subscription_models(state, accounts):
+    """Give each prefixed OpenAI account, of the triples from subscription_accounts, `models`: the chat models the proxy
+    serves it, in the proxy's order and without the prefix. The proxy's model definitions, the Pro plan's, size each
+    model, though another plan may serve it with a smaller context window; a model they give no context window or output
+    limit, such as an image model, is left out."""
+    prefixed = [account for account, _expires, _refresh in accounts if account["prefix"]]
+    if not prefixed:
+        return
+    definitions = {item["id"]: item
+                   for item in management_request(state, "GET", "/routing/model-definitions/codex").get("models", [])
+                   if isinstance(item, dict) and isinstance(item.get("id"), str)}
+    for account in prefixed:
+        query = urllib.parse.urlencode({"name": account["id"]})
+        served = management_request(state, "GET", f"/credentials/models?{query}")
+        models = []
+        for item in served.get("models", []):
+            served_id = item.get("id") if isinstance(item, dict) else None
+            # A proxy that does not force prefixes also lists the account's models under their bare ids.
+            if not isinstance(served_id, str) or not served_id.startswith(f"{account['prefix']}/"):
+                continue
+            model_id = served_id[len(account["prefix"]) + 1:]
+            definition = definitions.get(model_id, {})
+            context, output = definition.get("context_length"), definition.get("max_completion_tokens")
+            if model_id == CODEX_REVIEW_MODEL or not isinstance(context, int) or not isinstance(output, int) \
+                    or context <= 0 or output <= 0:
+                continue
+            name, modalities = item.get("display_name"), definition.get("supportedInputModalities")
+            image = isinstance(modalities, list) and "image" in modalities
+            thinking = definition.get("thinking") if isinstance(definition.get("thinking"), dict) else {}
+            levels = thinking.get("levels") if isinstance(thinking.get("levels"), list) else []
+            models.append({"id": model_id, "name": name if isinstance(name, str) and name else model_id,
+                           "contextWindow": context, "maxTokens": output, "input": ["text", "image"] if image else ["text"],
+                           "efforts": [level for level in levels if isinstance(level, str)]})
+        account["models"] = models
 
 
 def account_card(card, accounts):

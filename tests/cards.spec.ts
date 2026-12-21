@@ -156,10 +156,12 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
     ['in the language of the source conversation']],
   ['A review is approved by a review on the same head commit, not only on a push', 'team/delivery',
     ['review its head after its checks finish', '`gh pr review --request-changes` while a finding of yours is open',
-      'approve with `gh pr review <number> --approve` once none is and the checks pass', 'an earlier review of yours, in any state, never stops you',
+      'approve with `gh pr review <number> --approve` once none is, the checks pass and each PR its body says merges first has merged', 'an earlier review of yours, in any state, never stops you',
       'A `COMMENTED` review stays so until another review on that same head commit, which GitHub accepts', 'your latest approval or change request counts',
       'Post another review on the same head only to change its state, else edit its body'],
     ['review each head once', 'edit that review while your verdict holds', 'one review per head', 'one-review-per-head']],
+  ['An approval waits for each PR the body says merges first', 'team/delivery',
+    ['While such a PR is open, request changes that name it and its head', 'review again once its merge commit is in this PR\'s head or base branch']],
   ['Removed rules stay removed', '*', [], ['at most three investigation/implementation rounds', 'continue dispatch until explicitly instructed', 'page-size',
     'edit that review', 'review each head once']],
 ]
