@@ -193,37 +193,41 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: broken }, feishu: undefined }), [], [])
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
-  it('refuse an approval while a pull request the body says merges first has not merged, and send it once each has', async () => {
+  it('refuse an approval while a pull request named in a body that says another merges first has not merged, and send it once each has', async () => {
     const log = join(dir, 'gh.log')
     const shim = join(workerBin(dir), 'gh')
-    // Across a line break, pull request 7's body says x/y#6 merges first in a sentence that also names issue x/y#5; the next
-    // sentence names #9, and the last says #8 of its own repository must merge first.
-    const body = ['Refs x/y#5 and its compiler PR, x/y#6 (head `c78064fb`),', 'which merges first. See #9.', 'It also needs #8, which must merge first.']
     const issue = (path: string, value: object | 'unreadable') => value === 'unreadable' ? `  "api repos/${path} --jq "*) exit 1;;`
       : `  "api repos/${path} --jq "*) shift 3; echo '${JSON.stringify(value)}' | jq -r "$1";;`
-    const setup = async (six: object | 'unreadable', eight: object) => {
+    const setup = async (body: readonly string[], six: object | 'unreadable') => {
+      writeFileSync(log, '')
       const cases = [`  "api repos/o/r/pulls/7 --jq .body") printf '%s\\n' ${body.map(line => `'${line}'`).join(' ')};;`,
-        issue('x/y/issues/5', {}), issue('x/y/issues/6', six), issue('o/r/issues/8', eight)]
+        issue('x/y/issues/5', {}), issue('x/y/issues/6', six)]
       const gh = program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow').replace('  *) for arg;', `${cases.join('\n')}\n  *) for arg;`)}`)
       await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: gh }, feishu: undefined }), [], [])
     }
     const merged = { pull_request: { merged_at: '2026-12-20T13:47:38Z' } }, open = { pull_request: { merged_at: null } }
-    await setup(open, merged)
+    // As in sonle5/dsh-superagent-prototype#248, the sentence saying merges first refers to x/y#6, named in the sentence
+    // before it. The body also names issue x/y#5, this pull request as o/r#7, and #9, a number in another repository.
+    const dependent = ['Refs x/y#5 and its compiler PR, x/y#6 (head `c78064fb`).', 'That PR merges first, and this one', 'right after it. See #9 and o/r#7.']
+    await setup(dependent, open)
     await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stdout: '',
-      stderr: expect.stringContaining('x/y#6, which this pull request says merges first, has not merged') })
-    await setup(merged, open)
-    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('o/r#8, which this pull request says merges first, has not merged') })
-    await setup('unreadable', merged)
-    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('could not read x/y#6') })
-    await setup(merged, merged)
-    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+      stderr: expect.stringContaining('x/y#6 has not merged, and the body says another pull request merges first') })
     expect((await exec(shim, ['pr', 'review', '7', '--request-changes', '-b', 'Waits for x/y#6'])).stdout).toContain('pr|review|7|--request-changes|')
+    await setup(['x/y#6 must merge first.'], open)
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('x/y#6 has not merged') })
+    await setup(dependent, 'unreadable')
+    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('could not read x/y#6') })
+    await setup(dependent, merged)
+    expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
     expect(readFileSync(log, 'utf8')).toContain('api repos/x/y/issues/5 --jq')
-    expect(readFileSync(log, 'utf8')).not.toContain('issues/9')
-    // A period inside a word, as in a file or repository name, does not end the sentence that says merges first.
-    const dotted = [`  "api repos/o/r/pulls/7 --jq .body") printf '%s\\n' 'Refs x/y.z#6 (it changes prompts.json), which merges first.';;`, issue('x/y.z/issues/6', open)]
-    program(join(dir, 'gh-agent'), `echo "$*" >> ${log}\n${headOf('alice', 'web-flow').replace('  *) for arg;', `${dotted.join('\n')}\n  *) for arg;`)}`)
-    await expect(exec(shim, ['pr', 'review', '7', '--approve'])).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('x/y.z#6, which this pull request says merges first, has not merged') })
+    expect(readFileSync(log, 'utf8')).not.toMatch(/repos\/o\/r\/issues\/[79] /)
+    // The body of the pull request that merges first, as in sonle5/nexus-compiler#790, names the one that merges after it,
+    // and so can a body that says nothing merges first; neither waits for that pull request.
+    for (const body of [['The skill PR is x/y#6; this one merges first, then it.'], ['This PR must merge', 'first; x/y#6 follows.'], ['Refs x/y#6.']]) {
+      await setup(body, open)
+      expect((await exec(shim, ['pr', 'review', '7', '--approve'])).stdout).toContain('pr|review|7|--approve|')
+      expect(readFileSync(log, 'utf8')).not.toContain('issues/6')
+    }
   })
   it('refuse an approval while a head-commit check that is no review gate fails or still runs', async () => {
     const shim = join(workerBin(dir), 'gh')
