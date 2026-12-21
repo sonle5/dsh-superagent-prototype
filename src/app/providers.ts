@@ -192,7 +192,7 @@ function profileFor(input: ProviderInput, existing: JsonRecord | undefined): Jso
   const compat = input.api === 'openai-completions'
     ? { maxTokensField: input.baseURL.includes('onenexus') ? 'max_tokens' : 'max_tokens',
       supportsReasoningEffort: input.models.some(model => model.reasoning),
-      thinkingFormat: input.baseURL.includes('onenexus') ? 'qwen' : 'openai' }
+      thinkingFormat: 'openai' }
     : undefined
   return {
     ...existing ?? {},
@@ -205,7 +205,7 @@ function profileFor(input: ProviderInput, existing: JsonRecord | undefined): Jso
   }
 }
 
-function protectedProfile(id: string, profile: JsonRecord, credentialRef: string, baseURL: string): JsonRecord {
+function protectedProfile(profile: JsonRecord, credentialRef: string, baseURL: string): JsonRecord {
   const compat = profile.api === 'openai-completions'
     ? {
         ...isRecord(profile.compat) ? profile.compat : {},
@@ -214,7 +214,7 @@ function protectedProfile(id: string, profile: JsonRecord, credentialRef: string
           && profile.models.some(model => isRecord(model) && isRecord(model.reasoningEfforts)),
         thinkingFormat: isRecord(profile.compat) && typeof profile.compat.thinkingFormat === 'string'
           ? profile.compat.thinkingFormat
-          : id === 'one-nexus' ? 'qwen' : 'openai',
+          : 'openai',
       }
     : undefined
   return {
@@ -349,14 +349,16 @@ const PRESET_PROFILES: Record<ProxyPreset, JsonRecord> = {
     ],
     compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'openai' },
   },
+  // OneNexus can refuse a dsv41f request asking for more than 65,536 output tokens, and one carrying the qwen format's
+  // top-level `enable_thinking` field, so One Nexus sends OpenAI's `reasoning_effort` and caps output like Claude.
   'one-nexus': {
     displayName: 'One Nexus',
     models: [
       { id: 'glm-5.3', name: 'GLM 5.3', contextWindow: 330000, maxTokens: 65000, input: ['text'],
         reasoningEfforts: reasoningEfforts() },
-      { id: 'dsv41f', name: 'DeepSeek V4.1 Flash', input: ['text'], reasoningEfforts: reasoningEfforts() },
+      { id: 'dsv41f', name: 'DeepSeek V4.1 Flash', maxTokens: 65000, input: ['text'], reasoningEfforts: reasoningEfforts() },
     ],
-    compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'qwen' },
+    compat: { maxTokensField: 'max_tokens', supportsReasoningEffort: true, thinkingFormat: 'openai' },
   },
 }
 
@@ -421,7 +423,7 @@ async function setProxiedProfiles(
       ...Object.entries(build(credentialRef)).map(([id, value]) => ({ op: 'set', path: ['providers', id], value })),
       ...unset.map(id => ({ op: 'unset', path: ['providers', id] })),
       ...unprotected.map(([id, profile]) => ({
-        op: 'set', path: ['providers', id], value: protectedProfile(id, profile, credentialRef, proxy.baseURL),
+        op: 'set', path: ['providers', id], value: protectedProfile(profile, credentialRef, proxy.baseURL),
       })),
     ],
     expectedRevision,
