@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { PromptConfigSchema, defaultPrompts } from '../src/app/prompts.ts'
+import { PromptConfigSchema, Prompts, defaultPrompts } from '../src/app/prompts.ts'
+import { Store } from '../src/app/store.ts'
 import { ExecutorConfigSchema, PolicyConfigSchema } from '../src/policy.ts'
 import { githubKind } from '../src/sources/github.ts'
 
@@ -38,6 +39,16 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench')
   expect(prompts.skills['compiler-bench']).toContain('CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB")')
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
+})
+
+it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
+  // The README has the deployment set promptMaxChars to this; above it, saving prompts.json fails with promptTooLong.
+  const PROMPT_MAX_CHARS = 250_000
+  const state = mkdtempSync(join(tmpdir(), 'supercompiler-prompts-')), store = new Store(join(state, 'db'))
+  try {
+    const saved = new Prompts(store, () => Number.MAX_SAFE_INTEGER, () => undefined, () => true).validate(json('prompts.json'))
+    expect(JSON.stringify(saved).length).toBeLessThanOrEqual(PROMPT_MAX_CHARS)
+  } finally { store.close(); rmSync(state, { recursive: true, force: true }) }
 })
 
 /** Runs prepare.sh with stub `gh`, `git`, `kubectl` and `setsid` that log their arguments, on an issue body and a cluster index. */
@@ -1035,6 +1046,18 @@ it('the skill states the facts sonle5/sglang#56\'s lead lacked: gains on the fin
     '`cb build` and `cb submit` read turn 0\'s record (`$ROOT/session/allocation.json`), which turn 0 writes as it ends']) expect(skill).toContain(fact)
   for (const removed of ['sonle5/sglang#51\'s held 4 of its 8 GPUs', 'Once turn 0 is done, run the session']) expect(skill).not.toContain(removed)
   expect(skill).not.toMatch(/(baseline_scale|baseline_gain|unbilled|hours_to_end|job_seconds)[^\n]*\b(withdraw it|keep it|should|must|stop when)\b/)  // facts, never a rule
+})
+
+it('the skill states that a submit survives its client and where a lost line is read back (dsh-superagent-prototype#249)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  // sonle5/sglang#56: a host restart and a killed shell job cut three `cb submit` clients; each submit ran on to its row in
+  // turns.jsonl, and the workers read their lost lines back there. Facts only: what runs on, and where its line is.
+  for (const fact of ['A submit runs in the compiler\'s pod and does not end with its client: when the client ends first (its shell job killed, or a host restart), the submit runs on to its row',
+    '`cb status`\'s `lines` shows it holding or waiting in its pair\'s line meanwhile', 'Its JSON line is then its row in `$ROOT/session/turns.jsonl` (`pod cat`)',
+    'the last row with no `judged_in` whose `candidate` is the sha256 of the forward it sent (null with none), on its `digest` and `launch`',
+    'That row is the JSON line but for `judged` and `flips`, which the lost line takes with it and no later line carries again',
+    'every judged row is in `turns.jsonl` with its `judged_in`, and `cb status`\'s `flips` lists every flip']) expect(skill).toContain(fact)
+  expect(skill).not.toMatch(/does not end with its client[^\n]*\b(resubmit|submit it again|should|must)\b/)  // a fact, never a rule
 })
 
 it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {
