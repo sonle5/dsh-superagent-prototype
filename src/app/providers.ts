@@ -508,7 +508,9 @@ export interface ProxySyncResult {
  * `codex-<prefix>` for an OpenAI one, and unset account profiles whose account is gone, so Eval and Executor can pick a
  * specific account. While the proxy's shared Anthropic pool has no account and Anthropic accounts have their own
  * profiles, the pooled `claude` profile is unset with them, since every account is reachable only through its own profile.
- * An account reported without models keeps the profile it has.
+ * A profile lists the models its account serves, and a model it already lists keeps its entry, so limits a person set in
+ * the provider form stay; a newly served model gets its default entry. An account reported without models keeps the
+ * profile it has.
  * @returns The account provider ids added.
  */
 async function syncAccountProviders(fleet: ProxyFleet, deployment: string, target: FleetNativeTarget, proxy: ModelProxyView): Promise<string[]> {
@@ -525,10 +527,17 @@ async function syncAccountProviders(fleet: ProxyFleet, deployment: string, targe
   const accounts = listed.filter(({ models }) => models.length > 0)
   const build = (credentialRef: string) => Object.fromEntries(accounts.map(({ provider, account, models }) => {
     const { name, profile } = ACCOUNT_PROFILES[provider]
-    return [accountProviderId(provider, account.prefix), {
+    const id = accountProviderId(provider, account.prefix)
+    const existing = profiles[id]?.models
+    const entries = new Map((Array.isArray(existing) ? existing : []).flatMap(model =>
+      isRecord(model) && typeof model.id === 'string' ? [[model.id, model] as const] : []))
+    return [id, {
       ...structuredClone(profile),
       displayName: `${name} · ${account.name}`,
-      models: models.map(model => ({ ...structuredClone(model), id: `${account.prefix}/${String(model.id)}` })),
+      models: models.map(model => {
+        const modelId = `${account.prefix}/${String(model.id)}`
+        return entries.get(modelId) ?? { ...structuredClone(model), id: modelId }
+      }),
       api: 'openai-completions', baseURL: proxy.baseURL, apiKeyEnv: credentialRef,
     } satisfies JsonRecord]
   }))

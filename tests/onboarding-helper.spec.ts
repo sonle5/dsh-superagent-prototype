@@ -702,18 +702,18 @@ it('lists each OpenAI account with its plan, own prefix and the chat models the 
   // An OpenAI account may reuse an Anthropic account's prefix: the two serve no model id in common.
   expect(result.patches).toEqual([{ name: 'codex-1a2b3c4d-bob@example.com-plus.json', prefix: 'bob' },
     { name: 'codex-5e6f7a8b-carol@example.com-free.json', prefix: 'carol' }])
-  // Each account lists only its own prefixed models, sized for its plan, without the review and image models or a model
-  // the definitions do not size.
+  // Each account lists only its own prefixed models, sized by the proxy's definitions whatever its plan, without the
+  // review and image models or a model the definitions do not size.
   expect(result.value.openaiAccounts).toEqual([
     { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false,
       prefix: 'bob', plan: 'plus', models: [
         { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', contextWindow: 272000, maxTokens: 128000, input: ['text', 'image'],
           efforts: ['low', 'max'] },
-        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 372000, maxTokens: 128000, input: ['text'], efforts: [] },
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
       ] },
     { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'auth-expired', sharedPool: false,
       prefix: 'carol', plan: 'free', models: [
-        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 372000, maxTokens: 128000, input: ['text'], efforts: [] },
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
       ] },
     { id: 'codex-7a8b9c0d-erin@example.com-pro.json', name: 'erin@example.com', state: 'connected', sharedPool: false,
       prefix: 'erin', plan: 'pro', models: [

@@ -63,10 +63,6 @@ SUBSCRIPTION_LOGINS = {
     "claude": {"login": "Claude", "account": "Anthropic"},
     "codex": {"login": "ChatGPT", "account": "OpenAI"},
 }
-# CLIProxyAPI's model definitions for ChatGPT accounts are those of the Pro plan, whose models it also serves a plan it
-# does not know. Its other plans serve these models with a smaller context window.
-CODEX_SMALLER_CONTEXT_PLANS = {"plus", "team", "business", "go", "free"}
-CODEX_SMALLER_CONTEXT = {"gpt-5.6-sol": 372000, "gpt-5.6-terra": 372000, "gpt-5.6-luna": 372000}
 # Codex's own approval-review model, which every ChatGPT plan serves; it is not offered to deployments.
 CODEX_REVIEW_MODEL = "codex-auto-review"
 ACCOUNT_STATES = ("missing", "sign-in-required", "auth-expired", "connected")
@@ -932,8 +928,9 @@ def subscription_accounts(state, provider, force_prefix):
 
 def subscription_models(state, accounts):
     """Give each prefixed OpenAI account, of the triples from subscription_accounts, `models`: the chat models the proxy
-    serves it, in the proxy's order and without the prefix. The proxy's model definitions size each model; a model they
-    give no context window or output limit, such as an image model, is left out."""
+    serves it, in the proxy's order and without the prefix. The proxy's model definitions, the Pro plan's, size each
+    model, though another plan may serve it with a smaller context window; a model they give no context window or output
+    limit, such as an image model, is left out."""
     prefixed = [account for account, _expires, _refresh in accounts if account["prefix"]]
     if not prefixed:
         return
@@ -943,7 +940,6 @@ def subscription_models(state, accounts):
     for account in prefixed:
         query = urllib.parse.urlencode({"name": account["id"]})
         served = management_request(state, "GET", f"/credentials/models?{query}")
-        smaller = account.get("plan", "").lower() in CODEX_SMALLER_CONTEXT_PLANS
         models = []
         for item in served.get("models", []):
             served_id = item.get("id") if isinstance(item, dict) else None
@@ -956,8 +952,6 @@ def subscription_models(state, accounts):
             if model_id == CODEX_REVIEW_MODEL or not isinstance(context, int) or not isinstance(output, int) \
                     or context <= 0 or output <= 0:
                 continue
-            if smaller and model_id in CODEX_SMALLER_CONTEXT:
-                context = min(context, CODEX_SMALLER_CONTEXT[model_id])
             name, modalities = item.get("display_name"), definition.get("supportedInputModalities")
             image = isinstance(modalities, list) and "image" in modalities
             thinking = definition.get("thinking") if isinstance(definition.get("thinking"), dict) else {}
