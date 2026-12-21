@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { z } from 'zod'
+import { SubscriptionAccount } from '../src/app/fleet.ts'
 
 const script = join(import.meta.dirname, '..', 'scripts', 'dsh-superagent-onboard')
 
@@ -626,9 +628,9 @@ it('gives each unprefixed Anthropic account its own stable model prefix while th
   ])
 })
 
-it('lists each OpenAI account with its plan and own prefix, apart from the Anthropic pool', () => {
+it('lists each OpenAI account with its plan, own prefix and the chat models the proxy serves it, apart from the Anthropic pool', () => {
   const result = JSON.parse(execFileSync('python3', ['-c', [
-    'import json, runpy, tempfile',
+    'import json, runpy, tempfile, urllib.parse',
     'from pathlib import Path',
     `module = runpy.run_path(${JSON.stringify(script)})`,
     'overrides = module["model_proxy_status"].__globals__',
@@ -641,12 +643,30 @@ it('lists each OpenAI account with its plan and own prefix, apart from the Anthr
     'overrides["allocate_model_proxy_port"] = lambda _login, _state, _start, _end: 8317',
     'overrides["systemctl_state"] = lambda _unit: "active"',
     'patches = []',
+    // The proxy's model definitions are the Pro plan's.
+    'definitions = [',
+    '    {"id": "gpt-6.1-sol", "context_length": 272000, "max_completion_tokens": 128000,',
+    '     "thinking": {"levels": ["low", "max"]}, "supportedInputModalities": ["text", "image"]},',
+    '    {"id": "gpt-5.6-sol", "context_length": 921000, "max_completion_tokens": 128000, "supportedInputModalities": ["text"]},',
+    '    {"id": "codex-auto-review", "context_length": 272000, "max_completion_tokens": 128000},',
+    '    {"id": "gpt-image-2"},',
+    ']',
+    'served = {',
+    '    "codex-1a2b3c4d-bob@example.com-plus.json": [{"id": "gpt-6.1-sol"},',
+    '        {"id": "bob/gpt-6.1-sol", "display_name": "GPT 6.1 Sol"}, {"id": "bob/gpt-5.6-sol", "display_name": "GPT 5.6 Sol"},',
+    '        {"id": "bob/codex-auto-review"}, {"id": "bob/gpt-image-2"}, {"id": "bob/gpt-7-unsized"}],',
+    '    "codex-5e6f7a8b-carol@example.com-free.json": [{"id": "carol/gpt-5.6-sol", "display_name": "GPT 5.6 Sol"}],',
+    '    "codex-7a8b9c0d-erin@example.com-pro.json": [{"id": "erin/gpt-5.6-sol"}],',
+    '}',
     'def management_request(_state, method, suffix, body=None):',
     '    if suffix == "/config/access/api-keys": return []',
     '    if suffix == "/config/api-keys/openai-compatibility": return []',
     '    if method == "PATCH" and suffix == "/credentials/fields":',
     '        patches.append(body)',
     '        return {"status": "ok"}',
+    '    if suffix == "/routing/model-definitions/codex": return {"channel": "codex", "models": definitions}',
+    '    if suffix.startswith("/credentials/models?"):',
+    '        return {"models": served[urllib.parse.parse_qs(suffix.split("?", 1)[1])["name"][0]]}',
     '    raise AssertionError(suffix)',
     'overrides["management_request"] = management_request',
     'with tempfile.TemporaryDirectory() as base:',
@@ -663,6 +683,9 @@ it('lists each OpenAI account with its plan and own prefix, apart from the Anthr
     '    (auth / "codex-5e6f7a8b-carol@example.com-free.json").write_text(json.dumps({',
     '        "type": "codex", "email": "carol@example.com", "plan_type": "free", "access_token": "opaque",',
     '        "expired": "2026-01-01T00:00:00Z"}))',
+    '    (auth / "codex-7a8b9c0d-erin@example.com-pro.json").write_text(json.dumps({',
+    '        "type": "codex", "email": "erin@example.com", "prefix": "erin", "plan_type": "pro", "access_token": "opaque",',
+    '        "expired": "2099-01-01T00:00:00Z"}))',
     '    (auth / "codex-9c0d1e2f-dave@example.com-pro.json").write_text(json.dumps({',
     '        "type": "codex", "email": "dave@example.com", "prefix": "dave", "disabled": True, "access_token": "opaque"}))',
     '    value = module["model_proxy_status"]({',
@@ -679,12 +702,26 @@ it('lists each OpenAI account with its plan and own prefix, apart from the Anthr
   // An OpenAI account may reuse an Anthropic account's prefix: the two serve no model id in common.
   expect(result.patches).toEqual([{ name: 'codex-1a2b3c4d-bob@example.com-plus.json', prefix: 'bob' },
     { name: 'codex-5e6f7a8b-carol@example.com-free.json', prefix: 'carol' }])
+  // Each account lists only its own prefixed models, sized by the proxy's definitions whatever its plan, without the
+  // review and image models or a model the definitions do not size.
   expect(result.value.openaiAccounts).toEqual([
     { id: 'codex-1a2b3c4d-bob@example.com-plus.json', name: 'bob@example.com', state: 'connected', sharedPool: false,
-      prefix: 'bob', plan: 'plus' },
+      prefix: 'bob', plan: 'plus', models: [
+        { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', contextWindow: 272000, maxTokens: 128000, input: ['text', 'image'],
+          efforts: ['low', 'max'] },
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
     { id: 'codex-5e6f7a8b-carol@example.com-free.json', name: 'carol@example.com', state: 'auth-expired', sharedPool: false,
-      prefix: 'carol', plan: 'free' },
+      prefix: 'carol', plan: 'free', models: [
+        { id: 'gpt-5.6-sol', name: 'GPT 5.6 Sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
+    { id: 'codex-7a8b9c0d-erin@example.com-pro.json', name: 'erin@example.com', state: 'connected', sharedPool: false,
+      prefix: 'erin', plan: 'pro', models: [
+        { id: 'gpt-5.6-sol', name: 'gpt-5.6-sol', contextWindow: 921000, maxTokens: 128000, input: ['text'], efforts: [] },
+      ] },
   ])
+  // The gateway and the Desktop read accounts with this schema, which keeps every field the helper reports.
+  expect(z.array(SubscriptionAccount).parse(result.value.openaiAccounts)).toEqual(result.value.openaiAccounts)
   expect(result.value.anthropicAccounts).toEqual([
     { id: 'claude-bob@example.com.json', name: 'bob@example.com', state: 'connected', sharedPool: false, prefix: 'bob' },
   ])
@@ -694,7 +731,7 @@ it('lists each OpenAI account with its plan and own prefix, apart from the Anthr
   expect(result.value.providers.find(item => item.id === 'claude')).toEqual({ id: 'claude', label: 'Anthropic', state: 'missing' })
   expect(result.value.authFiles.map(({ name, provider }) => [provider, name])).toEqual([
     ['claude', 'claude-bob@example.com.json'], ['codex', 'codex-1a2b3c4d-bob@example.com-plus.json'],
-    ['codex', 'codex-5e6f7a8b-carol@example.com-free.json']])
+    ['codex', 'codex-5e6f7a8b-carol@example.com-free.json'], ['codex', 'codex-7a8b9c0d-erin@example.com-pro.json']])
 })
 
 it('removes only an existing credential of the named subscription provider through the proxy management API', () => {
