@@ -2,7 +2,7 @@ set -eu
 # The Ticket ended (executor.finish, sonle5/nexus-compiler#482): post the final record, running final when there is none.
 M=$DSH_SUPERAGENT_DIR/.compiler-bench.json
 [ -f "$M" ] || { echo "finish: no .compiler-bench.json: prepare started no session"; exit 0; }
-eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") N=\(.issue)"' "$M")"
+eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") N=\(.issue.number)"' "$M")"
 [ -n "$CTX" ] && [ -n "$NS" ] || { echo "finish: .compiler-bench.json names no cluster: no turn 0 was started"; exit 0; }
 export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters} R=$DSH_SUPERAGENT_GITHUB_REPOSITORY ROOT CTX NS N
 # In the pod: done once final wrote its record, running while turn 0's or final's pid is compiler-bench, else idle; a running
@@ -18,7 +18,7 @@ S=$(kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$LOOK" sh
   printf %s "$DSH_SUPERAGENT_TOKEN_SPEND" | jq -r '"The Ticket ended. The model proxy metered \(.inputTokens) input and \(.outputTokens) output tokens for it in all, as of \(.asOf); the final record holds the spend as of its start (sonle5/nexus-compiler#482). Posted by the deployment\u0027s finish command."' |
   gh issue comment "$N" -R "$R" --body-file -; exit 0; }
 # Final runs for hours, so a detached waiter lets a running turn 0 or final end, runs final (--no-pause) unless one wrote
-# the record, and posts it or final.log's tail. Before its final it writes the Ticket meter's spend (#482 Change 6) to
+# the record, and posts it or final.log's tail. Before its final it writes the Ticket meter's spend (#482) to
 # session/token_spend.json, which final reads once, at its start.
 W=$(cat <<'EOF'
 pod() { s=$1; shift; kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$s" sh "$ROOT" "$@"; }
