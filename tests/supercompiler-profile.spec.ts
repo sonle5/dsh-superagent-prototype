@@ -1359,7 +1359,8 @@ function compilerCheckout(): string | undefined {
 }
 const COMPILER = compilerCheckout()
 
-/** The last nexus-compiler main this skill describes. None after it is deployed before the skill is gone (sonle5/nexus-compiler#874, part 9). */
+/** The last nexus-compiler main this skill describes: none after it is deployed before sonle5/nexus-compiler#874's part 9, which takes the
+ * skill out and the test below with it. */
 const DESCRIBED = '17245b785057b7e9d21395c0e8b70d5a812cbba8'
 
 it.skipIf(COMPILER === undefined)('quotes only errors nexus-compiler prints, at the commit the skill describes (nexus-compiler#729)', () => {
