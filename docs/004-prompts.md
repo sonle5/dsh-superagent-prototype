@@ -4,10 +4,11 @@ This document explains what the agents read, what a team can edit, and when chan
 
 ## What a team writes
 
-A team can edit three team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings.
+A team can edit four team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings.
 
 | Section | Holds |
 | --- | --- |
+| Goal | What a Ticket's work is for, how it is judged, and its limits, for the Executor and each of its subagents; empty by default |
 | Communication | When to message people, how messages read, the line that begins every GitHub message (`This is by an automated agent, not a human` by default), how to handle reviews, and which ordinary accounts are review bots |
 | Ticket scope | When a Ticket goes on and when it stops with a draft |
 | Delivery requirements | Evidence in pull requests, the auto-merge condition with its line threshold, and the commit author; without one, the Executor commits as the agent account's no-reply address |
@@ -48,7 +49,7 @@ The main Session can read affected part and section names in `orchestrator_read 
 The system prompt is assembled in this order:
 
 1. Shared instructions and the role.
-2. The three team sections.
+2. The team sections: the goal, for an Executor only, then communication, Ticket scope and delivery requirements.
 3. Subscriptions and replies.
 4. Dispatch for the main Session, or work instructions for an Executor.
 5. `runtime/admission`, for the main Session only.
@@ -61,6 +62,8 @@ Admission instructions come from `prompts/admission.md`. They describe proactive
 The environment section gives the main Session deployment-wide values and each Executor its Ticket-specific values. The Policy section is regenerated from settings on every model request. It contains the Policy version, accept mode, the explicit-request exemption, and enabled rules as `- <name> (<id>): <instruction>`, or a statement that none is enabled. It is last so a Policy change leaves the preceding prompt text unchanged.
 
 Executors also read DeepSeek Harness's coding prompt and the repository's `AGENTS.md`; the main Session does not. An inferred Ticket adds a final note limiting its Executor to the matched rules. Assignments and incoming messages arrive inline as Trigger cards, with resource pointers only for truncated content.
+
+An Executor's subagents, and theirs, read DeepSeek Harness's own prompt for a subagent, what the agent that started them wrote, and the goal section. They read no other section, so what every agent of a Ticket must know belongs in the goal. These sections are part of the system prompt, which DeepSeek Harness sends with every model request, also after it compacted the conversation.
 
 Executors work unattended. Their tools exclude those that ask a person, present UI to them or change the profile, such as `ask_user_question`, `present` and `plugin_manager`.
 
