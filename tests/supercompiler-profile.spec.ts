@@ -463,6 +463,11 @@ it('prepare writes the marker as one line of JSON', { timeout: 30_000 }, () => {
   expect(JSON.parse(run.marker).root).toBe('/data/sc-run/supercompiler/tune-1')
 })
 
+/** The Ticket's marker as prepare.sh writes it (sonle5/dsh-superagent-prototype#276) and, with `recorded`, the agent adds the cluster it started turn 0 on. */
+let prepared: string | undefined
+const ticketMarker = (recorded: boolean): string => JSON.stringify({ ...JSON.parse(prepared ??= runPrepare(issue('2.5')).marker) as object,
+  ...recorded ? { cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc' } : {} })
+
 /**
  * Runs finish.sh once a Ticket ended, with stub `gh`, `kubectl`, `setsid` and `sleep` and the real `perl`, against a local pod
  * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
@@ -481,9 +486,7 @@ function runFinish({ final = undefined as string | undefined, busy = 0, agentFai
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
-  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
-    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, ...recorded ? { cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc' } : {},
-    chip: 'mi355x', engine_commit: null }))
+  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), ticketMarker(recorded))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
   if (snapshot !== undefined) writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
