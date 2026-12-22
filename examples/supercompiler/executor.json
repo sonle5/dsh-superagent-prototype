@@ -9,7 +9,6 @@
   "spend": "",
   "silenceMinutes": 0,
   "wake": "",
-  "wakeMinutes": 60,
   "blockedCommands": [
     "docker",
     "podman",

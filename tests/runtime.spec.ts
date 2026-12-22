@@ -940,31 +940,41 @@ it('reads resources recorded under the pre-vocabulary names', async () => {
   expect(await runTool(sessionId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
-it('keeps a waiting worker\'s wake, with its first read, through a restart, and wakes the worker on a change after it (#224)', async () => {
-  const wake = 'sh wake.sh'
+it('keeps an open ticket\'s wake and its cursor through a restart, and goes on with the turn a wake opened that the restart cut off (#224)', async () => {
+  const wake = 'sh wake.sh', command = `sh -c ${wake}`
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, wake, wakeMinutes: 0 } })
-  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"reserved"}]}'
+  answers[command] = 'cursor: 7'
   const { ticket, sessionId } = await acceptedTicket()
-  // The worker's turn ends with nothing running: it is reported waiting, and its wake takes its first read.
-  const agent = agents.get(sessionId)!
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
-  await runtime.idle()
-  const stored = () => runtime.store.db.prepare('SELECT value FROM effect WHERE kind = ? AND key = ?').get('wake', ticket.id) as { value: string } | undefined
-  expect(JSON.parse(stored()!.value)).toMatchObject({ read: { output: answers[`sh -c ${wake}`] } })
+  const turnEnds = async () => {
+    const agent = agents.get(sessionId)!
+    agent.status = 'idle'
+    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
+    await runtime.idle()
+  }
+  const sinces = () => vi.mocked(subprocess.spawn).mock.calls.map(([spec]) => spec as { argv: string[]; env?: Record<string, string> })
+    .filter(spec => spec.argv.join(' ') === command).map(spec => spec.env?.DSH_SUPERAGENT_WAKE_SINCE)
+  const passes = async (host: Runtime, minutes: number) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + minutes * 60_000 })
+    try { await host.idle() } finally { vi.useRealTimers() }
+  }
+  await turnEnds()
   const next = await restart()
   await next.ready
-  // The wake waits on in the store, and the block it reads ends while the deployment is down.
-  expect(next.effects.pending('wake', ticket.id)).toBe(true)
-  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"done","judged":[3]}]}'
-  deliveries.mockClear()
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3 * 60_000 })
-  try { await next.idle() } finally { vi.useRealTimers() }
-  expect(relays(sessionId).map(item => item.text)).toEqual([expect.stringMatching(new RegExp('^The deployment\'s wake check \\(executor\\.wake\\) '
-    + 'reads a change since your last turn ended, by \\S+; no subagent or shell job of yours runs now\\.\\nAt \\S+ it read:\\n.*"reserved".*\\n'
-    + 'At \\S+ it reads:\\n.*"done","judged":\\[3\\].*$'))])
-  expect(next.effects.pending('wake', ticket.id)).toBe(false)
+  // The worker had nothing left to do: it keeps its Assignment, and its wake waits on, with the cursor.
+  expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['running'])
+  answers[command] = 'cursor: 8\nturn 3 banked'
+  deliveries.mockClear(); vi.mocked(subprocess.spawn).mockClear()
+  await passes(next, 3)
+  expect(sinces()).toEqual(['7'])
+  expect(relays(sessionId).map(item => item.text)).toEqual([expect.stringMatching(/^The deployment's wake check \(executor\.wake\) found, at \S+:\nturn 3 banked$/)])
+  // The restart comes while the woken worker acts on the change: its work goes on, and it hears of the change once.
+  answers[command] = 'cursor: 8'
+  const last = await restart()
+  await last.ready; await last.idle()
+  expect(last.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
+  expect(relays(sessionId).map(item => item.text).filter(text => String(text).includes('turn 3 banked'))).toHaveLength(1)
+  expect(relays(sessionId).at(-1)!.text).toContain('The host restarted during this ticket')
 })
 
 it('leaves waiting and blocked assignments alone after a restart and keeps blocked workers paused', async () => {

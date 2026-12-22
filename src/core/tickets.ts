@@ -14,8 +14,9 @@ const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a)
 function markSteered(ticket: Ticket, via: 'thread' | 'session', at: string): void {
   ticket.steered = { ...ticket.steered, at: ticket.steered?.at ?? at, [via]: true }
 }
-/** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
-export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
+/** Whether an Input is a message no person wrote, such as CI's, a bot's, the main Session's note, or a wake's. */
+export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || input?.kind === 'wake'
+  || (input?.kind === 'trigger' && !input.human)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
@@ -415,14 +416,15 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * Give an open ticket's Executor a fact as a note Input, such as what another ticket found; it grants nothing (see `TicketInput`).
+   * Give an open ticket's Executor a fact as an Input, such as what another ticket found or its wake read; it grants nothing
+   * (see `TicketInput`).
    * @throws UserError when the ticket is unknown or has ended.
    */
-  note(ticketId: string, text: string): Ticket {
+  note(ticketId: string, text: string, kind: 'note' | 'wake' = 'note'): Ticket {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     const at = this.now()
-    this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
+    this.addInput(ticket, { id: key('input', ticketId, kind, at, text), kind, text, at })
     return this.require(ticketId)
   }
   /**

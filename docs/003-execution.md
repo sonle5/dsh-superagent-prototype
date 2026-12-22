@@ -44,14 +44,18 @@ At handoff, subagents stop. Shell jobs, such as a server offered for review, may
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
-### Waking a worker reported waiting
+### Telling a worker what changed
 
-A Ticket reported waiting stays open with nothing of its Executor's running, and only an Input or a person wakes it. Two settings, both off by default, wake it too. When either is set, each waiting Report arms a wake for its Ticket, kept in the effect queue, so a restart keeps it.
+Two settings, both off by default, tell the Executor of an open Ticket what changed around its work. When either is set, each launch and each waiting Report arms a wake for the Ticket. It is kept in the effect queue, so a restart keeps it, and it looks every two minutes until the Ticket ends.
 
-- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes, every two minutes. Its first output after the Report is kept. A later output that differs wakes the Executor, with both outputs and their times. A failed run wakes no one.
-- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since the Report, the Executor is woken at the next look, with what the check read, or that it failed or is not set.
+- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The first line of its output is `cursor: <text>`, the point it read up to, and each line after it is a change. `DSH_SUPERAGENT_WAKE_SINCE` gives it the cursor of its last look that reached the Executor, empty at the first, so it prints what changed since. With no change it prints its cursor alone, and nothing is sent.
+- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since a waiting Report, with no turn, subagent or shell job of the Executor's running.
 
-The wake message states what changed, never what to do. The wake waits while a subagent or a shell job of the Executor's runs, whose end wakes it, and it is dropped once the Ticket ends, the Executor runs again, or an Input is on its way; the next turn that ends waiting arms another. A wake reaches the Executor once, whatever retries its effect takes.
+What a look finds is an Input of the Ticket (`wake`). An Executor at work reads it at its next step. An idle one is woken by it, also while its subagents or shell jobs still run, in the slot they hold. The message states what changed, never what to do.
+
+The wake does not look while an Input is on its way, after a handoff to a person, or while the Executor's turn waits for its model provider. The cursor moves only with a message, so what changed meanwhile comes in one message afterwards. A check that fails shows in the `wake` health entry, and the Executor is told once it failed for ten minutes.
+
+The end of a turn that only wakes opened relays nothing to the main Session: what the Executor last said stays as the Ticket's latest Report. To tell people something, the Executor reports it.
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
@@ -260,7 +264,7 @@ Running Assignments end with "host restarted" and new ones start, oldest Ticket 
 
 A host stop records, for each loaded worker that runs an Assignment, the shell jobs its Session ran and its subagents that worked or ran shell jobs, with theirs (at the bundle's default subagent depth of 1, the worker's own children) (`stopped-work:<ticket>` in the store), before it stops them. The restart's Input names them. Each of those subagents is sent its own facts from the worker once the worker launches again, which resumes it with its history (DSH's cold resume); a refused resume marks the `worker` health entry. A host that ended without its shutdown records nothing, and the Input says so.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A Ticket's wake, with its cursor, waits on in the effect queue.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

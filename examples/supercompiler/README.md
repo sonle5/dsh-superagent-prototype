@@ -49,12 +49,13 @@ A comment that names the path counts as the record posted, whoever wrote it. A f
 
 ## Waking the agent
 
-When the lead's turn ends with no subagent or shell job running and the Ticket open, it is reported waiting, and the executor wakes it again on its own (sonle5/dsh-superagent-prototype#224):
+`wake.sh` is the executor's wake check (`executor.wake`, sonle5/nexus-compiler#869). From the Ticket's launch to its handoff the executor runs it every 2 minutes, also while the lead, its subagents and its shell jobs work. What it prints reaches a working lead at its next step, and opens a turn for an idle one ([003 Execution](../../docs/003-execution.md)).
 
-- **On a change:** `wake.sh`, the executor's wake check, runs `compiler-bench status`, which books nothing, in the recorded cluster's pod every 2 minutes and prints one line of it: each block's `status`, and the turns it `judged` once it ended; whether turn 0 is recorded and which of its steps failed; the state of turn 0's rest and of its points; whether the session's booking is held; the final's reservation held now (`final`, sonle5/nexus-compiler#772), with its status, which turns `open` at its start, and its window; and the final's pause for the lead's keep or redo of each run (`final_pause`, sonle5/nexus-compiler#787), with its status, when it opened and when it ends, so a paused final wakes the lead at the next read. When the line differs from its first after the report, the lead is woken with both lines and their times. The spend, the idle GPU-hours and other workloads' claims are not in the line, so they wake no one. A failed read, such as a pod that does not answer, wakes no one either. Before the marker names a cluster, the line is the same each time.
-- **On the timer:** 60 minutes after the report (`wakeMinutes`), when nothing else woke it, with what the check read.
+- **What changed:** it runs `compiler-bench changes`, which books nothing, on every connected cluster at once, each for at most a minute, and gives each line it prints with the cluster's name in front. What counts as a change is the compiler's to say. A last line names `compiler-bench view`, the page as it is now.
+- **What none of the compilers can tell:** a mark of the budget (50, 75, 90 or 100%) that several clusters passed together, since each counts only its own spend; a cluster connected since the last look; and a cluster that has not answered for 10 minutes, once, and once more when it does.
+- **The cursor** holds each cluster's own. A cluster that was not read keeps its last, so its changes come once it answers. When none answers, the check fails: the executor tells the lead once after 10 minutes, and the `wake` health entry shows it to people.
 
-A wake is kept in the deployment's effect queue, so a restart of the service keeps it. It waits while a subagent works, whose end wakes the lead, and goes once a person's message or another Input wakes the lead first.
+No timer wakes the lead (`wakeMinutes` stays 0), as the compiler also tells idle GPUs with what they are charged, the budget's marks and a booking's coming end. The check needs a compiler with the feature `changes`.
 
 ## Applying it on `dsh-superagent-cloud`
 
@@ -84,6 +85,7 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench resolve --help
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench test --help
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench view --help
+   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench changes --help
    ```
 
 4. Apply the settings through the Management API of the new deployment, as in [006 Deployment](../../docs/006-deployment.md). Run this on the Droplet as the deployment's user, with `port` and `state` set to the deployment's values:
