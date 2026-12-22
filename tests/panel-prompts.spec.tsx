@@ -13,8 +13,8 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()
   const names = all('.dt-prompt-nav .dt-nav-item > span').map(item => item.textContent)
-  expect(names.slice(0, 3)).toEqual(['沟通方式', '工单范围', '交付要求'])
-  expect(names.slice(3)).toEqual(Object.keys(builtInParts()).map(key => zh[`promptPart.${key}` as keyof typeof zh]))
+  expect(names.slice(0, 4)).toEqual(['目标', '沟通方式', '工单范围', '交付要求'])
+  expect(names.slice(4)).toEqual(Object.keys(builtInParts()).map(key => zh[`promptPart.${key}` as keyof typeof zh]))
   await type(field<HTMLTextAreaElement>(zh.promptBody), 'Custom communication rule')
   expect(text()).toContain('1 处修改')
   await click(tab(zh.promptViewFull))
@@ -29,6 +29,17 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   await click(zh.save)
   expect(server.prompts.current.config.communication).toBe('Second rule')
   expect(server.requests.some(request => request.path.startsWith(remote('settings/')))).toBe(false)
+})
+
+it('edits the goal, empty by default, which a ticket\'s agents read', async () => {
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  await click(all('.dt-prompt-nav .dt-nav-item').find(item => item.querySelector('span')!.firstChild?.textContent === zh['promptPart.goal'])!)
+  expect(field<HTMLTextAreaElement>(zh.promptBody).value).toBe('')
+  expect(text()).toContain(zh['promptReadBy.goal'])
+  await type(field<HTMLTextAreaElement>(zh.promptBody), 'Make it fast.')
+  await click(zh.save)
+  expect(server.prompts.current.config.goal).toBe('Make it fast.')
 })
 
 it('keeps a conflicting prompt draft, rebases it onto the newer version and saves on retry', async () => {

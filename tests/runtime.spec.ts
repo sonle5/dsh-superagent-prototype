@@ -2656,6 +2656,27 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   expect(guards.get('grandchild-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
 })
 
+it('holds the team\'s goal in the prompt of a worker and of each subagent under it, as saved now, and in no other Session\'s', async () => {
+  const { sessionId } = await acceptedTicket()
+  for (const [id, parent] of [['child-1', sessionId], ['grandchild-1', 'child-1'], ['child-2', 'someone-else']] as const) {
+    await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
+    agent.session.header = { parentSession: parent }
+    await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
+  }
+  const prompt = (id: string) => (sections.get(id)!.text as (context: object) => string)({})
+  // The team wrote none, and DSH leaves an empty section out of the prompt.
+  expect([prompt('child-1'), prompt('grandchild-1')]).toEqual(['', ''])
+  const { config, revision } = runtime.prompts.current()
+  // The text is read at each model request, so a save reaches the agents that already work.
+  runtime.prompts.save({ ...config, goal: 'Make ${{ it }} fast.' }, revision, 'panel')
+  expect([prompt('child-1'), prompt('grandchild-1')]).toEqual(['## Goal\nMake ${{ it }} fast.', '## Goal\nMake ${{ it }} fast.'])
+  expect(sections.get('child-1')!.interpolate).toBe(false)
+  expect(prompt(sessionId)).toContain('\n\n## Goal\nMake ${{ it }} fast.\n\n## Communication\n')
+  expect(prompt(runtime.masterId)).not.toContain('## Goal')
+  expect(sections.get('child-2')).toBeUndefined()
+})
+
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   // A follow-up reaches the worker mid-turn, and the process stops before a step took it: DSH disposes the worker's agent
