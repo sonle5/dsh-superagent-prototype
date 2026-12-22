@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { guides } from '../src/app/context.ts'
 import { Later } from '../src/app/effects.ts'
 import { boundedResultText, briefFailure, fallbackResultText, reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, coolingDown, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
@@ -641,6 +642,8 @@ describe('a worker whose work runs in the background', () => {
       + `ended and were killed: ${job} (pnpm test). Check what they were doing and continue the assignment.` })
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(wake))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
+    // Its prompt says so before it leaves a job running.
+    expect(guides.work).toContain('a job running 60 minutes after your turn ended is killed')
     // The woken turn reports; the ticket is not reported waiting meanwhile.
     expect(latestAssignment(ticket())?.report).toBeUndefined()
     expect(h.relays(h.runtime.masterId).some(relay => relay.kind === 'worker_report')).toBe(false)
