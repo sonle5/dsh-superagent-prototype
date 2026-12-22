@@ -37,12 +37,10 @@ const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for an ended ticket's finish command; it starts longer work detached. */
 const FINISH_TIMEOUT_MS = 10 * 60_000
 /**
- * How long a launch waits for its ticket's meter key, a worker for its spend so far, and an ended ticket for its meter spend,
- * from the gateway, which looks for what Tickets need every few seconds.
+ * How long a launch waits for its ticket's meter key, and an ended ticket for its meter spend, from the gateway, which looks for
+ * what Tickets need every few seconds.
  */
 const METER_TIMEOUT_MS = 2 * 60_000
-/** Maximum runtime for the spend command, which writes a live ticket's spend so far when its worker asks. */
-const SPEND_TIMEOUT_MS = 2 * 60_000
 /**
  * How often the wake of an open ticket looks (`executor.wake`, `executor.wakeMinutes`): it runs the wake command once a look,
  * and the timer's wake comes at the first look past its minutes.
@@ -50,6 +48,12 @@ const SPEND_TIMEOUT_MS = 2 * 60_000
 const WAKE_CHECK_MS = 2 * 60_000
 /** Maximum runtime for the wake command. */
 const WAKE_TIMEOUT_MS = 2 * 60_000
+/**
+ * How long a look waits for the gateway to read a metered ticket's spend so far. The gateway asks every few seconds, one deployment
+ * and one ticket after another, so a busy one can take longer: that look then runs the wake command without the spend, and the next
+ * one asks again.
+ */
+const WAKE_SPEND_MS = 20_000
 /** What the first line of the wake command's output starts with: the point it read up to, which its next look gets back. */
 const WAKE_CURSOR = 'cursor:'
 /** Character limit for the changes one look of the wake command tells a worker. */
@@ -668,27 +672,6 @@ export class DshExecutor implements Executor {
     if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(FINISH_TIMEOUT_MS)]), { env, label: `the finish command for ${ticket.execution.directory}`, timeoutMs: FINISH_TIMEOUT_MS })
-  }
-  /**
-   * Writes a live metered ticket's spend so far, which its worker asks for: the gateway reads it from the meter's ledger while
-   * the key stays, and the configured `executor.spend` command runs once with it in `DSH_SUPERAGENT_TOKEN_SPEND`, as the JSON
-   * the gateway read, with sh in the execution root and the ticket's execution environment variables, as the finish command
-   * runs, for at most `SPEND_TIMEOUT_MS`. Returns the spend.
-   * @throws Error when no spend command is set, the ticket has no meter key or ended, or the gateway could not read the spend
-   * or did not within `METER_TIMEOUT_MS`; CliError with the command's output when it fails.
-   */
-  async writeSpend(ticketId: string, signal: AbortSignal): Promise<TicketUsage> {
-    const command = this.host.store.settings().executor.spend.trim()
-    if (!command) throw new Error('No spend command is set, so nothing writes the spend')
-    const spend = await this.host.meters.read(ticketId, AbortSignal.any([signal, this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
-      .catch(meterTimeout('No gateway read the ticket\'s spend'))
-    const ticket = this.host.store.tickets.get(ticketId)
-    if (!ticket?.execution || !liveTicket(ticket)) throw new Error('Ticket ended; its finish command writes its spend')
-    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
-      DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(spend) }
-    await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([signal, this.host.lifetime,
-      AbortSignal.timeout(SPEND_TIMEOUT_MS)]), { env, label: `the spend command for ${ticket.execution.directory}`, timeoutMs: SPEND_TIMEOUT_MS })
-    return spend
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
@@ -1474,11 +1457,15 @@ export class DshExecutor implements Executor {
   /**
    * One run of the wake command for `ticket`, as the finish command runs, for at most `WAKE_TIMEOUT_MS`, with `since`, the cursor
    * its last look that told the worker printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
-   * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since.
+   * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. A metered ticket's spend so far, which the
+   * gateway reads while the key stays, is in `DSH_SUPERAGENT_TOKEN_SPEND`, as the finish command gets the ticket's whole spend; one
+   * the gateway cannot read within `WAKE_SPEND_MS` is left unset, as what changed matters without it.
    * @throws Error when the command fails, or its first line gives no cursor.
    */
   private async readWake(ticket: Ticket, command: string, since: string): Promise<{ cursor: string; changes: string }> {
-    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])), DSH_SUPERAGENT_WAKE_SINCE: since }
+    const env: Record<string, string> = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])), DSH_SUPERAGENT_WAKE_SINCE: since }
+    const spend = await this.host.meters.read(ticket.id, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(WAKE_SPEND_MS)])).catch(() => undefined)
+    if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
     const output = await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(WAKE_TIMEOUT_MS)]), { env, label: `the wake command for ${ticket.execution?.directory ?? ticket.id}`, timeoutMs: WAKE_TIMEOUT_MS })
     const [first = '', ...changes] = output.trim().split('\n')
