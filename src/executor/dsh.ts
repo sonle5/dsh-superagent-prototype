@@ -48,7 +48,11 @@ const METER_TIMEOUT_MS = 2 * 60_000
 const WAKE_CHECK_MS = 2 * 60_000
 /** Maximum runtime for the wake command. */
 const WAKE_TIMEOUT_MS = 2 * 60_000
-/** How long a look waits for the gateway to read a metered ticket's spend so far, before it runs the wake command without it. */
+/**
+ * How long a look waits for the gateway to read a metered ticket's spend so far. The gateway asks every few seconds, one deployment
+ * and one ticket after another, so a busy one can take longer: that look then runs the wake command without the spend, and the next
+ * one asks again.
+ */
 const WAKE_SPEND_MS = 20_000
 /** What the first line of the wake command's output starts with: the point it read up to, which its next look gets back. */
 const WAKE_CURSOR = 'cursor:'

@@ -876,7 +876,7 @@ it('the skill states the issue as the agent\'s context, the inputs it passes and
     'The root records which at its first run, and a rerun keeps that record, whatever it passes; turn 0\'s record repeats it in `budget.json` and `turn0.json` (`first`, beside `counted`)',
     'The Token budget is the one part of the issue the fixed parts read, since the meter needs it before your first model call',
     'It is required: the fixed parts take no default, so a branch the issue names, such as the fork\'s main, stands for the commit at its head when you read it',
-    'the deployment\'s spend and finish commands act on the cluster it names, and on none while it names none',
+    'the deployment\'s finish command acts on the cluster it names, and on none while it names none',
     'a cluster the issue names is where it starts the session; with none, the cluster turn 0 runs on, and each later turn\'s, is yours, from each cluster\'s state below, which can change while the session runs',
     'a cluster is reachable only while its `state` is `connected`, and serves the session only when its `chips` list the inputs\' `hardware`',
     'unless its root records it as the session\'s first (`--first`, Turn 0 above; feature `first_turn0`); one with a lock carried from another cluster counts either way']) expect(skill).toContain(fact)

@@ -1570,6 +1570,9 @@ it('gives every look of the wake check a metered ticket\'s spend so far, keeps i
   const timeout = AbortSignal.timeout.bind(AbortSignal), waits = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === 20_000 ? 50 : ms))
   try { await look(asked) } finally { waits.mockRestore() }
   expect(looks().slice(2)).toEqual([undefined, undefined, undefined])
+  // The read that look gave up on stays asked for until the gateway answers after all, which reaches no look.
+  await answer({ usage })
+  expect([looks().length, await meterWants()]).toEqual([5, { tickets: [] }])
   // The key stayed through the reads: the ticket's end still ends it.
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'end' }] }))
