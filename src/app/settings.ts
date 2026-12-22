@@ -21,9 +21,11 @@ import { KV } from '../kv.ts'
  */
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
-/** Executor settings that control shell execution paths, prepare, finish, spend and wake commands, the token budget, and command shims. */
+/** Executor settings that control shell execution paths, prepare, finish and wake commands, the token budget, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.finish, executor.tokenBudget,
-  executor.spend, executor.wake, executor.blockedCommands])
+  executor.wake, executor.commands, executor.blockedCommands])
+/** What the worker command shims are written from. */
+const shims = ({ executor, sources }: SettingsValue) => JSON.stringify([executor.commands, executor.blockedCommands, reviewGateNames(sources.github?.config)])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -192,12 +194,8 @@ export class Settings {
     })
     if (block === 'eval' || block === 'executor') await sessions.applyRoleModel(block === 'eval' ? 'orchestrator' : 'worker',
       block === 'eval' ? settings.eval.model : settings.executor.model)
-    // Rewrite worker command shims immediately when `blockedCommands` or the GitHub review gates change.
-    const blocked = settings.executor.blockedCommands
-    const gates = reviewGateNames(settings.sources.github?.config)
-    const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
-      || JSON.stringify(gates) !== JSON.stringify(reviewGateNames(old.sources.github?.config))
-    if (changed) await this.host.setup.writeShims(blocked, gates)
+    // Rewrite worker command shims immediately when what they are written from changes.
+    if (shims(old) !== shims(settings)) await this.host.setup.writeShims(settings)
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     for (const listener of this.listeners) listener(settings)

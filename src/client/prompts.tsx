@@ -139,7 +139,7 @@ function TeamEditor({ config, view, selected, onSelect, onEdit }: {
           {t('promptResetSection')}
         </Button>}
     </span></div>
-    <Hint>{t(isSkill(selected) ? 'promptReadBy.skill' : 'promptReadBy.both')}</Hint>
+    <Hint>{t(isSkill(selected) ? 'promptReadBy.skill' : selected === 'goal' ? 'promptReadBy.goal' : 'promptReadBy.both')}</Hint>
     {section && sectionUpdated(config, view.defaults, section) && <DefaultUpdated previous={previous} text={text} current={fallback ?? ''}
       onKeep={() => onEdit(withSectionBase(config, section, view.defaults.bases?.[section]))} onTake={reset} />}
     <textarea className="dt-textarea dt-mono dt-editor" spellCheck={false} aria-label={t('promptBody')} value={text}

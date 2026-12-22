@@ -44,20 +44,24 @@ At handoff, subagents stop. Shell jobs, such as a server offered for review, may
 
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
-### Waking a worker reported waiting
+### Telling a worker what changed
 
-A Ticket reported waiting stays open with nothing of its Executor's running, and only an Input or a person wakes it. Two settings, both off by default, wake it too. When either is set, each waiting Report arms a wake for its Ticket, kept in the effect queue, so a restart keeps it.
+Two settings, both off by default, tell the Executor of an open Ticket what changed around its work. When either is set, each launch and each waiting Report arms a wake for the Ticket. It is kept in the effect queue, so a restart keeps it, and it looks every two minutes until the Ticket ends.
 
-- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes, every two minutes. Its first output after the Report is kept. A later output that differs wakes the Executor, with both outputs and their times. A failed run wakes no one.
-- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since the Report, the Executor is woken at the next look, with what the check read, or that it failed or is not set.
+- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The first line of its output is `cursor: <text>`, the point it read up to, and each line after it is a change. `DSH_SUPERAGENT_WAKE_SINCE` gives it the cursor of its last look that reached the Executor, empty at the first, so it prints what changed since. With no change it prints its cursor alone, and nothing is sent.
+- **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since a waiting Report, with no turn, subagent or shell job of the Executor's running.
 
-The wake message states what changed, never what to do. The wake waits while a subagent or a shell job of the Executor's runs, whose end wakes it, and it is dropped once the Ticket ends, the Executor runs again, or an Input is on its way; the next turn that ends waiting arms another. A wake reaches the Executor once, whatever retries its effect takes.
+What a look finds is an Input of the Ticket (`wake`). An Executor at work reads it at its next step. An idle one is woken by it, also while its subagents or shell jobs still run, in the slot they hold. The message states what changed, never what to do.
+
+The wake does not look while an Input is on its way, after a handoff to a person, or while the Executor's turn waits for its model provider. The cursor moves only with a message, so what changed meanwhile comes in one message afterwards. A check that fails shows in the `wake` health entry, and the Executor is told once it failed for ten minutes.
+
+The end of a turn that only wakes opened relays nothing to the main Session: what the Executor last said stays as the Ticket's latest Report. To tell people something, the Executor reports it.
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
 Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
 
-Worker subagents, including nested ones, use DeepSeek Harness's `standard` preset with the worker's permissions. They retain only the worker's allowed work tools, and lose those tools when the Ticket ends. A Ticket that a GitHub review request started may not run `git push` in a bash or pwsh command, in its worker or its subagents, since its deliverable is the review. The check reads the command text, and the `git` shim also refuses a push that a script runs in the Ticket directory or below it: each launch of such a Ticket records its directory under `<stateDir>/review-tickets`, and the workspace's removal deletes the record. Under `standard`, a shell command moves to the background after 60 seconds. A subagent's jobs are killed when it ends.
+Worker subagents, including nested ones, use DeepSeek Harness's `standard` preset with the worker's permissions. They retain only the worker's allowed work tools, and lose those tools when the Ticket ends. Their prompt adds the goal the team wrote for its Tickets. A Ticket that a GitHub review request started may not run `git push` in a bash or pwsh command, in its worker or its subagents, since its deliverable is the review. The check reads the command text, and the `git` shim also refuses a push that a script runs in the Ticket directory or below it: each launch of such a Ticket records its directory under `<stateDir>/review-tickets`, and the workspace's removal deletes the record. Under `standard`, a shell command moves to the background after 60 seconds. A subagent's jobs are killed when it ends.
 
 The review `git` shim refuses a `git push` run through it in the Ticket directory, a subdirectory or a symlink to either, also when `-C`, `--git-dir` or `--work-tree` names that directory. It guards against mistakes and is not a security boundary: programs that git runs itself, such as hooks under `core.hooksPath` and the `core.fsmonitor` command, run git without the shim and can still push, and so can a git started by its absolute path. Enforcing the rule needs a review credential that cannot push.
 
@@ -73,7 +77,7 @@ With `executor.tokenBudget` set to a path inside the Ticket directory, every Tic
 
 The meter refuses a call once the Ticket's spend reaches either limit; a Ticket with no limit is never refused, and its spend is still recorded. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, models, limit, asOf}` with `asOf` the UTC time of the read and `models` the same spend per model with each model's first and last call, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
 
-While the Ticket runs, its worker's `orchestrator_token_spend` call has the gateway read the spend so far, which keeps the key, and runs the spend command (`executor.spend`) once with that spend as `DSH_SUPERAGENT_TOKEN_SPEND`: with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The call returns the spend. It fails with no spend command, for a Ticket with no key, when the gateway cannot read the spend within two minutes, or with the command's output when the command fails. A profile uses it to write the spend where a record reads it before the record is written.
+While the Ticket runs, each look of its wake check (`executor.wake`, above) has the gateway read the spend so far, which keeps the key, and gets it in `DSH_SUPERAGENT_TOKEN_SPEND` too, so a profile can write it where the Ticket's worker and its records read it. A look whose spend the gateway does not read within 20 seconds runs without it.
 
 ### Concurrency
 
@@ -85,7 +89,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish, spend and wake commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare, finish and wake commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -99,6 +103,8 @@ The prepare, finish, spend and wake commands and Executor instructions receive t
 Worker git takes its author and committer from the environment, set to the agent account and its no-reply email; `git commit --author` names another author, an amend keeps the commit's author, and the committer stays the agent account. Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
+
+A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish and wake commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 
@@ -258,7 +264,7 @@ Running Assignments end with "host restarted" and new ones start, oldest Ticket 
 
 A host stop records, for each loaded worker that runs an Assignment, the shell jobs its Session ran and its subagents that worked or ran shell jobs, with theirs (at the bundle's default subagent depth of 1, the worker's own children) (`stopped-work:<ticket>` in the store), before it stops them. The restart's Input names them. Each of those subagents is sent its own facts from the worker once the worker launches again, which resumes it with its history (DSH's cold resume); a refused resume marks the `worker` health entry. A host that ended without its shutdown records nothing, and the Input says so.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A waiting Assignment's wake, with its first read, waits on in the effect queue.
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, or the stop ended their worker's shell jobs or subagents, in which case they start again too. A Ticket's wake, with its cursor, waits on in the effect queue.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

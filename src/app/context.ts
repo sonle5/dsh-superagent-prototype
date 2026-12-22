@@ -14,9 +14,9 @@ export const guides: Readonly<Record<string, string>> = Object.fromEntries(['sub
 export const sourceSkills: Readonly<Record<keyof typeof bundledSkills, string>> = { feishu: bundledSkills.feishu.content, github: bundledSkills.github.content,
   'code-writing': bundledSkills['code-writing'].content }
 export const cliNotes = promptFile('cli')
-/** Default text for the team-editable prompt sections (communication, ticket scope, and PR delivery). */
+/** Default text for the team-editable prompt sections (goal, none by default, communication, ticket scope, and PR delivery). */
 export const teamDefaults = {
-  communication: promptFile('team/communication'), scope: promptFile('team/scope'), delivery: promptFile('team/delivery'),
+  goal: '', communication: promptFile('team/communication'), scope: promptFile('team/scope'), delivery: promptFile('team/delivery'),
 }
 
 export const mainAdmissionPolicy = promptFile('admission')

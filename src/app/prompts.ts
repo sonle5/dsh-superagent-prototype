@@ -11,10 +11,10 @@ import { Versions } from './versions.ts'
 import { KV } from '../kv.ts'
 
 /** Prompt sections the team writes; the built-in parts follow dsh-superagent's text until the team overrides them. */
-export const TEAM_SECTIONS = ['communication', 'scope', 'delivery'] as const
+export const TEAM_SECTIONS = ['goal', 'communication', 'scope', 'delivery'] as const
 export type TeamSection = typeof TEAM_SECTIONS[number]
 /** Markdown headings for each team section; fixed prompt sections refer to them by these exact names. */
-const TEAM_HEADINGS: Record<TeamSection, string> = { communication: 'Communication', scope: 'Ticket scope', delivery: 'Delivery requirements' }
+const TEAM_HEADINGS: Record<TeamSection, string> = { goal: 'Goal', communication: 'Communication', scope: 'Ticket scope', delivery: 'Delivery requirements' }
 export const SKILL_NAME = /^[a-z][a-z0-9-]*$/
 /** Prefix prepended to skill names when registering them in DSH Sessions. */
 export const SKILL_PREFIX = 'dsh-superagent-'
@@ -33,8 +33,9 @@ const OverrideSchema = z.object({ text: z.string(),
  * saved version holds it and refuses otherwise. `bases` records, per team section, the key of the default text it was saved
  * against: while the section's text is that default, it follows new defaults (`Prompts.current`).
  */
-export const PromptConfigSchema = z.object({ communication: z.string(), scope: z.string(), delivery: z.string(),
-  bases: z.object({ communication: z.string(), scope: z.string(), delivery: z.string() }).partial().strict().optional()
+export const PromptConfigSchema = z.object({ goal: z.string().default('').describe('What a ticket\'s worker and each subagent of it work toward; omitted, none.'),
+  communication: z.string(), scope: z.string(), delivery: z.string(),
+  bases: z.object({ goal: z.string(), communication: z.string(), scope: z.string(), delivery: z.string() }).partial().strict().optional()
     .describe('Key of the default text each team section was saved against; copy as read, or omit.'),
   skills: z.record(SkillNameSchema, z.string()), overrides: z.record(z.string(), OverrideSchema).optional()
     .describe('Text in place of a built-in part, by its key in prompts/defaults; a part not named follows its built-in text.') }).strict()
@@ -46,7 +47,7 @@ export interface PromptVersion { revision: number; previousRevision: number | nu
 export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults,
   bases: Object.fromEntries(TEAM_SECTIONS.map(section => [section, builtInBase(teamDefaults[section])])), skills: {} })
 
-const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:'
+const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). Your shell commands and the prepare command of a ticket directory have these variables set:'
 const POLICY_HEAD = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
 type Role = 'orchestrator' | 'worker'
 /** A built-in part a team may override: the roles that read it, its text, and the placeholders a template's override keeps. */
@@ -101,18 +102,20 @@ export function policySection(settings: Settings, config: PromptConfig = default
   const part = rules.length ? 'runtime/policy' : 'runtime/policy/none'
   return { key: part, text: fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') }) }
 }
+/** A team section under its heading, as prompts hold it; empty while the team wrote none. */
+export const teamSection = (config: PromptConfig, name: TeamSection): string => config[name] ? `## ${TEAM_HEADINGS[name]}\n${config[name]}` : ''
 /**
  * Assemble a role's system prompt sections in order from fixed templates, team sections, the generated execution environment
  * and, last, the main Session's generated Policy section, which nothing follows, and whose change leaves the rest unchanged.
+ * The goal is for the agents that do a ticket's work: its worker, and each subagent of it (`Sessions.limitSubagent`).
  */
 export function promptParts(config: PromptConfig, role: Role, environment?: string, policy?: { key: string; text: string }) {
   // A built-in part names the key its text is overridden by, which for the handoff names the role.
   const fixed = (name: string, part = name) => ({ name, kind: 'fixed' as const, key: part, text: builtIn(config, part as PartKey) })
-  const team = (name: TeamSection) => ({ name, kind: 'team' as const, heading: `## ${TEAM_HEADINGS[name]}`,
-    text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${config[name]}` : '' })
+  const team = (name: TeamSection) => ({ name, kind: 'team' as const, heading: `## ${TEAM_HEADINGS[name]}`, text: teamSection(config, name) })
   return [
     fixed('runtime/shared'), fixed(`runtime/${role}`),
-    ...TEAM_SECTIONS.map(team),
+    ...TEAM_SECTIONS.filter(name => role === 'worker' || name !== 'goal').map(team),
     ...['subscriptions', 'replies', role === 'orchestrator' ? 'dispatch' : 'work'].map(name => fixed(`runtime/${name}`)),
     ...role === 'orchestrator' ? [fixed('runtime/admission')] : [],
     fixed('runtime/handoff', `runtime/handoff/${role}`),
@@ -177,7 +180,9 @@ export class Prompts {
     const config: PromptConfig = { ...version.config }, bases: NonNullable<PromptConfig['bases']> = {}
     for (const section of TEAM_SECTIONS) {
       const base = this.savedBase(version.config, section), now = teamDefaults[section]
-      if (version.config[section] === now || (base !== undefined && builtInBase(version.config[section]) === base)) {
+      // A version saved before the section existed reads its default.
+      const text: string | undefined = version.config[section]
+      if (text === undefined || text === now || (base !== undefined && builtInBase(text) === base)) {
         config[section] = now
         bases[section] = builtInBase(now)
       } else if (base !== undefined) bases[section] = base

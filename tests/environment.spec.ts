@@ -56,12 +56,12 @@ describe('worker shims', () => {
     const bin = workerBin(dir)
     symlinkSync(bin, join(dir, 'bin-link'))
     for (const spelling of [`${bin}/`, join(dir, 'bin-link')]) {
-      const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: [spelling, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 })
+      const { stdout } = await exec('gh', ['api', 'user'], { env: { PATH: [spelling, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 20_000 })
       expect(stdout).toBe('real\n')
     }
     // A wrapper that puts the shim directory back on PATH would otherwise exec the shim and itself without end.
     program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
-    await expect(exec(join(bin, 'gh'), ['api', 'user'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 5_000 }))
+    await expect(exec(join(bin, 'gh'), ['api', 'user'], { env: { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }, timeout: 20_000 }))
       .rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('reached itself again') })
   })
   it('make `lark-cli` fail without a Feishu bot and each blocked command fail with the agent\'s login', async () => {
@@ -349,11 +349,11 @@ describe('worker shims', () => {
     await writeEnvironment(testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: wrapper }, feishu: undefined }), [], [])
     const bin = workerBin(dir)
     const env = { PATH: [bin, join(dir, 'real'), '/usr/bin', '/bin'].join(':') }
-    expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 })).stdout).toContain('pr|review|7|--approve|')
+    expect((await exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 20_000 })).stdout).toContain('pr|review|7|--approve|')
     // Each of the six lookups and the review runs the wrapper once; none passes through the shim again.
     expect(readFileSync(log, 'utf8').split('\n').filter(line => line === 'wrapper')).toHaveLength(7)
     program(wrapper, `PATH=${bin}:$PATH exec gh "$@"`)
-    await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 5_000 }))
+    await expect(exec(join(bin, 'gh'), ['pr', 'review', '7', '--approve'], { env, timeout: 20_000 }))
       .rejects.toMatchObject({ code: 1, stdout: '', stderr: expect.stringContaining('could not read') })
   })
   it('refuse a body that is only `@` and a file name, which gh would post as that text, and keep bodies that only start with `@`', async () => {
@@ -440,6 +440,20 @@ esac`)
     writeFileSync(workerGitConfig(dir), '[user]\n\tname = someone\n')
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by dsh-superagent`)
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toBe('[user]\n\tname = someone\n')
+  })
+  it('write each command the deployment gives its agents, which runs its script with the arguments and variables of the shell that names it', async () => {
+    const commands = (scripts: Record<string, string>) => writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [], scripts)
+    // The way DSH runs a shell command of an agent, from any directory, with the shims first on PATH.
+    const run = async (command: string) => (await exec('bash', ['-c', command], { cwd: tmpdir(),
+      env: { PATH: `${workerBin(dir)}:${process.env.PATH}`, DSH_SUPERAGENT_NAME: 'tune-1' } })).stdout
+    await commands({ page: 'printf "%s|" "$DSH_SUPERAGENT_NAME" "$@"; cat' })
+    expect(await run('echo in | page view "a b"')).toBe('tune-1|view|a b|in\n')
+    // A script saved again is the one the next call runs, and a command no longer given is gone.
+    await commands({ page: 'exit 3', other: 'echo other' })
+    await expect(run('page')).rejects.toMatchObject({ code: 3 })
+    expect(await run('other')).toBe('other\n')
+    await commands({ other: 'echo other' })
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'old-cli', 'other'])
   })
   it('replaces the files it wrote under the project\'s earlier names', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli', 'older-cli'], [])

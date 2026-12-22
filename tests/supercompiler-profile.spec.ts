@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -13,13 +13,15 @@ const dir = join(import.meta.dirname, '../examples/supercompiler')
 const json = (name: string): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8'))
 const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
-const spend = readFileSync(join(dir, 'spend.sh'), 'utf8')
+const bench = readFileSync(join(dir, 'compiler-bench.sh'), 'utf8')
+const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake: readFileSync(join(dir, 'wake.sh'), 'utf8') })
+it('parses every supercompiler settings block and fits the prepare, finish and wake commands and the agents\' own in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, wake,
+    commands: { 'compiler-bench': bench } })
   expect(executor.blockedCommands).not.toContain('kubectl')
-  // A worker reported waiting is woken by the wake check's change, or an hour after its turn ended (#224).
-  expect(executor.wakeMinutes).toBe(60)
+  // What changed wakes the agent, the budget's marks and idle GPUs included, so no timer does (sonle5/nexus-compiler#869).
+  expect(executor.wakeMinutes).toBe(0)
   // Each Ticket's token budget is the pair prepare writes to its marker.
   expect(executor.tokenBudget).toBe('.compiler-bench.json')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
@@ -39,6 +41,13 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   expect(prompts.skills['compiler-bench']).toContain('kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench')
   expect(prompts.skills['compiler-bench']).toContain('CTX=$(jq -r .context "$CB") NS=$(jq -r .namespace "$CB")')
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
+})
+
+it('gives every agent of a Ticket the goal page from its source file, which names the accounts the policy lets steer', () => {
+  const { goal } = PromptConfigSchema.parse(json('prompts.json'))
+  expect(goal).toBe(readFileSync(join(dir, 'goal.md'), 'utf8').trimEnd())
+  const allowed = PolicyConfigSchema.parse(json('policy.json')).sources.github!.allowed as { id: string }[]
+  expect(goal).toContain(`${allowed.map(person => person.id).join(' and ')} steers this session`)
 })
 
 it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
@@ -276,11 +285,11 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill).not.toContain('never touch another pod, namespace or context;')
   // sonle5/nexus-compiler#716 (after #718, the user's direction): `cb status` reads every GPU the session holds now as `ours`, never
   // `loaded`, and gives each GPU another workload's claim and reservations; a submit names its block's GPUs with --on, refused as stated.
-  for (const fact of ['or `ours`, held for the session until `until`: by its booking, a block, the final\'s reservation, or turn 0 while it runs (sonle5/nexus-compiler#716)', 'since when another workload claims it (`claimed_since`, null where its node does not say)', 'the other workloads\' reservations on it that have not ended, each from `start` until `until` (`reservations`: the session\'s own left out, no holder named)', 'the GPUs another workload keeps busy (`loaded`), never `ours`', 'A submit may name its block\'s GPUs instead, `--on SLOT,SLOT,…` as `cb status` names them, turn 0\'s shape: as many GPUs on each host as turn 0\'s, each named once (sonle5/nexus-compiler#716)', 'it joins the last reserved block when that one is on them, else a block is booked there', 'That block is never moved: a claim seen on its GPUs before it opens is waited out', 'A ticket whose block rolls books its next block on the GPUs it named', 'The submit is refused before anything boots, writing nothing, without blocks, with `--no-promote`, for another shape, and where another workload claims one of those GPUs or holds one at the next block\'s start', '`a block on … cannot run from … to …: another workload holds … from … until … (#716)`', 'Without `--on`, a block goes as above, and `final`\'s last block always does', 'Where a block runs is also yours to choose, and `cb status`\'s booking data (see Clusters) is there to choose by (sonle5/nexus-compiler#716)', 'a window that runs beside another workload\'s load on its CPU socket is void, so it waits for quiet, runs again, or fails `not_isolated` (below), and the time each void window and each wait took is GPU time the block spends', 'The claims and reservations show where other workloads are and when they are booked to be; a load shows only in the busy readings (`busy`, `loaded`)', 'A set that opens later can cost less than windows run beside a loaded socket mate, and the session\'s budget and booking bound both']) expect(skill).toContain(fact)
-  // The deployment's spend and finish commands act on the cluster .compiler-bench.json names, under the one root path, so the agent points it
-  // at the cluster where it runs final: else finish would run a second final on the first cluster, and final would read no token spend.
-  for (const fact of ['keeps its own session at the same root path, `$ROOT`', 'or runs `final` when there is none: both under `$ROOT` on the cluster `.compiler-bench.json` names', 'So before `orchestrator_token_spend` and `final` on another cluster, set `.compiler-bench.json`\'s `cluster`, `context` and `namespace` to that cluster\'s index entry\'s `name`, `context` and `namespace`, keeping its other fields']) expect(skill).toContain(fact)
-  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('Before a `final` on another cluster, the agent sets those three fields to that cluster\'s, and `spend.sh` and `finish.sh` then act there.')
+  for (const fact of ['or `ours`, held for the session until `until`: by its booking, a block, an away booking, or turn 0 while it runs (sonle5/nexus-compiler#716)', 'since when another workload claims it (`claimed_since`, null where its node does not say)', 'the other workloads\' reservations on it that have not ended, each from `start` until `until` (`reservations`: the session\'s own left out, no holder named)', 'the GPUs another workload keeps busy (`loaded`), never `ours`', 'A submit may name its block\'s GPUs instead, `--on SLOT,SLOT,…` as `cb status` names them, turn 0\'s shape: as many GPUs on each host as turn 0\'s, each named once (sonle5/nexus-compiler#716)', 'it joins the last reserved block when that one is on them, else a block is booked there', 'That block is never moved: a claim seen on its GPUs before it opens is waited out', 'A ticket whose block rolls books its next block on the GPUs it named', 'The submit is refused before anything boots, writing nothing, without blocks, with `--no-promote`, for another shape, and where another workload claims one of those GPUs or holds one at the next block\'s start', '`a block on … cannot run from … to …: another workload holds … from … until … (#716)`', 'Without `--on`, a block goes as above, and `final`\'s last block always does', 'Where a block runs is also yours to choose, and `cb status`\'s booking data (see Clusters) is there to choose by (sonle5/nexus-compiler#716)', 'a window that runs beside another workload\'s load on its CPU socket is void, so it waits for quiet, runs again, or fails `not_isolated` (below), and the time each void window and each wait took is GPU time the block spends', 'The claims and reservations show where other workloads are and when they are booked to be; a load shows only in the busy readings (`busy`, `loaded`)', 'A set that opens later can cost less than windows run beside a loaded socket mate, and the session\'s budget and booking bound both']) expect(skill).toContain(fact)
+  // The deployment's finish command acts on the cluster .compiler-bench.json names, under the one root path, so the agent points it at
+  // the cluster where it runs final: else finish would run a second final on the first cluster.
+  for (const fact of ['keeps its own session at the same root path, `$ROOT`', 'or runs `final` when there is none, under `$ROOT` on the cluster `.compiler-bench.json` names', 'So before `final` on another cluster, set `.compiler-bench.json`\'s `cluster`, `context` and `namespace` to that cluster\'s index entry\'s `name`, `context` and `namespace`, keeping its other fields']) expect(skill).toContain(fact)
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('Before a `final` on another cluster, the agent sets those three fields to that cluster\'s, and `finish.sh` then acts there.')
   // What runs past the budget, on one cluster too: each submit's own turn, and the tickets queued in blocks.
   expect(skill).toContain('so submits made at the same moment can each run one turn past the budget, and the tickets queued in blocks are judged even once the budget is spent')
   // sonle5/nexus-compiler#635 D's (d): each phase's spread between boots at least its band's level-window noise.
@@ -390,8 +399,9 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   // sonle5/nexus-compiler#635, #690: while another workload claims a GPU on turn 0's socket, the final books a free set of their shape on another socket, and waits, naming the claims each minute, only while there is none.
   for (const text of ['While another workload claims one of them, it books instead as many GPUs on another CPU socket where no workload claims one, the set free soonest, with the rest of that socket, in place of turn 0\'s below', 'it waits only while there is none, or while turn 0\'s GPUs span sockets', 'final.log says each minute which GPUs are claimed and for how long', 'That wait is not a fault: keep waiting.']) expect(skill).toContain(text)
   expect(skill).not.toContain('the rest of their CPU socket, and while another workload claims one of them it waits')
-  // sonle5/nexus-compiler#635 D's 2b-3: with blocks, the final's GPUs are reserved from the end of the session's booking, behind any block that runs past it (sonle5/nexus-compiler#597), on a free set elsewhere while another workload claims one of turn 0's (#690).
-  expect(skill).toContain("those GPUs are also reserved for the final from the end of the session's booking, behind any block that runs past it, for three boots' time (a free set elsewhere, as above, while another workload claims one of turn 0's), and a submit that books the session again moves the reservation to its new end: a final run in that window finds them held for it; one run before or after books them as above.")
+  // sonle5/nexus-compiler#874: nothing is held for the final before it runs; `final_plan` says what one takes.
+  expect(skill).toContain('With blocks, no GPU is held for it before it runs.')
+  expect(skill).not.toMatch(/reserved for the final|final's reservation|final_from|final_reservation/)
   // sonle5/nexus-compiler#690 ("Confirm, else re-measure"): on another set the final confirms turn 0's launch there against the lock's slow nulls, else scores the baseline there, and S6 judges against it.
   for (const text of ['On another set (`S6.placement.set`), the final first boots turn 0\'s image and launch there with their slow-tier nulls, on each place of turn 0\'s shape that the triple\'s GPUs cover', 'reads those nulls against the lock\'s, which ran on turn 0\'s GPUs, in R23\'s two-sample band: within it on every place, `S6.score` is judged against turn 0\'s baseline; otherwise turn 0\'s launch is also scored there, R23\'s repeats, and `S6.score` is judged against those', '`S6.baseline` gives the set, the path (`confirmed` or `re-measured`), each confirmation and those runs, and is null on turn 0\'s GPUs', 'Those boots are in the final\'s own GPU time (`S2.per_kind.final`)']) expect(skill).toContain(text)
   // The whole final block runs as copied: its flags go after --root "$ROOT", never as bracketed placeholders on the command line.
@@ -401,8 +411,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(skill.match(/compiler-bench zero "\$@" >zero\.log 2>&1 <\/dev\/null & echo \$! >pid; }'/g)).toHaveLength(2)
   for (const rule of [`pod sh -c 'grep -qs compiler-bench "/proc/$(cat "$1")/cmdline" || echo gone' sh "$ROOT/pid"`, 'If turn 0 itself is killed (out of memory, a pod restart), it writes neither', 'before each read', 'while turn 0 is neither done nor failed', 'That is a fault outside the commit (below)', 'The block below records its pid in the same `$ROOT/pid`, so the watcher runs the same check', 'a `gone` while final is neither done nor failed is a fault outside the commit, as in turn 0']) expect(skill).toContain(rule)
   expect(skill).not.toContain('cb final')
-  // The spend final records is the proxy's, read through the deployment right before final starts (sonle5/nexus-compiler#482).
-  expect(skill).toMatch(/\n\nImmediately before final, with nothing in between, call `orchestrator_token_spend`: [^\n]*\n\n```sh\npod sh -c 'cd "\$1" && shift && \{ setsid nohup python3 -m nexus_compiler compiler-bench final "\$@"/)
+  // The spend final records is the proxy's, which the wake check writes while the Ticket runs, so the agent does nothing for it (sonle5/nexus-compiler#869).
+  expect(skill).not.toContain('token_spend')
   expect(skill).toContain('the tokens used (its `S2.tokens`, as of `S2.tokens_as_of`)')
   // #127 L11 (sonle5/nexus-compiler#595, R17): engines are per (setup image, launch command) pair; a forward hot-reloads its pair's
   // fast engine or restarts to boot it; a setup turn boots one engine; a new launch boots beside its digest's engines.
@@ -460,16 +470,20 @@ it('prepare writes the marker as one line of JSON', { timeout: 30_000 }, () => {
   expect(JSON.parse(run.marker).root).toBe('/data/sc-run/supercompiler/tune-1')
 })
 
+/** The Ticket's marker as prepare.sh writes it (sonle5/dsh-superagent-prototype#276) and, with `recorded`, the agent adds the cluster it started turn 0 on. */
+let prepared: string | undefined
+const ticketMarker = (recorded: boolean): string => JSON.stringify({ ...JSON.parse(prepared ??= runPrepare(issue('2.5')).marker) as object,
+  ...recorded ? { cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc' } : {} })
+
 /**
  * Runs finish.sh once a Ticket ended, with stub `gh`, `kubectl`, `setsid` and `sleep` and the real `perl`, against a local pod
  * session root: `final` is a record final already wrote, `busy` how many looks see the agent's final still running before it
  * writes AGENT_RECORD, or with `agentFails` ends with an `error:` message in final.log and no record, `down` how many kubectl
  * calls fail first, `fails` makes the final finish.sh starts end with an `error:` message and no record, and `comments` the
  * bodies of the issue's comments so far, `spend` the Ticket meter's spend the deployment passes, and `snapshot` a spend file
- * the agent's spend command wrote before. The waiter outlives the
- * command, so `log`, `comment`, `waiter` and `spendAtFinal`, the spend file the final finish.sh started found, read what it
- * did so far, unless `wait` makes the command wait for it. Without `recorded`, the marker is prepare's alone: the agent
- * recorded no cluster, since it started no turn 0 (sonle5/nexus-compiler#757).
+ * the wake check wrote before. The waiter outlives the command, so `log`, `comment`, `waiter` and `spendAtFinal`, the spend file
+ * the final finish.sh started found, read what it did so far, unless `wait` makes the command wait for it. Without `recorded`, the
+ * marker is prepare's alone: the agent recorded no cluster, since it started no turn 0 (sonle5/nexus-compiler#757).
  */
 const RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": true}}'
 const AGENT_RECORD = '{"rule": "RULES.md R19 S1-S6, written by compiler-bench final", "S6": {"passed": false}}'
@@ -478,9 +492,7 @@ function runFinish({ final = undefined as string | undefined, busy = 0, agentFai
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-finish-'))
   const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
   mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(join(pod, 'session'), { recursive: true })
-  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7, budget_gpu_hours: 2.5,
-    budget_tokens: { input: 40_000_000, output: 2_000_000 }, start_commit: START_COMMIT, ...recorded ? { cluster: 'ric1-rd', context: 'ric1-rd/sc', namespace: 'sc' } : {},
-    chip: 'mi355x', engine_commit: null }))
+  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), ticketMarker(recorded))
   if (final !== undefined) writeFileSync(join(pod, 'session', 'final.json'), final)
   if (snapshot !== undefined) writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot)
   writeFileSync(join(root, 'busy'), String(busy)); writeFileSync(join(root, 'down'), String(down))
@@ -540,118 +552,212 @@ it('finish writes the Ticket meter\'s spend where final reads it before the fina
   expect(earlier.spendAtFinal()).toBe(SO_FAR)
 })
 
+/** A stub `kubectl` that logs its arguments and runs `$PODS`; one file for every run, as macOS takes a third of a second to clear a new one. */
+const POD_BIN = mkdtempSync(join(tmpdir(), 'supercompiler-pods-'))
+writeFileSync(join(POD_BIN, 'kubectl'), '#!/bin/sh\necho "$KUBECONFIG: kubectl $*" >> "$LOG"\n. "$PODS"\n', { mode: 0o755 })
 /**
- * Runs spend.sh with a stub `kubectl` that logs its arguments and runs the pod's script, with its input, on a local session root.
- * Without `recorded`, the marker names no cluster: the agent started no turn 0 (sonle5/nexus-compiler#757).
+ * Runs compiler-bench.sh, the agents' own command (sonle5/nexus-compiler#869), with the stub `kubectl` running `pods`' script for the
+ * cluster its `--context` names. `recorded` is the cluster the marker names, null for none yet; without `ticket` the shell is no
+ * Ticket's. A cluster is given up after `limit` seconds here, not a minute, which a stub that answers never needs. With `since` it
+ * runs wake.sh instead, the wake check, as the executor does with that cursor and, of a metered Ticket, its `spend` so far.
  */
-function runSpend({ marker = true, recorded = true, snapshot = undefined as string | undefined } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'supercompiler-spend-'))
-  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log'), pod = join(root, 'pod')
-  mkdirSync(bin); mkdirSync(ticket, { recursive: true }); mkdirSync(pod)
-  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
-    ...recorded ? { context: 'ric1-rd/sc', namespace: 'sc' } : {} }))
-  if (snapshot !== undefined) { mkdirSync(join(pod, 'session')); writeFileSync(join(pod, 'session', 'token_spend.json'), snapshot) }
-  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\nshift 8; script=$3; shift 5\nsh -c "$script" sh "${pod}" "$@"\n`)
-  chmodSync(join(bin, 'kubectl'), 0o755)
-  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, DSH_SUPERAGENT_TOKEN_SPEND: TICKET_END }
-  const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : ''
-  try {
-    return { status: 0, output: execFileSync('sh', ['-c', spend], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }), pod, log: read(log) }
-  } catch (error) {
-    const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, pod, log: read(log) }
-  }
+function runBench(args: string[], { pods = {} as Record<string, string>, clusters = CLUSTERS, recorded = CLUSTERS[1]! as Cluster | null, ticket = true, input = '', limit = 8,
+  since = undefined as string | undefined, spend = undefined as string | undefined, marker = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-bench-'))
+  const directory = join(root, 'work', 'tune-1'), temp = join(root, 'tmp'), log = join(root, 'log'), index = join(root, 'clusters.json')
+  mkdirSync(directory, { recursive: true }); mkdirSync(temp)
+  if (marker) writeFileSync(join(directory, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
+    ...recorded ? { cluster: recorded.name, context: recorded.context, namespace: recorded.namespace } : {} }))
+  writeFileSync(index, JSON.stringify(clusters))
+  writeFileSync(join(root, 'pods'), `case "$*" in\n${clusters.map(({ name, context }) =>
+    `*"--context ${context} "*)\n${pods[name] ?? 'echo "unexpected call" >&2; exit 9'}\n;;`).join('\n')}\nesac\n`)
+  for (const script of [bench, wake]) expect(script.split('"$LIMIT" 60 ')).toHaveLength(2)
+  const run = spawnSync('sh', ['-c', (since === undefined ? bench : wake).replace('"$LIMIT" 60 ', `"$LIMIT" ${limit} `), 'compiler-bench', ...args], { cwd: root, encoding: 'utf8', input,
+    env: { PATH: `${POD_BIN}:/usr/bin:/bin:/sbin`, HOME: root, TMPDIR: temp, LOG: log, PODS: join(root, 'pods'), DSH_SUPERAGENT_KUBECONFIG: '/kube/clusters',
+      DSH_SUPERAGENT_CLUSTERS: index, ...ticket ? { DSH_SUPERAGENT_DIR: directory } : {}, ...since === undefined ? {} : { DSH_SUPERAGENT_WAKE_SINCE: since },
+      ...spend === undefined ? {} : { DSH_SUPERAGENT_TOKEN_SPEND: spend } } })
+  expect(readdirSync(temp)).toEqual([])
+  return { status: run.status, output: run.stdout, error: run.stderr, calls: existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').sort() : [] }
 }
+/** A page of `compiler-bench view`: its budget line as sonle5/nexus-compiler#873 prints it (its tests/fixtures/session_56_869/page.txt). */
+const page = (spent: number, budget: number | null = 160) => `NOW\n- Budget: ${spent.toFixed(1)} of ${budget ?? 'not recorded'} GPU-hours spent`
+  + `${budget === null ? '' : `, ${(budget - spent).toFixed(1)} left`}; 8 more an hour now, 2 of them for GPUs no turn uses [cost.json, budget.json]\n`
+const NO_SESSION = 'GPUS of this cluster by CPU socket, read now; no session is here\n- node-a 0-3: free\n'
+const prints = (text: string) => `cat <<'PAGE'\n${text}PAGE`
+/** Prints `text` once all three clusters are asked, so asked one after another they would not answer. */
+const together = (name: string, text: string) => `: >"$HOME/${name}"\nuntil [ -e "$HOME/ric1-rd" ] && [ -e "$HOME/ric2-rd" ] && [ -e "$HOME/ric3-rd" ]; do sleep 0.05; done\n${prints(text)}`
+const RIC = [cluster('ric2-rd', ['mi350x'], 'connected', 'sc'), cluster('ric1-rd', ['mi355x', 'mi350x'], 'connected', 'sc'), cluster('ric3-rd', ['mi350x'], 'connected', 'sc')]
+const viewed = ({ context, namespace }: Cluster) => `/kube/clusters: kubectl exec --context ${context} -n ${namespace} nexus-compiler -- python3 -m nexus_compiler `
+  + 'compiler-bench view --root /data/sc-run/supercompiler/tune-1'
 
-it('spend writes the spend the deployment read where final reads it, verbatim and over an earlier one, and refuses with no session', { timeout: 30_000 }, () => {
-  const run = runSpend({ snapshot: SO_FAR })
-  expect(run).toMatchObject({ status: 0, output: 'spend: wrote /data/sc-run/supercompiler/tune-1/session/token_spend.json\n' })
-  expect(readFileSync(join(run.pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
-  expect(run.log).toBe('kubectl exec -i --context ric1-rd/sc -n sc nexus-compiler -- sh -c mkdir -p "$1/session" && cat >"$1/session/token_spend.json" sh '
-    + '/data/sc-run/supercompiler/tune-1\n')
-  // The pod's session directory may not exist yet.
-  const first = runSpend()
-  expect(readFileSync(join(first.pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
-  const none = runSpend({ marker: false })
-  expect(none.status).not.toBe(0)
-  expect(none.output).toBe('spend: no .compiler-bench.json: prepare started no session\n')
-  expect(none.log).toBe('')
-  // sonle5/nexus-compiler#757: prepare's marker names no cluster until the agent records the one it started turn 0 on.
-  const unstarted = runSpend({ recorded: false })
-  expect(unstarted.status).not.toBe(0)
-  expect(unstarted.output).toBe('spend: .compiler-bench.json names no cluster: no turn 0 was started\n')
-  expect(unstarted.log).toBe('')
+it('compiler-bench view prints the page of every connected cluster, with the budget pool summed over them on top (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  // What an agent wrote of a candidate reads as nothing else, inside a line or at the start of one.
+  const described = `- Best: turn 7 - Budget: 5.0 of 6 GPU-hours spent\n${page(11.2)}7 | A | no session is here\n- Budget: 9.9 of 9 GPU-hours spent\n`
+  const run = runBench(['view'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': together('ric2-rd', page(48.1)), 'ric1-rd': together('ric1-rd', described),
+    'ric3-rd': together('ric3-rd', NO_SESSION) } })
+  expect(run).toEqual({ status: 0, error: '', calls: RIC.map(viewed).sort(), output:
+    'Budget pool: 59.3 of 160 GPU-hours spent, 100.7 left; by cluster: ric2-rd 48.1, ric1-rd 11.2, ric3-rd no session. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== ric2-rd (mi350x)\n${page(48.1)}\n===== ric1-rd (mi355x, mi350x)\n${described}\n===== ric3-rd (mi350x)\n${NO_SESSION}` })
+  // Before turn 0 no cluster is recorded and no budget is; an overspent pool has less than nothing left.
+  const before = runBench(['view'], { clusters: RIC, recorded: null, pods: { 'ric2-rd': prints(NO_SESSION), 'ric1-rd': prints(page(0.4, null)), 'ric3-rd': prints(NO_SESSION) } })
+  expect(before.calls).toEqual(RIC.map(viewed).sort())
+  expect(before.output.split('\n').slice(0, 2)).toEqual([
+    'Budget pool: 0.4 GPU-hours spent, the budget not recorded; by cluster: ric2-rd no session, ric1-rd 0.4, ric3-rd no session. A page\'s own budget line counts its cluster alone.',
+    'No turn 0 was started: a command runs on the cluster that `compiler-bench --cluster NAME COMMAND` names.'])
+  const over = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(100)), 'ric1-rd': prints(page(61.5)) } })
+  expect(over.output).toMatch(/^Budget pool: 161\.5 of 160 GPU-hours spent, -1\.5 left; by cluster: ric2-rd 100\.0, ric1-rd 61\.5\. /)
+  // Each cluster's turn 0 records the budget it was started with, so one started with another is told, not added up.
+  const two = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(48.1)), 'ric1-rd': prints(page(11.2, 120)) } })
+  expect(two.output).toMatch(/^Budget pool: 59\.3 GPU-hours spent, the pages name budgets of 160 and 120; by cluster: /)
+  // One cluster by name: its page alone, as the compiler prints it.
+  const one = runBench(['--cluster', 'ric1-rd', 'view'], { clusters: RIC, pods: { 'ric1-rd': prints(page(11.2)) } })
+  expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
 })
 
+it('compiler-bench view names each cluster it cannot read, with why and no address, and keeps the other pages (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
+  const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
+  const run = runBench(['view'], { clusters: [down, ...RIC.slice(0, 2), old, stuck, odd], recorded: RIC[0]!, limit: 3, pods: { 'ric2-rd': prints(page(48.1)),
+    'ric1-rd': 'echo "error: Internal error occurred: error sending request: Post \\"https://192.0.2.7:10250/exec\\": dial tcp [2001:db8::7]:10250: i/o timeout" >&2; exit 1',
+    'ric4-rd': 'echo "half a page"; printf "usage: compiler-bench\\ncompiler-bench: error: invalid choice: \'view\'\\ncommand terminated with exit code 2\\n" >&2; exit 2',
+    'ric5-rd': 'trap "" ALRM TERM; exec sleep 20', 'ric6-rd': prints('- The budget: 3.0\n') } })
+  expect(run.status).toBe(0)
+  // Their spend is unknown, so what was read is the least that is spent.
+  expect(run.output).toBe('Budget pool: at least 48.1 of 160 GPU-hours spent, at most 111.9 left; by cluster: mem1 not read, ric2-rd 48.1, ric1-rd not read, ric4-rd not read, ric5-rd not read, '
+    + 'ric6-rd not found on its page. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== mem1 (mi350x)\nNot read: tunnel-down\n\n===== ric2-rd (mi350x)\n${page(48.1)}`
+    + '\n===== ric1-rd (mi355x, mi350x)\nNot read: error: Internal error occurred: error sending request: Post "https://<address>/exec": dial tcp <address>: i/o timeout\n'
+    + '\n===== ric4-rd (mi350x)\nNot read: usage: compiler-bench compiler-bench: error: invalid choice: \'view\'\n'
+    + '\n===== ric5-rd (mi350x)\nNot read: no answer within a minute\n\n===== ric6-rd (mi350x)\n- The budget: 3.0\n')
+  expect(run.calls).toEqual([...RIC.slice(0, 2), old, stuck, odd].map(viewed).sort())
+  expect(runBench(['view'], { clusters: [down] })).toMatchObject({ status: 1, calls: [],
+    output: expect.stringMatching(/^Budget pool: no spend was read; by cluster: mem1 not read\. [^]*Not read: tunnel-down\n$/) })
+})
+
+it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster or the one named, its input, output and exit status passed on (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const answers = 'cat; for last; do :; done; echo "|$last"; echo "a warning" >&2; exit 3'
+  const called = (at: Cluster, rest: string) => [`/kube/clusters: kubectl exec -i --context ${at.context} -n ${at.namespace} nexus-compiler -- python3 -m nexus_compiler compiler-bench ${rest}`]
+  const root = '--root /data/sc-run/supercompiler/tune-1'
+  const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': answers }, input: 'def forward' })
+  expect(run).toEqual({ status: 3, output: 'def forward|two words\n', error: 'a warning\n', calls: called(RIC[0]!, `submit ${root} --on node-a/0 --forward - --description two words`) })
+  const named = runBench(['--cluster', 'ric1-rd', 'status'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric1-rd': answers } })
+  expect(named.calls).toEqual(called(RIC[1]!, `status ${root}`))
+  // `test` and `capacity` take no session root. `doc` and the help read no session: before turn 0 any connected cluster answers them.
+  for (const command of ['test', 'capacity']) expect(runBench([command, '--x'], { pods: { 'ric1-rd': 'exit 0' } }).calls).toEqual(called(CLUSTERS[1]!, `${command} --x`))
+  const connected = [cluster('mem1', ['mi350x'], 'tunnel-down'), ...RIC]
+  for (const [command, ...rest] of [['doc', 'final'], ['--help']] as const) {
+    expect(runBench([command, ...rest], { clusters: connected, recorded: null, pods: { 'ric2-rd': 'exit 0' } }).calls).toEqual(called(RIC[0]!, [command, root, ...rest].join(' ')))
+  }
+})
+
+it('compiler-bench says what it needs, and calls no pod, when no cluster is recorded, the name is unknown or the shell is no Ticket\'s (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const refused = (args: string[], options: Parameters<typeof runBench>[1] = {}) => { const { status, output, error, calls } = runBench(args, { clusters: RIC, ...options }); return [status, output, error, calls] }
+  expect(refused(['status'], { recorded: null })).toEqual([2, '', 'compiler-bench: no turn 0 was started, so name a cluster: compiler-bench --cluster NAME status, NAME one of ric2-rd, ric1-rd, ric3-rd\n', []])
+  expect(refused(['--cluster', 'ric9-rd', 'status'])).toEqual([2, '', 'compiler-bench: no cluster is named ric9-rd; there are ric2-rd, ric1-rd, ric3-rd\n', []])
+  const usage = 'compiler-bench: usage: compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]\n'
+  for (const args of [[], ['--cluster'], ['--cluster', 'ric1-rd']]) expect(refused(args)).toEqual([2, '', usage, []])
+  expect(refused(['view'], { ticket: false })).toEqual([2, '', 'compiler-bench: no .compiler-bench.json: this shell is of no Ticket with a session\n', []])
+})
+
+/** How the wake check asks a cluster: with the script it runs in the pod (`IN_POD`), the session root, the Ticket's spend, none here, and what `changes` takes. */
+const IN_POD = execFileSync('sh', ['-c', `${/^POD=[^]*?[^\\]$/m.exec(wake)?.[0] ?? 'POD='}\nprintf %s "$POD"`], { encoding: 'utf8' })
+const asked = ({ context, namespace }: Cluster, since?: string) => `/kube/clusters: kubectl exec --context ${context} -n ${namespace} nexus-compiler -- sh -c ${IN_POD} sh `
+  + `/data/sc-run/supercompiler/tune-1  --root /data/sc-run/supercompiler/tune-1${since === undefined ? '' : ` --since ${since}`}`
 /**
- * Runs wake.sh, the Ticket's wake check (sonle5/dsh-superagent-prototype#224), with a stub `kubectl` that logs its arguments and
- * prints `status` as `compiler-bench status` in the pod prints it, or fails as an unreachable pod does when `status` is undefined.
- * Without `recorded`, the marker names no cluster: the agent started no turn 0.
+ * The cursor `compiler-bench changes` prints first (sonle5/nexus-compiler#869), `minute` minutes past nine: the moment it read up to,
+ * the GPU-hours its cluster spent by then and, once turn 0 recorded it, the session's budget.
  */
-function runWake(status: string | undefined, { marker = true, recorded = true } = {}) {
-  const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
-  const root = mkdtempSync(join(tmpdir(), 'supercompiler-wake-'))
-  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
-  mkdirSync(bin); mkdirSync(ticket, { recursive: true })
-  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
-    ...recorded ? { context: 'ric2-rd/sc', namespace: 'sc' } : {} }))
-  writeFileSync(join(root, 'status'), status ?? '')
-  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\n`
-    + (status === undefined ? 'echo "Unable to connect to the server" >&2; exit 1\n' : `cat "${join(root, 'status')}"\n`))
-  chmodSync(join(bin, 'kubectl'), 0o755)
-  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket }
-  const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
-  try {
-    return { status: 0, output: execFileSync('sh', ['-c', wake], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }), log: read() }
-  } catch (error) {
-    const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: read() }
-  }
+const upTo = (minute: number, spent = 0, budget: number | null = 160) => `${Date.UTC(2026, 11, 22, 9, minute) / 1000}-${spent.toFixed(2)}${budget === null ? '' : `/${budget}`}`
+/** One look of the wake check, wake.sh, as the executor runs it with the `cursor` of the look before, empty at the first. */
+function look(cursor: string, pods: Record<string, string>, { clusters = RIC, marker = true, limit = 8, spend = undefined as string | undefined } = {}) {
+  const run = runBench([], { clusters, pods, since: cursor, marker, limit, spend }), [first = '', ...changes] = run.output.trimEnd().split('\n')
+  return { ...run, cursor: first.replace('cursor: ', ''), changes }
 }
-/** sonle5/sglang#51's `compiler-bench status` at four moments of its idle night, and the wake check's line for each (PROVENANCE.md). */
-const NIGHT = join(import.meta.dirname, 'fixtures', 'supercompiler', 'sglang-51-status')
-const MOMENTS = ['1539-lead-idle', '1615-block-opened', '1943-block-ended', '0646-booking-ended']
-const night = (moment: string) => readFileSync(join(NIGHT, `${moment}.json`), 'utf8')
+const PAGE = 'The page as it is now: `compiler-bench view`'
 
-it('the wake check reads #51\'s night as one line a moment, which each event changes and nothing that moves by itself does (#224)', { timeout: 30_000 }, () => {
-  const lines = readFileSync(join(NIGHT, 'lines.txt'), 'utf8').trimEnd().split('\n')
-  const reads = MOMENTS.map(moment => runWake(night(moment)))
-  expect(reads.map(read => [read.status, read.output.trimEnd()])).toEqual(lines.map(line => [0, line]))
-  expect(reads[0]!.log).toBe('kubectl exec -i --context ric2-rd/sc -n sc nexus-compiler -- python3 -m nexus_compiler compiler-bench status '
-    + '--root /data/sc-run/supercompiler/tune-1\n')
-  // The block opens, then ends with the turns it judged; the booking ends as the final's reservation opens.
-  const facts = lines.map(line => JSON.parse(line.slice('compiler-bench status: '.length)) as { blocks: unknown; booking: boolean
-    final: { id: string; status: string; start: number; end: number } })
-  const block = 'block-1797507002662484213', ended = { id: block, status: 'done', judged: [8, 17, 4, 31] }
-  expect(facts.map(fact => fact.blocks)).toEqual([[{ id: block, status: 'reserved' }], [{ id: block, status: 'open' }], [ended], [ended]])
-  expect(facts.map(fact => [fact.booking, fact.final.status])).toEqual([[true, 'reserved'], [true, 'reserved'], [true, 'reserved'], [false, 'open']])
-  expect(facts[3]!.final).toEqual({ id: 'final-1797507002673934908', status: 'open', start: Date.parse('2026-12-18T06:46:14Z') / 1000,
-    end: Date.parse('2026-12-18T15:01:14Z') / 1000 })
-  // The spend, the idle GPU-hours and another workload's claim move by themselves: the line reads as it did.
-  const first = JSON.parse(night(MOMENTS[0]!)) as Record<string, object>
-  const moved = { ...first, spend: { gpu_hours: 21.4, budget: 160, left: 138.6 }, booking: { ...first.booking, idle_gpu_hours: 16 },
-    gpus: { ...first.gpus, 'ait-beta-8x350/7': { state: 'claimed' } } }
-  expect(runWake(JSON.stringify(moved)).output).toBe(runWake(JSON.stringify(first)).output)
+it('the wake check asks every connected cluster what changed since its own cursor, and tells each change with its cluster\'s name, and where the page is (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const quiet = Object.fromEntries(RIC.map(({ name }) => [name, prints(`${upTo(0)}\n`)]))
+  // The first look has nothing to compare with.
+  const first = look('', { ...quiet, 'ric1-rd': 'exit 1' })
+  expect(first).toMatchObject({ status: 0, error: '', output: `cursor: ${JSON.stringify({ 'ric2-rd': upTo(0), 'ric3-rd': upTo(0) })}\n` })
+  expect(first.calls).toEqual(RIC.map(each => asked(each)).sort())
+  const now = { 'ric2-rd': upTo(2, 48.4), 'ric1-rd': upTo(2, 0, null), 'ric3-rd': upTo(2, 0, null) }
+  const next = look(first.cursor, { 'ric2-rd': together('ric2-rd', `${now['ric2-rd']}\n- 09:01 Turn 31, setup B: banked, +3.1% over the baseline [turns.jsonl]\n- 09:02 GPUs taken at 08:52.\n`),
+    'ric1-rd': together('ric1-rd', `${now['ric1-rd']}\n`), 'ric3-rd': together('ric3-rd', `${now['ric3-rd']}\n- 09:00 GPUs freed at 08:50.\n`) })
+  expect(next).toMatchObject({ status: 0, error: '', output: `cursor: ${JSON.stringify(now)}\n- ric2-rd: 09:01 Turn 31, setup B: banked, +3.1% over the baseline [turns.jsonl]\n`
+    + `- ric2-rd: 09:02 GPUs taken at 08:52.\n- ric1-rd: connected since the last look\n- ric3-rd: 09:00 GPUs freed at 08:50.\n${PAGE}\n` })
+  expect(next.calls).toEqual([asked(RIC[0]!, upTo(0)), asked(RIC[1]!), asked(RIC[2]!, upTo(0))].sort())
+  // Nothing changed: the cursor alone, which wakes no one.
+  expect(look(next.cursor, quiet)).toMatchObject({ status: 0, output: first.output.replace('"ric3-rd"', `"ric1-rd":"${upTo(0)}","ric3-rd"`) })
+  // A Ticket without a session has nothing to tell.
+  expect(look('', {}, { marker: false })).toMatchObject({ status: 0, output: 'cursor:\n', calls: [] })
 })
 
-it('a paused final changes the wake check\'s line, so its next read wakes the agent, and an answer does not (sonle5/nexus-compiler#787)', { timeout: 30_000 }, () => {
-  const ended = JSON.parse(night(MOMENTS[3]!)) as Record<string, unknown>
-  const runs = [{ id: 'full-0', answer: null as string | null, total_tok_s_per_gpu: 1.5, itl_p90_ms: 2.25, minutes: {} }]
-  const pause = { status: 'open', opened: 1797591958.5, until: 1797592438.5, booking_holds_until: 1797606074, redo_seconds: 4140, runs }
-  const line = (status: object) => runWake(JSON.stringify(status)).output.trimEnd()
-  const paused = line({ ...ended, final_pause: pause })
-  expect(paused).not.toBe(line(ended))
-  expect((JSON.parse(paused.slice('compiler-bench status: '.length)) as { final_pause: object }).final_pause).toEqual(
-    { status: 'open', opened: 1797591958.5, until: 1797592438.5 })
-  expect(line({ ...ended, final_pause: { ...pause, runs: [{ ...runs[0]!, answer: 'keep' }] } })).toBe(paused)
-  expect(line({ ...ended, final_pause: { ...pause, status: 'closed' } })).not.toBe(paused)
+it('each look of the wake check leaves the Ticket\'s token spend so far in the session of every connected cluster, whole, and none where no session is (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const pods = mkdtempSync(join(tmpdir(), 'supercompiler-sessions-')), bin = join(pods, 'bin')
+  mkdirSync(bin)
+  // The compiler of the pod: what it was asked, and whether at the lowest priority, then a cursor.
+  writeFileSync(join(bin, 'python3'), `#!/bin/sh\n[ "$(ps -o nice= -p $$)" -lt 19 ] || echo "low $*" >>"${pods}/asked"\necho ${upTo(0)}\n`, { mode: 0o755 })
+  // Runs what the wake check runs in the pod of cluster `name`, on that cluster's own root here.
+  const pod = (name: string) => `shift 9; script=$1; shift 3; PATH="${bin}:$PATH" sh -c "$script" sh "${pods}/${name}" "$@"`
+  const file = (name: string) => join(pods, name, 'session', 'token_spend.json'), read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : undefined
+  for (const name of ['ric2-rd', 'ric1-rd']) mkdirSync(join(pods, name, 'session'), { recursive: true })
+  mkdirSync(join(pods, 'ric3-rd'))
+  const run = (spend?: string) => look('', Object.fromEntries(RIC.map(({ name }) => [name, pod(name)])), { spend })
+  expect(run(SO_FAR)).toMatchObject({ status: 0, error: '', cursor: JSON.stringify(Object.fromEntries(RIC.map(({ name }) => [name, upTo(0)]))) })
+  expect(RIC.map(({ name }) => read(file(name)))).toEqual([SO_FAR, SO_FAR, undefined])
+  // No turn 0 ran on the third cluster yet, which would find a session directory of another's making.
+  expect(readdirSync(join(pods, 'ric3-rd'))).toEqual([])
+  expect(readFileSync(join(pods, 'asked'), 'utf8')).toBe('low -m nexus_compiler compiler-bench changes --root /data/sc-run/supercompiler/tune-1\n'.repeat(3))
+  // final refuses half a spend, so the file is replaced, never written over: who opened the one before still reads all of it.
+  linkSync(file('ric2-rd'), join(pods, 'opened'))
+  run(TICKET_END)
+  expect([read(file('ric2-rd')), read(join(pods, 'opened')), readdirSync(join(pods, 'ric2-rd', 'session'))]).toEqual([TICKET_END, SO_FAR, ['token_spend.json']])
+  // Without a spend, as when the gateway could not read it, the last one stays, with its own time.
+  run()
+  expect(read(file('ric2-rd'))).toBe(TICKET_END)
 })
 
-it('the wake check fails, so it wakes no one, when the pod does not answer, and reads one line before turn 0 (#224)', { timeout: 30_000 }, () => {
-  const down = runWake(undefined)
-  expect([down.status === 0, down.output]).toEqual([false, 'Unable to connect to the server\n'])
-  expect(runWake(undefined, { marker: false })).toEqual({ status: 0, output: 'wake: no .compiler-bench.json: prepare started no session\n', log: '' })
-  expect(runWake(undefined, { recorded: false })).toEqual({ status: 0, output: 'wake: .compiler-bench.json names no cluster: no turn 0 was started\n', log: '' })
+it('the wake check tells once of a cluster it could not read for ten minutes, keeps its cursor, and says when it reads it again (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  let cursor = ''
+  const at = (minute: number, pod: string, { state = 'connected', limit = 8 } = {}) => {
+    const run = look(cursor, { 'ric2-rd': prints(`${upTo(minute)}\n`), 'ric3-rd': pod }, { clusters: [RIC[0]!, { ...RIC[2]!, state }], limit })
+    cursor = run.cursor
+    return run.changes
+  }
+  const up = (minute: number, change = '') => prints(`${upTo(minute, 0, null)}\n${change}`), down = `printf '${upTo(0)}\\n- half an answer'; exit 1`
+  expect(at(0, up(0))).toEqual([])
+  expect(at(2, down)).toEqual([])
+  expect(JSON.parse(cursor)).toEqual({ 'ric2-rd': upTo(2), 'ric3-rd': upTo(0, 0, null) })
+  // A cluster that hangs keeps back no other's changes: this one would answer, but far too late.
+  expect(at(8, `trap "" ALRM TERM; sleep 12; ${up(8)}`, { limit: 3 })).toEqual([])
+  expect(at(10, down)).toEqual(['- ric3-rd: not read since 09:00; `compiler-bench view` says why', PAGE])
+  expect(at(12, '', { state: 'tunnel-down' })).toEqual([])
+  expect(at(14, up(14, '- 09:05 GPUs freed at 08:55.\n'))).toEqual(['- ric3-rd: read again', '- ric3-rd: 09:05 GPUs freed at 08:55.', PAGE])
+  // A short gap is no news.
+  expect([at(16, up(16)), at(18, down), at(20, up(20))]).toEqual([[], [], []])
+  // With no cluster read there is no cursor, which the executor tells once and people see in the wake's health.
+  const none = look(cursor, { 'ric2-rd': down }, { clusters: [RIC[0]!, { ...RIC[2]!, state: 'tunnel-down' }] })
+  expect(none).toMatchObject({ status: 1, output: '', calls: [asked(RIC[0]!, upTo(20))], error: 'wake: no connected cluster could be read; `compiler-bench view` says why\n' })
+})
+
+it('the wake check tells once when the spend of several clusters passes a mark of the budget, which none of their compilers can (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const clusters = RIC.slice(0, 2)
+  const spent = (before: number[], after: number[], budgets: (number | null)[] = [160, 160]) => {
+    const cursors = (hours: number[], minute: number) => clusters.map(({ name }, at) => [name, upTo(minute, hours[at], budgets[at])] as const)
+    const { changes } = look(JSON.stringify(Object.fromEntries(cursors(before, 0))),
+      Object.fromEntries(cursors(after, 2).map(([name, cursor]) => [name, prints(`${cursor}\n`)])), { clusters })
+    return changes.filter(line => line !== PAGE)
+  }
+  expect(spent([40.1, 39.8], [40.3, 39.9])).toEqual(['- all clusters: past 50% of the budget: 80.2 of 160 GPU-hours spent'])
+  expect(spent([40.3, 39.9], [40.5, 40])).toEqual([])
+  expect(spent([70, 48], [80, 66])).toEqual(['- all clusters: past 90% of the budget: 146 of 160 GPU-hours spent'])
+  expect(spent([70, 89], [70, 91])).toEqual(['- all clusters: past 100% of the budget: 161 of 160 GPU-hours spent'])
+  // One cluster's spend is its own compiler's to tell, and two budgets have no common mark.
+  expect(spent([79, 0], [81, 0], [160, null])).toEqual([])
+  expect(spent([40, 39.9], [60, 60.2], [160, 120])).toEqual([])
 })
 
 /**
@@ -674,7 +780,7 @@ function distilled(ticket: string, inputs: object): void {
  * Runs `script` after the skill's preamble in a prepared Ticket directory, as the agent does, with stub `kubectl` and `setsid` that
  * log their arguments; the pod runs its script, with its input, on a local session root, `pod`.
  */
-function runAgent(ticket: string, pod: string, script: string, env: Record<string, string> = {}) {
+function runAgent(ticket: string, pod: string, script: string) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-agent-'))
   const bin = join(root, 'bin'), log = join(root, 'log')
   mkdirSync(bin)
@@ -689,7 +795,7 @@ function runAgent(ticket: string, pod: string, script: string, env: Record<strin
   const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
   try {
     return { status: 0, output: execFileSync('sh', ['-c', `${skill.slice(at, skill.indexOf('```', at))}\n${script}`], { encoding: 'utf8', stdio: 'pipe',
-      env: { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, ...env } }), log: read() }
+      env: { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket } }), log: read() }
   } catch (error) {
     const failed = error as { status: number; stderr: string }
     return { status: failed.status, output: failed.stderr, log: read() }
@@ -759,10 +865,6 @@ it('replays sonle5/sglang#51 as posted, as free text and with its Cluster empty:
     expect(started.log).toContain(`setsid nohup python3 -m nexus_compiler compiler-bench zero --root ${root} --inputs ${root}/inputs.json --budget-gpu-hours 160 --commit ${engine} --first\n`)
     expect(readFileSync(join(pod, 'inputs.json'), 'utf8')).toBe(`${JSON.stringify(inputs(body))}\n`)
     expect(JSON.parse(readFileSync(join(run.ticket, '.compiler-bench.json'), 'utf8'))).toMatchObject({ cluster: chosen, context: chosen, namespace: 'supercompiler' })
-    // The deployment's spend command then acts on the cluster the agent recorded.
-    const spent = runAgent(run.ticket, pod, spend, { DSH_SUPERAGENT_TOKEN_SPEND: TICKET_END })
-    expect(spent.log).toBe(`kubectl exec -i --context ${chosen} -n supercompiler nexus-compiler -- sh -c mkdir -p "$1/session" && cat >"$1/session/token_spend.json" sh ${root}\n`)
-    expect(readFileSync(join(pod, 'session', 'token_spend.json'), 'utf8')).toBe(TICKET_END)
   }
 })
 
@@ -785,7 +887,7 @@ it('the skill states the issue as the agent\'s context, the inputs it passes and
     'The root records which at its first run, and a rerun keeps that record, whatever it passes; turn 0\'s record repeats it in `budget.json` and `turn0.json` (`first`, beside `counted`)',
     'The Token budget is the one part of the issue the fixed parts read, since the meter needs it before your first model call',
     'It is required: the fixed parts take no default, so a branch the issue names, such as the fork\'s main, stands for the commit at its head when you read it',
-    'the deployment\'s spend and finish commands act on the cluster it names, and on none while it names none',
+    'the deployment\'s finish command acts on the cluster it names, and on none while it names none',
     'a cluster the issue names is where it starts the session; with none, the cluster turn 0 runs on, and each later turn\'s, is yours, from each cluster\'s state below, which can change while the session runs',
     'a cluster is reachable only while its `state` is `connected`, and serves the session only when its `chips` list the inputs\' `hardware`',
     'unless its root records it as the session\'s first (`--first`, Turn 0 above; feature `first_turn0`); one with a lock carried from another cluster counts either way']) expect(skill).toContain(fact)
@@ -1005,32 +1107,26 @@ it('the skill names no vendor profiling tool, env, counter or register, as the c
   expect(skill).not.toMatch(/rocprof|rocattach|amd-smi|nvidia-smi|\bnsys\b|\bncu\b|CUPTI|\bROCP_|\bROCPROF|\bGRBM_|\bSQ_[A-Z]|\bTCC_|MfmaUtil|VALUBusy|LdsUtil|FETCH_SIZE|WRITE_SIZE|MeanOccupancyPerCU|\b[vsa]gpr\b|s_waitcnt/i)
 })
 
-it('the skill states what wakes the lead and what does not, the spend left, the idle charge an hour and the final\'s reservation, as facts (#224, nexus-compiler#772)', () => {
+it('the skill states what reaches the lead by itself, the spend left, the idle charge an hour and what a final takes, as facts (nexus-compiler#772, #869, #874)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
-  for (const fact of ['Once your own turn has ended with nothing of yours running, no subagent and no shell job, and the Ticket is open, the deployment '
-    + 'reports you waiting and wakes you again on its own (sonle5/dsh-superagent-prototype#224)', 'Every 2 minutes the profile\'s wake check (`wake.sh`) reads one line of `cb status`',
-  'The message gives the line it first read after it reported you waiting and the line it reads now, with their times',
-  '**60 minutes after it reported you waiting**, when nothing else woke you', 'It reports you waiting at your turn\'s end, or, when a shell job of yours '
-    + 'outlasts the turn, once that job ends or is killed 60 minutes after the turn', 'The line is what is compared: the spend, '
-    + 'the idle GPU-hours, the engines and other workloads\' claims are not in it, so their changes wake no one', 'A failed read wakes no one',
-  'While a subagent or a shell job of yours runs, the deployment wakes you on neither',
+  for (const fact of ['What changes on a connected cluster reaches you by itself, also while you, your subagents or your shell jobs work (sonle5/nexus-compiler#869)',
   '`idle_gpu_hours_per_hour`, the GPU-hours that charge takes an hour as of the read', '(sonle5/nexus-compiler#772; feature `idle_rate`)',
   'Each submit\'s feedback gives `spend`, as `cb status` does: the GPU-hours spent (`gpu_hours`), the `budget`, and the GPU-hours `left` of it',
-  '(sonle5/nexus-compiler#772; feature `spend_left`)', '`cb status` gives that reservation while it is held, `reserved` or `open` from its start (`final`',
-  '(sonle5/nexus-compiler#772; feature `final_reservation`)',
+  '(sonle5/nexus-compiler#772; feature `spend_left`)', '`cb status` gives what a final of the best banked turn takes, or of turn 0\'s launch while none is banked (`final_plan`; sonle5/nexus-compiler#874; feature `final_plan`)',
+  'for how long they must be free together before it books them (`books_seconds`)',
   // No rule decides when to stop (the user's ruling (c)): the session ends with its budget or `final --ended`, as the paper's loop does.
   'The session ends only so: when its budget is spent, or when you run `final --ended`', 'TKCC "perpetually loops until a given budget is exhausted" (§4.1)'])
     expect(skill).toContain(fact)
 })
-it('the skill states the booking\'s window as facts: its end, the GPU-hours its GPUs can be charged before it and the final\'s reservation (nexus-compiler#781)', () => {
+it('the skill states the booking\'s window as facts: its end, and the GPU-hours its GPUs can be charged before it (nexus-compiler#781)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
   // The user's ruling (c), 2026-12-18: the window stays as turn 0 books it, the budget at the issue's N GPUs, and is given as facts, no rule.
   for (const fact of ['Turn 0 books the session\'s GPUs for the budget at the issue\'s N GPUs, whatever it holds: B ÷ N hours for a budget of B GPU-hours (R20)',
     'Each submit\'s feedback and `cb status` give the booking\'s `end` (epoch seconds) and `gpu_hours_to_end`: the GPUs the booking holds now times the hours left '
-    + 'to its end, the most those GPUs can be charged before it, busy or idle, to set against `spend.left`', 'The feedback gives `final` too, as `cb status` does',
+    + 'to its end, the most those GPUs can be charged before it, busy or idle, to set against `spend.left`',
     '(sonle5/nexus-compiler#781; feature `booking_end`)', 'On fewer GPUs than N, the booking can be charged only part of the budget before its end, as `gpu_hours_to_end` reads.',
     'the blocks\' turns and the slot\'s boots, on turn 0\'s GPUs, are charged beside it', 'a submit that runs it on with budget left (Parallel agents) gives its '
-    + 'new `end`, and the final\'s reservation moves there', '`start` to `end`, and `gpu_hours_to_end` (Budget and the end; feature `booking_end`)',
+    + 'new `end`.', 'with blocks, no GPU is held for the final (`final_plan`, below)', '`start` to `end`, and `gpu_hours_to_end` (Budget and the end; feature `booking_end`)',
     'The session ends only so: when its budget is spent, or when you run `final --ended`']) expect(skill).toContain(fact)
 })
 it('the skill states the tiers\' one DP-rank map as facts: its split, its intent, what reads zero there and what shows it (nexus-compiler#89)', () => {
@@ -1142,7 +1238,7 @@ it('the skill states free sockets beyond N, an away fast-tier engine, its bookin
   // sonle5/nexus-compiler#820 (the user's ruling of 2026-12-21 on free sockets beyond the session's N): either tier may run on a
   // free socket, the agent's pick; `--new-engine --away GPUS --hours H` books one for a fast-tier engine with its own 8 nulls, its
   // booking charged whole, idle included, extended or released by `cb booking`. Facts and costs, with no rule for the agent.
-  for (const fact of ['With feature `away_engines` (sonle5/nexus-compiler#820), `--new-engine --away <GPU>,… --hours H` boots that engine on GPUs outside the booking instead', 'they are booked from now for H hours with the rest of their CPU socket, and the engine runs under that booking, its pods ending at its end', 'Its nulls pool with no other engine\'s, so it measures its warmup and 8 nulls before its first verdict', 'Without `--hours`, `--away` on the GPUs of the pair\'s own open away booking boots its engine there again and books nothing; another pair\'s booking there is not reused', 'on GPUs that are not exactly the launch\'s world size on its shape', 'where the GPU-hours of all it books, the rest of the socket included, pass the budget left', 'The pair\'s line takes that engine as it takes the pair\'s others while its booking still holds a turn there', '`error: away booking … does not hold the turn: …; extend it (compiler-bench booking --extend <GPU> --hours H) (#820)`', 'the booking stays open, charged, whatever its turns do, until you release it or it ends', 'one booking is never extended and released in one call', 'its whole socket\'s GPU-hours from its opening until it is released or ends, idle included', '`cb booking --root "$ROOT" --extend <GPU> --hours H` runs the away booking holding that GPU H hours past its end where that time is free', 'gives that away booking back now, stopping its idle engine', 'An extension stops the booking\'s idle engine, as its pods end where the booking they booted on ended', 'runs the rest of its work on the booking as another engine\'s turn of the pair does: without blocks its slow tier, and with `--profile` its profile', '`error: the booking\'s GPUs for its slow tier are mid-submit, and its fast engine\'s are its away booking\'s: submit it again once they end`', 'the final step releases every one first', 'The booking\'s target stays at most N: away bookings are beside it', 'its turns as turns, and the rest of its GPU-hours in `spend.unbilled` while it is open and in `idle_gpu_hours` once it closes', '`booking.away`, in each turn\'s feedback and `cb status`, gives each open one', '(`free_sockets`; feature `away_engines`)', '(`free_until`, null for no other workload\'s reservation there)', '(`gpu_hours_per_hour`, one a GPU, idle included)', '(`fast_start_seconds`: its boot, stock check, warmup and its own 8 nulls, at this session\'s measured times)', '(`slow_opening_seconds`)', '(`band_boots`)', 'Either tier may run there, a block through `--on` and a fast-tier engine through `--away`; the compiler picks neither']) expect(skill).toContain(fact)
+  for (const fact of ['With feature `away_engines` (sonle5/nexus-compiler#820), `--new-engine --away <GPU>,… --hours H` boots that engine on GPUs outside the booking instead', 'they are booked from now for H hours with the rest of their CPU socket, and the engine runs under that booking, its pods ending at its end', 'Its nulls pool with no other engine\'s, so it measures its warmup and 8 nulls before its first verdict', 'Without `--hours`, `--away` on the GPUs of the pair\'s own open away booking boots its engine there again and books nothing; with `--hours` it runs that booking on to at least H hours from now; another pair\'s booking there is not reused', 'on GPUs that are not exactly the launch\'s world size on its shape', 'where the GPU-hours of all it books, the rest of the socket included, pass the budget left once every open away booking runs to its end', 'The pair\'s line takes that engine as it takes the pair\'s others while its booking still holds a turn there', 'A turn there that its booking cannot hold runs the booking on by what the turn lacks, or is refused before it starts where another workload holds that time or the budget left does not cover it (sonle5/nexus-compiler#781; feature `extend_in_place`)', '(`engine_until`)', 'a release is refused while a submit holds that booking\'s engine', 'an extension needs the budget left, once every open away booking runs to its end, for its GPU-hours', 'An idle engine there stops shortly before the booking\'s end, at `engine_until`', 'The booking stays open, charged, whatever its turns do, until you release it or it ends', 'one booking is never extended and released in one call', 'its whole socket\'s GPU-hours from its opening until it is released or ends, idle included', '`cb booking --root "$ROOT" --extend <GPU> --hours H` runs the away booking holding that GPU H hours past its end where that time is free', 'gives that away booking back now, stopping its idle engine', 'An extension keeps the engine there warm, also while a submit runs on it (feature `extend_in_place`)', 'runs the rest of its work on the booking as another engine\'s turn of the pair does: without blocks its slow tier, and with `--profile` its profile', '`error: the booking\'s GPUs for its slow tier are mid-submit, and its fast engine\'s are its away booking\'s: submit it again once they end`', 'the final step releases every one first', 'The booking\'s target stays at most N: away bookings are beside it', 'its turns as turns, and the rest of its GPU-hours in `spend.unbilled` while it is open and in `idle_gpu_hours` once it closes', '`booking.away`, in each turn\'s feedback and `cb status`, gives each open one', '(`free_sockets`; feature `away_engines`)', '(`free_until`, null for no other workload\'s reservation there)', '(`gpu_hours_per_hour`, one a GPU, idle included)', '(`fast_start_seconds`: its boot, stock check, warmup and its own 8 nulls, at this session\'s measured times)', '(`slow_opening_seconds`)', '(`band_boots`)', 'Either tier may run there, a block through `--on` and a fast-tier engine through `--away`; the compiler picks neither']) expect(skill).toContain(fact)
   expect(skill).not.toMatch(/away_engines[^\n]*\b(should|prefer|always book|book one when)\b/)  // facts, never a strategy
 })
 
@@ -1188,7 +1284,7 @@ it('names whose each error is, restates a launch past N, reports a block\'s outc
   // ⚑1 (the user, 2026-12-16): a launch past the issue's N is restated within N, from the refusal turn 0 records, never a person's.
   for (const fact of ['Turn 0 recorded it in `$ROOT/session/launch_refusal.json`, as it records a parser refusal', 'take the closest one the parser accepts and SGLang serves within the issue\'s GPUs', 'ask on the issue only when you cannot reach a launch the start image parses and SGLang serves within the issue\'s GPUs', 'and SGLang serves it on at most the issue\'s GPUs, prefill+decode servers summed']) expect(skill).toContain(fact)
   // Item 3: a block says why and where it rolled, and how it ended.
-  for (const fact of ['the ticket in line (`in_line`', '(`needs`) against the seconds the block held then (`holds`)', '(`next_opens`)', "each ticket's next block and when it opens (`to`)", 'A block that opened records its `outcome` when it ends, and so does one that rolled because its runner was gone; a block revoked before it opened records none', '`foreign` another workload\'s load on the socket, `phases` our own engines there, `gaps` a stretch with no fresh busy reading', '`final_from`', 'and each block that recorded an `outcome`, with it']) expect(skill).toContain(fact)
+  for (const fact of ['the ticket in line (`in_line`', '(`needs`) against the seconds the block held then (`holds`)', '(`next_opens`)', "each ticket's next block and when it opens (`to`)", 'A block that opened records its `outcome` when it ends, and so does one that rolled because its runner was gone; a block revoked before it opened records none', '`foreign` another workload\'s load on the socket, `phases` our own engines there, `gaps` a stretch with no fresh busy reading', 'and each block that recorded an `outcome`, with it']) expect(skill).toContain(fact)
   // Item 4: each cluster's compiler and the features this skill marks.
   for (const fact of ["that cluster's compiler (`compiler`: its `commit`, `image` and `features`)", 'A passage marked with a feature (`feature x`) holds only on a cluster whose `cb status` lists `x` in `compiler.features`']) expect(skill).toContain(fact)
   for (const feature of ['decode_rows', 'window_ranks', 'repeat_host_ms', 'error_owner', 'past_n_restated', 'block_outcome', 'gateway_faults', 'null_reruns', 'void_sources', 'turn_errors', 'lock_steps', 'boot_logs']) expect(skill).toContain(`feature \`${feature}\``)

@@ -37,21 +37,29 @@ const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum runtime for an ended ticket's finish command; it starts longer work detached. */
 const FINISH_TIMEOUT_MS = 10 * 60_000
 /**
- * How long a launch waits for its ticket's meter key, a worker for its spend so far, and an ended ticket for its meter spend,
- * from the gateway, which looks for what Tickets need every few seconds.
+ * How long a launch waits for its ticket's meter key, and an ended ticket for its meter spend, from the gateway, which looks for
+ * what Tickets need every few seconds.
  */
 const METER_TIMEOUT_MS = 2 * 60_000
-/** Maximum runtime for the spend command, which writes a live ticket's spend so far when its worker asks. */
-const SPEND_TIMEOUT_MS = 2 * 60_000
 /**
- * How often the wake of a worker reported waiting looks again (`executor.wake`, `executor.wakeMinutes`): it runs the wake
- * command once a look, and the timer's wake comes at the first look past its minutes.
+ * How often the wake of an open ticket looks (`executor.wake`, `executor.wakeMinutes`): it runs the wake command once a look,
+ * and the timer's wake comes at the first look past its minutes.
  */
 const WAKE_CHECK_MS = 2 * 60_000
 /** Maximum runtime for the wake command. */
 const WAKE_TIMEOUT_MS = 2 * 60_000
-/** Character limit for each read of the wake command a wake message quotes. */
-const WAKE_CHARS = 2000
+/**
+ * How long a look waits for the gateway to read a metered ticket's spend so far. The gateway asks every few seconds, one deployment
+ * and one ticket after another, so a busy one can take longer: that look then runs the wake command without the spend, and the next
+ * one asks again.
+ */
+const WAKE_SPEND_MS = 20_000
+/** What the first line of the wake command's output starts with: the point it read up to, which its next look gets back. */
+const WAKE_CURSOR = 'cursor:'
+/** Character limit for the changes one look of the wake command tells a worker. */
+const WAKE_CHARS = 8000
+/** How long the wake command fails without a break before its worker, which then hears of no change, is told so. */
+const WAKE_FAILED_MS = 10 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
 const UNPUSHED_TIMEOUT_MS = 2 * 60_000
 /** How often the workspaces that ended tickets kept are checked again. */
@@ -87,6 +95,26 @@ const BACKGROUND_LIMIT_MS = 60 * 60_000
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
+/**
+ * Whether a ticket's worker handed off to a person: its last word was its result, a question for a person, or a blocked or
+ * failed report. An Input delivered after its result or question, or to an Assignment that has not reported, is new work.
+ */
+const handedOff = (ticket: Ticket): boolean => {
+  const assignment = runningAssignment(ticket), report = assignment?.report
+  const since = !!assignment?.deliveredAt && (!report || assignment.deliveredAt >= report.at)
+  return ((report?.state === 'ready' || !!ticket.attention) && !since) || waitsForPerson(ticket)
+}
+/**
+ * Whether only wakes reached a ticket's worker since its last turn that left nothing running (`idleAt`): what it ends its turn
+ * with is then no news for people, whom it tells with a report.
+ * @param typed - when a person's message typed into its Session last started a turn.
+ */
+const onlyWoken = (ticket: Ticket, typed = ''): boolean => {
+  const idleAt = runningAssignment(ticket)?.idleAt
+  if (idleAt === undefined || typed > idleAt) return false
+  const since = ticket.inputs.filter(input => (input.kind === 'trigger' && input.readAt || input.at) > idleAt)
+  return since.length > 0 && since.every(input => input.kind === 'wake')
+}
 /** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
@@ -228,7 +256,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted' | 'steered'>
+    | 'assignmentInterrupted' | 'steered' | 'note'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'keys' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'pending'>
@@ -329,7 +357,7 @@ function policyMessage(effect?: PolicyEffect): string {
 export const inputResource = (ticketId: string, inputId: string): string => `ticket/${ticketId}/input/${key(inputId)}`
 /**
  * Formats a ticket input for worker delivery: a `trigger` rendered via `trigger` (or by its ID and read path when absent),
- * a `policy-changed` notice, a `resumed` notice, an orchestrator `note`, or a `text` input as written.
+ * a `policy-changed` notice, a `resumed` notice, an orchestrator `note`, or a `wake` or `text` input as written.
  * Returns `undefined` for legacy `reopen` inputs, which are historical only because the schema 11 migration converted pending reopen inputs into text inputs.
  */
 export function inputMessage(input: TicketInput, trigger?: object): string | undefined {
@@ -339,7 +367,7 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
-  return input.kind === 'text' ? input.text : undefined
+  return input.kind === 'text' || input.kind === 'wake' ? input.text : undefined
 }
 /**
  * Tracks active and starting worker sessions against the configured concurrency limit: a ticket holds a slot while its
@@ -410,6 +438,8 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  /** Since when the wake command has failed at every look, by ticket, and whether its worker was told (`WAKE_FAILED_MS`). */
+  private readonly wakeFails = new Map<string, { since: string; told?: true }>()
   /**
    * The tickets whose worker's turn a spent shared limit cut off, by ticket, with its assignment: each goes on once no hold
    * keeps its route. Their tickets stay open and claimed, and the silence rule does not count the time they wait.
@@ -437,7 +467,7 @@ export class DshExecutor implements Executor {
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
-    // A wake that finds nothing to wake its worker for looks again a check later (`Later`); a failed one retries as often.
+    // A wake whose worker cannot hear of changes now looks again a check later (`Later`); a failed one retries as often.
     host.effects.handle('wake', payload => this.wakeQueued(payload), { limit: () => host.paused() ? 0 : 4,
       retry: [WAKE_CHECK_MS, WAKE_CHECK_MS] })
   }
@@ -642,27 +672,6 @@ export class DshExecutor implements Executor {
     if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
     await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(FINISH_TIMEOUT_MS)]), { env, label: `the finish command for ${ticket.execution.directory}`, timeoutMs: FINISH_TIMEOUT_MS })
-  }
-  /**
-   * Writes a live metered ticket's spend so far, which its worker asks for: the gateway reads it from the meter's ledger while
-   * the key stays, and the configured `executor.spend` command runs once with it in `DSH_SUPERAGENT_TOKEN_SPEND`, as the JSON
-   * the gateway read, with sh in the execution root and the ticket's execution environment variables, as the finish command
-   * runs, for at most `SPEND_TIMEOUT_MS`. Returns the spend.
-   * @throws Error when no spend command is set, the ticket has no meter key or ended, or the gateway could not read the spend
-   * or did not within `METER_TIMEOUT_MS`; CliError with the command's output when it fails.
-   */
-  async writeSpend(ticketId: string, signal: AbortSignal): Promise<TicketUsage> {
-    const command = this.host.store.settings().executor.spend.trim()
-    if (!command) throw new Error('No spend command is set, so nothing writes the spend')
-    const spend = await this.host.meters.read(ticketId, AbortSignal.any([signal, this.host.lifetime, AbortSignal.timeout(METER_TIMEOUT_MS)]))
-      .catch(meterTimeout('No gateway read the ticket\'s spend'))
-    const ticket = this.host.store.tickets.get(ticketId)
-    if (!ticket?.execution || !liveTicket(ticket)) throw new Error('Ticket ended; its finish command writes its spend')
-    const env = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])),
-      DSH_SUPERAGENT_TOKEN_SPEND: JSON.stringify(spend) }
-    await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([signal, this.host.lifetime,
-      AbortSignal.timeout(SPEND_TIMEOUT_MS)]), { env, label: `the spend command for ${ticket.execution.directory}`, timeoutMs: SPEND_TIMEOUT_MS })
-    return spend
   }
   /**
    * Removes an ended ticket's workspace directory as the worker and prunes the git worktree record it leaves in its repository.
@@ -970,6 +979,7 @@ export class DshExecutor implements Executor {
       () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
     this.watch(ticket.id, assignment.id)
+    this.armWake(ticket.id)
     const stopped = this.host.store.get(KV.executor.stopped(ticket.id))
     if (stopped?.subagents.length) void this.background(this.resumeStopped(ticket.id, agent, stopped))
   }
@@ -1313,13 +1323,6 @@ export class DshExecutor implements Executor {
       const stored = this.host.store.tickets.get(ticket.id)
       return stored && liveTicket(stored) && runningAssignment(stored)?.id === idle.id ? stored : undefined
     }
-    // A worker whose last word was its result, a question for a person, or a blocked or failed report handed off to a person;
-    // an Input delivered after its result or question, or to an Assignment that has not reported, is new work.
-    const handedOff = (stored: Ticket) => {
-      const assignment = runningAssignment(stored), report = assignment?.report
-      const since = !!assignment?.deliveredAt && (!report || assignment.deliveredAt >= report.at)
-      return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
-    }
     const before = live()
     if (!before || this.host.closing()) return
     // A turn a person started in the Session is the person's work, which goes on in the background as any turn's does.
@@ -1375,82 +1378,98 @@ export class DshExecutor implements Executor {
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
       const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+      this.armWake(ticket.id)
+      // What it says of a wake alone stays as the ticket's latest report.
+      if (!stopped && onlyWoken(current, this.personal.get(ticket.id))) return
       // A quiet final after orchestrator_report is not a new status or an empty handoff.
       if (said) this.relay(resultRelay(updated, 'waiting', said))
       else if (!before.trim()) {
         this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
       }
-      this.armWake(updated)
     })
   }
   /**
-   * Arms the wake of a ticket just reported waiting that stays open, when `executor.wake` or `executor.wakeMinutes` is set: a
-   * durable `wake` effect, so a restart keeps it, which replaces any earlier wake of the ticket (see `wakeQueued`).
+   * Arms the wake of a ticket (see `wakeQueued`) when `executor.wake` or `executor.wakeMinutes` is set: at each launch, and at
+   * each waiting report, which arms one set since the launch. It is a durable `wake` effect, so a restart keeps it.
    */
-  private armWake(ticket: Ticket): void {
+  private armWake(ticketId: string): void {
     const { wake, wakeMinutes } = this.host.store.settings().executor
-    const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
-    if ((!wake.trim() && !wakeMinutes) || assignment?.report?.state !== 'waiting') return
-    this.host.effects.enqueue('wake', ticket.id, { ticketId: ticket.id, assignmentId: assignment.id, reportAt: assignment.report.at })
-  }
-  /** Whether the wake of the waiting report at `reportAt` still waits: that report is the last of the ticket's running Assignment, and its worker neither runs nor has an Input on its way. */
-  private wakes(ticket: Ticket, assignmentId: string, reportAt: string): boolean {
-    const assignment = liveTicket(ticket) ? runningAssignment(ticket) : undefined
-    return assignment?.id === assignmentId && assignment.report?.state === 'waiting' && assignment.report.at === reportAt
-      && !ticket.attention && !ticket.undelivered.length && !this.host.effects.pending('delivery', ticket.id) && !this.running(ticket)
+    if (wake.trim() || wakeMinutes) this.host.effects.enqueue('wake', ticketId, { ticketId })
   }
   /**
-   * Wakes the worker of a ticket reported waiting (`armWake`) once the `executor.wake` command reads otherwise than at its first
-   * read after the report, or once `executor.wakeMinutes` passed since the report, whichever comes first. Each look runs the
-   * command once; with no change and the timer not due, it looks again after `WAKE_CHECK_MS` (`Later`). A failed read wakes
-   * nothing. The wake is dropped once the ticket ended, another Assignment or report replaced the one it is for, or the worker
-   * runs or has an Input on its way: the worker's next turn that ends waiting arms another. It waits while a subagent or a
-   * shell job of the worker works, whose end wakes the worker. Its message states what changed and where it was read, never
-   * what to do, and goes once per report, whatever retries the effect takes.
+   * One look of an open ticket's wake, which looks again every `WAKE_CHECK_MS` until the ticket ends: it runs the `executor.wake`
+   * command and tells the worker what the command says changed since the last look that told it (`readWake`). Its message is an
+   * Input, which reaches a worker at work at its next step and opens a turn for an idle one, also while its subagents and shell
+   * jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting report with nothing
+   * of the worker's running, the Input says that instead.
+   *
+   * It does not look while the worker could not hear of a change or need not yet: an Input is on its way, the worker handed off
+   * to a person, or its turn waits for the model provider. What changed meanwhile comes in one message after that, since only
+   * a message moves the cursor on. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
    */
-  private async wakeQueued(wake: EffectPayloads['wake']): Promise<void> {
-    const { ticketId, assignmentId, reportAt, read } = wake
-    const due = () => {
-      const ticket = this.host.store.tickets.get(ticketId)
-      return ticket && !this.host.closing() && this.wakes(ticket, assignmentId, reportAt) ? ticket : undefined
-    }
-    const ticket = due()
-    if (!ticket) return
-    const sessionId = workerSessionId(ticketId), agent = this.host.context.agents.get(sessionId as SessionId)
-    if (runningJobs(this.host.context, sessionId, this.left.get(ticketId)?.jobs).length
-      || (agent && await subagentsWork(this.host.context, agent))) throw new Later('The worker\'s background work runs')
-    const { wake: command, wakeMinutes } = this.host.store.settings().executor
-    const at = now()
-    const found = command.trim() ? await this.readWake(ticket, command) : undefined
-    if (!due()) return
-    const output = found && 'output' in found ? found.output : undefined
-    if (output !== undefined && !read) {
-      // The first read after the report is what a later read is compared with.
-      this.host.effects.enqueue('wake', ticketId, { ...wake, read: { output, at } }, WAKE_CHECK_MS)
+  private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
+    const cursor = KV.executor.wakeCursor(ticketId), { wake: command, wakeMinutes } = this.host.store.settings().executor
+    const open = this.host.store.tickets.get(ticketId)
+    if (!open || !liveTicket(open) || (!command.trim() && !wakeMinutes)) {
+      this.host.store.delete(cursor); this.wakeFails.delete(ticketId)
       return
     }
-    const cut = (text: string) => text.length <= WAKE_CHARS ? text : `${text.slice(0, WAKE_CHARS)}…`
-    const since = `since your last turn ended, by ${reportAt}; no subagent or shell job of yours runs now`
-    let text: string | undefined
-    if (output !== undefined && read && output !== read.output) {
-      text = `The deployment's wake check (executor.wake) reads a change ${since}.\nAt ${read.at} it read:\n${cut(read.output)}\n`
-        + `At ${at} it reads:\n${cut(output)}`
-    } else if (wakeMinutes && Date.parse(at) - Date.parse(reportAt) >= wakeMinutes * 60_000) {
-      const check = !command.trim() ? 'The deployment sets no wake check (executor.wake).'
-        : found && 'error' in found ? `The deployment's wake check (executor.wake) failed at ${at}: ${found.error}`
-        : `The deployment's wake check (executor.wake) reads at ${at} as it read at ${read?.at}:\n${cut(output ?? '')}`
-      text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed ${since}. ${check}`
+    const hears = (): Ticket => {
+      const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
+      if (!ticket || !assignment || ticket.undelivered.length || handedOff(ticket) || this.resuming.has(assignment.id)
+        || this.cooling.has(assignment.id) || this.host.closing()) throw new Later('The worker hears of no change now')
+      return ticket
     }
-    if (!text) throw new Later('Nothing changed')
-    this.slots.reserve(ticketId, 'wake')
-    try { await this.host.sessions.prompt(sessionId, `wake:${assignmentId}:${reportAt}`, text, 'queue') } finally { this.slots.free(ticketId) }
+    const waiting = wakeMinutes ? await this.waitingSince(hears()) : undefined
+    const read = command.trim() ? await this.readWake(hears(), command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
+      ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
+    hears()
+    const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
+    const failure = read && 'error' in read ? read.error : undefined
+    const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
+    if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
+    let text: string | undefined
+    if (read && 'changes' in read && read.changes) {
+      text = `The deployment's wake check (executor.wake) found, at ${at}:\n`
+        + (read.changes.length <= WAKE_CHARS ? read.changes : `${read.changes.slice(0, WAKE_CHARS)}…`)
+    } else if (fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
+      fails.told = true
+      text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
+    } else if (waiting && past(waiting, wakeMinutes * 60_000)) {
+      text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
+    }
+    this.host.store.atomic(() => {
+      if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
+      if (text) this.host.engine.note(ticketId, text, 'wake')
+      if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
+    })
+    // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
+    if (fails) throw new Error(failure)
   }
-  /** One read of the wake command for `ticket`, run as the finish command runs, for at most `WAKE_TIMEOUT_MS`: its trimmed output, or why it failed. */
-  private async readWake(ticket: Ticket, command: string): Promise<{ output: string } | { error: string }> {
-    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
-    return runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
-      AbortSignal.timeout(WAKE_TIMEOUT_MS)]), { env, label: `the wake command for ${ticket.execution?.directory ?? ticket.id}`,
-      timeoutMs: WAKE_TIMEOUT_MS }).then(output => ({ output: output.trim() }),
-        (error: unknown) => ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) }))
+  /** When a ticket's worker was reported waiting, while that report stands and neither its turn, a subagent nor a shell job of it runs. */
+  private async waitingSince(ticket: Ticket): Promise<string | undefined> {
+    const report = runningAssignment(ticket)?.report, sessionId = workerSessionId(ticket.id)
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    if (report?.state !== 'waiting' || this.running(ticket) || runningJobs(this.host.context, sessionId, this.left.get(ticket.id)?.jobs).length
+      || (agent && await subagentsWork(this.host.context, agent))) return undefined
+    return report.at
+  }
+  /**
+   * One run of the wake command for `ticket`, as the finish command runs, for at most `WAKE_TIMEOUT_MS`, with `since`, the cursor
+   * its last look that told the worker printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
+   * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. A metered ticket's spend so far, which the
+   * gateway reads while the key stays, is in `DSH_SUPERAGENT_TOKEN_SPEND`, as the finish command gets the ticket's whole spend; one
+   * the gateway cannot read within `WAKE_SPEND_MS` is left unset, as what changed matters without it.
+   * @throws Error when the command fails, or its first line gives no cursor.
+   */
+  private async readWake(ticket: Ticket, command: string, since: string): Promise<{ cursor: string; changes: string }> {
+    const env: Record<string, string> = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])), DSH_SUPERAGENT_WAKE_SINCE: since }
+    const spend = await this.host.meters.read(ticket.id, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(WAKE_SPEND_MS)])).catch(() => undefined)
+    if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
+    const output = await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
+      AbortSignal.timeout(WAKE_TIMEOUT_MS)]), { env, label: `the wake command for ${ticket.execution?.directory ?? ticket.id}`, timeoutMs: WAKE_TIMEOUT_MS })
+    const [first = '', ...changes] = output.trim().split('\n')
+    if (!first.startsWith(WAKE_CURSOR)) throw new Error(`Its output does not start with a "${WAKE_CURSOR}" line: ${first.slice(0, 100)}`)
+    return { cursor: first.slice(WAKE_CURSOR.length).trim(), changes: changes.join('\n').trim() }
   }
 }

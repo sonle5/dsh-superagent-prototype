@@ -25,6 +25,7 @@ it('keeps a person\'s own value where another save changed the same setting, and
 })
 
 it('saves the Eval block on the Policy settings and the Executor with its execution environment on the Execution settings, each against its own revision', async () => {
+  server.settings = { ...server.settings, executor: { ...server.settings.executor, commands: { page: 'echo page', old: 'echo old' } } }
   await mount()
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
@@ -50,9 +51,12 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLTextAreaElement>(zh.finishCommand), 'sh finish.sh')
   await type(field<HTMLInputElement>(zh.tokenBudget), 'budget.json')
-  await type(field<HTMLTextAreaElement>(zh.spendCommand), 'sh spend.sh')
   await type(field<HTMLTextAreaElement>(zh.wakeCommand), 'sh wake.sh')
   await type(field<HTMLInputElement>(zh.wakeMinutes), '60')
+  // Each command of the deployment is a field under its name, and a cleared one is removed.
+  const command = (name: string) => field<HTMLTextAreaElement>(zh.agentCommand.replace('{name}', name))
+  await type(command('page'), 'sh page.sh')
+  await type(command('old'), ' ')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
   const [workerProvider, workerModel, effort] = all('.dt-model input') as [HTMLInputElement, HTMLInputElement, HTMLInputElement]
   await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
@@ -62,8 +66,8 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
-      model: 'worker-model', reasoningEffort: 'high' }, prepareRetries: 20, finish: 'sh finish.sh', tokenBudget: 'budget.json', spend: 'sh spend.sh',
-    silenceMinutes: 60, wake: 'sh wake.sh', wakeMinutes: 60 })
+      model: 'worker-model', reasoningEffort: 'high' }, prepareRetries: 20, finish: 'sh finish.sh', tokenBudget: 'budget.json',
+    silenceMinutes: 60, wake: 'sh wake.sh', wakeMinutes: 60, commands: { page: 'sh page.sh' } })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual([remote('settings/eval'),
     remote('settings/executor')])
 })

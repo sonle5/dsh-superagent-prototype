@@ -84,6 +84,7 @@ export function ExecutionSettings() {
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
     value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), prepareRetries: numberOf(value.prepareRetries),
       silenceMinutes: numberOf(value.silenceMinutes), wakeMinutes: numberOf(value.wakeMinutes),
+      commands: Object.fromEntries(Object.entries(value.commands).filter(([, script]) => script.trim())),
       blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
@@ -139,17 +140,18 @@ export function ExecutionSettings() {
             <Input className="dt-mono" value={value.tokenBudget} maxLength={LIMITS.tokenBudget} placeholder={t('tokenBudgetEmpty')}
               spellCheck={false} onChange={event => edit({ tokenBudget: event.target.value })} />
           </Field>
-          <Field label={t('spendCommand')} hint={t('spendCommandHint')}>
-            <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.spendCommand} spellCheck={false}
-              placeholder={t('spendCommandEmpty')} value={value.spend}
-              onChange={event => edit({ spend: event.target.value })} />
-          </Field>
           <Field label={t('wakeCommand')} hint={t('wakeCommandHint')}>
             <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.wakeCommand} spellCheck={false}
               placeholder={t('wakeCommandEmpty')} value={value.wake}
               onChange={event => edit({ wake: event.target.value })} />
           </Field>
           <EnvironmentVariables groups={environment.variables} sources={sources} onPick={insert} />
+          {Object.entries(value.commands).map(([name, script]) => <Field key={name} label={t('agentCommand', { name })}
+            hint={t('agentCommandHint')}>
+            <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.agentCommand} spellCheck={false}
+              placeholder={t('agentCommandEmpty')} value={script}
+              onChange={event => edit({ commands: { ...value.commands, [name]: event.target.value } })} />
+          </Field>)}
           <Field label={t('blockedCommands')} hint={t('blockedCommandsHint')}>
             <Input className="dt-mono" value={value.blockedCommands} placeholder={t('blockedCommandsNone')} spellCheck={false}
               onChange={event => edit({ blockedCommands: event.target.value })} />

@@ -482,9 +482,11 @@ const OPEN_STATUSES = '.statuses[] | select(.state != "success") | .context'
  * @param blockedCommands - Command names that fail in worker shells.
  * @param reviewGates - Names of the check runs and commit statuses that wait for review approval, which the `gh` shim
  * does not count against an approval.
+ * @param commands - The `sh` scripts of the deployment's own commands, by name.
  */
 export async function writeEnvironment(
   deployment: Pick<Deployment, 'stateDir' | 'repository' | 'github' | 'feishu'>, blockedCommands: readonly string[], reviewGates: readonly string[],
+  commands: Readonly<Record<string, string>> = {},
 ): Promise<void> {
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
@@ -532,6 +534,7 @@ export async function writeEnvironment(
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
+  for (const [name, script] of Object.entries(commands)) await shim(name, script)
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   // The moment this token was saved: the budget the Source reads from its responses belongs to this token.
   await own(join(dir, 'github-linked-at'), `${MARKER}\n${new Date().toISOString()}\n`)
