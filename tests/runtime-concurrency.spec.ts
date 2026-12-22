@@ -643,7 +643,7 @@ describe('a worker whose work runs in the background', () => {
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(wake))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(job, one.sessionId, expect.any(String))
     // Its prompt says so before it leaves a job running.
-    expect(guides.work).toContain('a job running 60 minutes after your turn ended is killed')
+    expect(guides.work).toContain('60 minutes after the turn it is killed')
     // The woken turn reports; the ticket is not reported waiting meanwhile.
     expect(latestAssignment(ticket())?.report).toBeUndefined()
     expect(h.relays(h.runtime.masterId).some(relay => relay.kind === 'worker_report')).toBe(false)
