@@ -96,9 +96,9 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
  * (`tokenBudget`, empty for none), the `spend` command that writes a metered ticket's spend so far when its worker asks, how
  * many minutes a running
  * Assignment whose worker stopped may stay without a report before its ticket fails (`silenceMinutes`, 0 turns this off),
- * the `wake` command whose changed output wakes a waiting worker, and how many minutes after its turn ended such a worker is
- * woken when nothing else woke it (`wakeMinutes`, 0 turns this off), the deployment's own `commands` for its agents' shells,
- * each an `sh` script under the name they call it by, and blocked commands.
+ * the `wake` command that prints what changed around an open ticket's work for its worker, and how many minutes after a waiting
+ * report with nothing of its running a worker is woken when nothing else woke it (`wakeMinutes`, 0 turns this off), the
+ * deployment's own `commands` for its agents' shells, each an `sh` script under the name they call it by, and blocked commands.
  */
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),

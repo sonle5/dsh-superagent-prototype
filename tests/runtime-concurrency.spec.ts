@@ -811,160 +811,225 @@ describe('a worker whose work runs in the background', () => {
     expect(h.jobs.service.kill).toHaveBeenCalledWith(first, sessionId, expect.any(String))
   })
 })
-describe('a worker reported waiting with nothing running (#224)', () => {
-  /**
-   * The wake check the settings name, and what each of its runs prints: `read.line` as the run starts, or, while it is
-   * undefined, a failure; a run ends once `read.gate` resolves, when it is set.
-   */
+describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
   const WAKE = 'sh wake.sh'
-  const read = { line: undefined as string | undefined, runs: 0, gate: undefined as Promise<void> | undefined }
-  /** The wake messages the worker of `sessionId` was sent, in order. */
-  const wakes = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
-    .filter(call => call.sessionId === sessionId && /executor\.wake/.test(call.text)).map(call => call.text)
-  /** Moves the clock to `at` and lets the effects that are due by then run. */
-  const at = async (time: string) => { vi.setSystemTime(Date.parse(time)); await h.runtime.idle() }
-  beforeEach(() => {
-    read.line = undefined; read.runs = 0; read.gate = undefined
-    const spawn = h.subprocess.spawn.getMockImplementation()!
-    h.subprocess.spawn.mockImplementation(spec => {
-      if (spec.argv.join(' ') !== `sh -c ${WAKE}`) return spawn(spec)
-      read.runs++
-      const line = read.line, exited = { exitCode: line === undefined ? 1 : 0, signal: null }
-      const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-      return { done: read.gate ? read.gate.then(() => exited) : Promise.resolve(exited),
-        collected: { stdout: reader(line ?? ''), stderr: reader(line === undefined ? 'Unable to connect to the server' : '') } }
-    })
-  })
-  afterEach(() => { vi.useRealTimers() })
-  /** Sets the executor's wake check and timer. */
-  const wakeOn = (wake: string, wakeMinutes: number) => {
-    const settings = h.runtime.store.settings()
-    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, wake, wakeMinutes } })
-  }
   /**
-   * The worker's turn ends with nothing running at `time`, it is reported waiting, and the effects due then run: returns when the
-   * report was made, which the wait for it moves a few milliseconds past `time`.
+   * What the wake command the settings name reads: a log of changes, up to which its cursor counts. A run prints the lines after
+   * the cursor it was given, or none at the first, once `gate` resolves; it fails while `error` is set. `since` keeps the cursor
+   * each run was given.
    */
+  const check = { log: [] as string[], since: [] as (string | undefined)[], gate: undefined as Promise<void> | undefined, error: '' }
+  /** The wakes the worker of `sessionId` was sent, in order: how each reached it, and what it said. */
+  const wakes = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === sessionId && /executor\.wake/.test(call.text)).map(call => [call.mode, call.text])
+  const found = (time: string, ...lines: string[]) => `The deployment's wake check (executor.wake) found, at ${new Date(time).toISOString()}:\n${lines.join('\n')}`
+  /** Moves the clock to `time` and lets the effects that are due by then run. */
+  const at = async (time: string) => { vi.setSystemTime(Date.parse(time)); await h.runtime.idle() }
+  const report = (ticketId: string) => latestAssignment(h.runtime.store.tickets.get(ticketId)!)?.report
+  /** The worker's turn ends with nothing running at `time`, and it is reported waiting: returns when, as the wait for it moves the clock on. */
   const turnEnds = async (sessionId: string, ticketId: string, time: string) => {
     vi.setSystemTime(Date.parse(time))
     idle(sessionId)
-    const report = () => latestAssignment(h.runtime.store.tickets.get(ticketId)!)?.report
-    await vi.waitFor(() => expect(report()?.state === 'waiting' && report()!.at >= new Date(time).toISOString()).toBe(true))
+    await vi.waitFor(() => expect(report(ticketId)?.state === 'waiting' && report(ticketId)!.at >= new Date(time).toISOString()).toBe(true))
     await h.runtime.idle()
-    return { reportAt: report()!.at }
+    return report(ticketId)!.at
   }
-  it('replays sonle5/sglang#51\'s night: the lead is woken once at each event its wake check reads, the block\'s end among them', async () => {
-    // The wake check's line at 15:39:23Z, when the lead's turn ended, and at the block's opening, the block's end and the booking's end.
-    const night = join(import.meta.dirname, 'fixtures', 'supercompiler', 'sglang-51-status', 'lines.txt')
-    const [idleRead, opened, ended, final] = readFileSync(night, 'utf8').trimEnd().split('\n')
+  /** The worker's last words, as its Session holds them. */
+  const said = (sessionId: string, text: string) => {
+    (h.agents.get(sessionId) as unknown as { session: { snapshotEvents: () => unknown[] } }).session.snapshotEvents =
+      () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
+  }
+  const wakeOn = (wake: string, wakeMinutes: number, rest: object = {}) => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, wake, wakeMinutes, ...rest } })
+  }
+  beforeEach(() => {
+    Object.assign(check, { log: [], since: [], gate: undefined, error: '' })
+    const spawn = h.subprocess.spawn.getMockImplementation()!
+    h.subprocess.spawn.mockImplementation(spec => {
+      if (spec.argv.join(' ') !== `sh -c ${WAKE}`) return spawn(spec)
+      const since = (spec as { env?: Record<string, string> }).env?.DSH_SUPERAGENT_WAKE_SINCE
+      check.since.push(since)
+      const output = [`cursor: ${check.log.length}`, ...since ? check.log.slice(Number(since)) : []].join('\n')
+      const exited = { exitCode: check.error ? 1 : 0, signal: null }
+      const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+      return { done: check.gate ? check.gate.then(() => exited) : Promise.resolve(exited),
+        collected: { stdout: reader(output), stderr: reader(check.error) } }
+    })
     vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
-    wakeOn(WAKE, 0)
-    const lead = await h.acceptedTicket(feishu('1', '@bot 修一'))
-    read.line = idleRead
-    const first = await turnEnds(lead.sessionId, lead.ticket.id, '2026-12-17T15:39:23.861Z')
-    // Its first read is what later reads are compared with; reads that read the same wake no one.
-    expect([read.runs, wakes(lead.sessionId)]).toEqual([1, []])
-    await at('2026-12-17T15:41:30Z'); await at('2026-12-17T16:10:00Z')
-    expect([read.runs, wakes(lead.sessionId)]).toEqual([3, []])
-    read.line = opened
-    await at('2026-12-17T16:16:00Z')
-    // Its first read ran as the report was made.
-    const readAt = /\nAt (\S+) it read:\n/.exec(wakes(lead.sessionId)[0] ?? '')?.[1] ?? ''
-    expect(Date.parse(readAt) - Date.parse(first.reportAt)).toBeLessThan(1000)
-    expect(wakes(lead.sessionId)).toEqual([`The deployment's wake check (executor.wake) reads a change since your last turn ended, by `
-      + `${first.reportAt}; no subagent or shell job of yours runs now.\nAt ${readAt} it read:\n${idleRead}\n`
-      + `At 2026-12-17T16:16:00.000Z it reads:\n${opened}`])
-    expect(h.agents.get(lead.sessionId)!.status).toBe('running')
-    // Its turn ends again, and the block's end, then the booking's, each wake it once.
-    const second = await turnEnds(lead.sessionId, lead.ticket.id, '2026-12-17T16:20:00Z')
-    read.line = ended
-    await at('2026-12-17T19:44:00Z')
-    expect(wakes(lead.sessionId)).toHaveLength(2)
-    expect(wakes(lead.sessionId)[1]).toContain(`by ${second.reportAt}; `)
-    expect(wakes(lead.sessionId)[1]).toContain(` it read:\n${opened}\nAt 2026-12-17T19:44:00.000Z it reads:\n${ended}`)
-    await turnEnds(lead.sessionId, lead.ticket.id, '2026-12-17T19:50:00Z')
-    read.line = final
-    await at('2026-12-18T06:48:00Z')
-    expect(wakes(lead.sessionId)).toHaveLength(3)
-    expect(wakes(lead.sessionId)[2]).toContain(`it reads:\n${final}`)
-    // A wake goes once, whatever runs of its effect follow.
-    await at('2026-12-18T06:52:00Z')
-    expect(wakes(lead.sessionId)).toHaveLength(3)
   })
-  it('wakes no one while a subagent of the worker works, and drops the wake once the subagent\'s end wakes the worker', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    wakeOn(WAKE, 1)
+  afterEach(() => { vi.useRealTimers() })
+  it('tells a worker what changed, once, at its next step while it works, and in a new turn while only its subagent works or nothing does', async () => {
+    // One slot for all: a worker with a subagent or a job at work holds it, so its wake needs no other.
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-    const child = h.subagents.spawn(one.sessionId)
-    read.line = 'first'
-    idle(one.sessionId)
-    // Past the background limit the worker is reported waiting while its subagent still works.
-    await vi.advanceTimersByTimeAsync(60 * 60_000)
-    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
-    read.line = 'second'
-    await vi.advanceTimersByTimeAsync(5 * 60_000); await h.runtime.idle()
-    expect([read.runs, wakes(one.sessionId)]).toEqual([0, []])
-    expect(h.runtime.effects.pending('wake', one.ticket.id)).toBe(true)
-    h.subagents.settle(child)
+    // The first look, at the launch, sets the cursor.
+    expect([check.since, wakes(one.sessionId)]).toEqual([[''], []])
+    check.log.push('turn 0: build done')
+    await at('2026-12-17T15:33:00Z')
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:33:00Z', 'turn 0: build done')]])
+    // Its turn ends while a subagent and a shell job work.
+    const child = h.subagents.spawn(one.sessionId), job = h.jobs.run(one.sessionId)
+    idle(one.sessionId); await h.runtime.idle()
+    check.log.push('turn 3 judged', 'turn 3 banked')
+    await at('2026-12-17T15:36:00Z')
+    expect(wakes(one.sessionId).slice(1)).toEqual([['queue', found('2026-12-17T15:36:00Z', 'turn 3 judged', 'turn 3 banked')]])
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
-    await vi.advanceTimersByTimeAsync(5 * 60_000); await h.runtime.idle()
-    expect([read.runs, wakes(one.sessionId), h.runtime.effects.pending('wake', one.ticket.id)]).toEqual([0, [], false])
+    // Nothing of it runs any more, and a look that finds nothing wakes no one.
+    h.subagents.settle(child); h.jobs.end(job)
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:40:00Z')
+    await at('2026-12-17T15:43:00Z'); await at('2026-12-17T16:10:00Z')
+    expect(h.agents.get(one.sessionId)!.status).toBe('idle')
+    check.log.push('final done')
+    await at('2026-12-17T16:13:00Z')
+    expect(wakes(one.sessionId).slice(2)).toEqual([['queue', found('2026-12-17T16:13:00Z', 'final done')]])
+    await at('2026-12-17T16:16:00Z')
+    expect(wakes(one.sessionId)).toHaveLength(3)
+    expect(new Set(check.since)).toEqual(new Set(['', '0', '1', '3', '4']))
   })
-  it('wakes on the timer once its minutes passed, saying what the check read, failed reads included, and none before', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
+  it('looks for no change while its worker waits for a person, and tells it all of them at once after the person\'s message', async () => {
+    wakeOn(WAKE, 0)
+    for (const [index, args] of [{ state: 'blocked', summary: 'No credentials' }, { state: 'progress', summary: 'Which one?', human_action: 'A or B?' }].entries()) {
+      const one = await h.acceptedTicket(feishu(String(10 + index), '@bot 修一'))
+      await h.runTool(one.sessionId, 'orchestrator_report', args); await h.runtime.idle()
+      idle(one.sessionId); await h.runtime.idle()
+      const looks = check.since.length, start = Date.now()
+      check.log.push(`first ${index}`)
+      await at(new Date(start + 3 * 60_000).toISOString())
+      check.log.push(`second ${index}`)
+      await at(new Date(start + 6 * 60_000).toISOString())
+      expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([0, []])
+      h.runtime.receive(feishu(String(20 + index), '用 A', { mentions: [], root_id: `om_${10 + index}` })); await h.runtime.idle()
+      const time = new Date(start + 9 * 60_000).toISOString()
+      await at(time)
+      expect(wakes(one.sessionId)).toEqual([['steer', found(time, `first ${index}`, `second ${index}`)]])
+      h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
+    }
+  })
+  it('keeps the cursor while a wake it sent waits for a slot, and sends what changed meanwhile in one message after it', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:31:00Z')
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    check.log.push('a')
+    await at('2026-12-17T15:35:00Z')
+    check.log.push('b')
+    await at('2026-12-17T15:38:00Z')
+    check.log.push('c')
+    await at('2026-12-17T15:41:00Z')
+    expect(wakes(one.sessionId)).toEqual([])
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    await at('2026-12-17T15:50:00Z'); await at('2026-12-17T15:53:00Z')
+    expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['a'], ['b', 'c']])
+  })
+  it('keeps a turn only a wake opened from people, and tells them of one a person\'s message reached too', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const told = () => h.relays(h.runtime.masterId).filter(item => item.kind === 'worker_report').map(item => item.summary)
+    said(one.sessionId, 'Turn 0 runs.')
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:31:00Z')
+    expect(told()).toEqual(['Turn 0 runs.'])
+    check.log.push('turn 0: build done')
+    await at('2026-12-17T15:34:00Z')
+    said(one.sessionId, 'Nothing to do yet.')
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:35:00Z')
+    expect(told()).toEqual(['Turn 0 runs.'])
+    expect(report(one.ticket.id)?.summary).toBe('Nothing to do yet.')
+    // A wake, then a person's message in the same turn.
+    check.log.push('turn 0: golden done')
+    await at('2026-12-17T15:38:00Z')
+    h.runtime.receive(feishu('2', '进度？', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    h.step(one.sessionId)
+    said(one.sessionId, 'Turn 0 measures now.')
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:40:00Z')
+    expect(told()).toEqual(['Turn 0 runs.', 'Turn 0 measures now.'])
+    // So does what a person typed into its Session.
+    check.log.push('turn 0: lock done')
+    await at('2026-12-17T15:43:00Z')
+    h.ctx.emit('agent/inbox/claimed', { agent: h.agents.get(one.sessionId), message: { source: { kind: 'user' } }, turn: 1 } as never)
+    said(one.sessionId, 'As you typed.')
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:45:00Z')
+    expect(told()).toEqual(['Turn 0 runs.', 'Turn 0 measures now.', 'As you typed.'])
+  })
+  it('tells the worker once when its check failed for 10 minutes, and people through its health, and again after it worked', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    check.error = 'Unable to connect to the server'
+    const minute = async (n: number) => { await at(new Date(Date.parse('2026-12-17T15:30:00Z') + n * 60_000).toISOString()) }
+    for (const n of [3, 6, 9]) await minute(n)
+    expect(wakes(one.sessionId)).toEqual([])
+    expect(h.runtime.health.wake).toMatchObject({ state: 'error', detail: expect.stringContaining('Unable to connect to the server') })
+    for (const n of [13, 16, 19]) await minute(n)
+    const failed = (since: string, error: string) => ['steer', `The deployment's wake check (executor.wake) has failed since ${since}, so nothing tells you what changed: ${error}`]
+    expect(wakes(one.sessionId)).toEqual([failed('2026-12-17T15:33:00.000Z', 'Unable to connect to the server')])
+    check.error = ''; check.log.push('turn 3 judged')
+    await minute(22)
+    expect(wakes(one.sessionId).slice(1)).toEqual([['steer', found('2026-12-17T15:52:00Z', 'turn 3 judged')]])
+    expect(h.runtime.health.wake).toMatchObject({ state: 'ready' })
+    // A command written for the earlier contract, which printed one line to compare, fails rather than waking no one.
+    const spawn = h.subprocess.spawn.getMockImplementation()!
+    const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
+    h.subprocess.spawn.mockImplementation(spec => spec.argv.join(' ') !== `sh -c ${WAKE}` ? spawn(spec)
+      : { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: reader('status: {"turn0":null}\n'), stderr: reader('') } })
+    for (const n of [25, 28, 31, 36]) await minute(n)
+    expect(wakes(one.sessionId).slice(2)).toEqual([failed('2026-12-17T15:55:00.000Z', 'Its output does not start with a "cursor:" line: status: {"turn0":null}')])
+  })
+  it('wakes on the timer once its minutes passed since a waiting report with nothing of the worker\'s running, and none before', async () => {
     wakeOn('', 60)
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-    const first = await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:39:23.861Z')
-    await at('2026-12-17T16:38:00Z')
+    await at('2026-12-17T16:45:00Z')
+    const reportAt = await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T17:00:00Z')
+    await at('2026-12-17T17:58:00Z')
     expect(wakes(one.sessionId)).toEqual([])
-    await at('2026-12-17T16:40:00Z')
-    const timer = h.deliveries.mock.calls.map(([call]) => call.text).filter(text => text.includes('executor.wakeMinutes'))
-    expect(timer).toEqual([`60 minutes (executor.wakeMinutes) have passed since your last turn ended, by ${first.reportAt}; no subagent `
-      + 'or shell job of yours runs now. The deployment sets no wake check (executor.wake).'])
-    // With a check that fails, the timer still wakes, and says why the check read nothing.
-    wakeOn(WAKE, 60)
-    const second = await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T17:00:00Z')
+    const job = h.jobs.run(one.sessionId)
     await at('2026-12-17T18:01:00Z')
-    expect(wakes(one.sessionId).at(-1)).toBe(`60 minutes (executor.wakeMinutes) have passed since your last turn ended, by ${second.reportAt}; `
-      + 'no subagent or shell job of yours runs now. The deployment\'s wake check (executor.wake) failed at 2026-12-17T18:01:00.000Z: '
-      + 'Unable to connect to the server')
+    expect(wakes(one.sessionId)).toEqual([])
+    // Nobody waits for the job's end here, which would open a turn of its own.
+    h.jobs.service.list.mockImplementation(() => [])
+    await at('2026-12-17T18:04:00Z'); await at('2026-12-17T18:07:00Z')
+    expect([job, wakes(one.sessionId)]).toEqual([expect.any(String), [['queue', `60 minutes (executor.wakeMinutes) have passed since your last turn ended, `
+      + `by ${reportAt}; no subagent or shell job of yours runs now.`]]])
   })
-  it('runs one look of a ticket\'s wake at a time, so a look whose check is slow sends the wake once', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
-    wakeOn(WAKE, 60)
+  it('runs one look of a ticket\'s wake at a time, so a look whose check is slow sends what it found once', async () => {
+    wakeOn(WAKE, 0)
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-    read.line = 'first'
-    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:39:23.861Z')
-    // A look past the timer whose check reads a change, and is slow.
     const gate = deferred()
-    read.gate = gate.promise; read.line = 'second'
-    vi.setSystemTime(Date.parse('2026-12-17T16:41:00Z'))
+    check.gate = gate.promise; check.log.push('slow')
+    vi.setSystemTime(Date.parse('2026-12-17T15:33:00Z'))
     h.runtime.effects.kick()
-    await vi.waitFor(() => expect(read.runs).toBe(2))
-    // The queue passes again while that look reads: no second look of the same wake starts.
-    vi.setSystemTime(Date.parse('2026-12-17T16:45:00Z'))
+    await vi.waitFor(() => expect(check.since).toHaveLength(2))
+    vi.setSystemTime(Date.parse('2026-12-17T15:37:00Z'))
     h.runtime.effects.kick()
     await new Promise(resolve => setTimeout(resolve, 20))
-    expect([read.runs, wakes(one.sessionId)]).toEqual([2, []])
+    expect([check.since.length, wakes(one.sessionId)]).toEqual([2, []])
     gate.resolve()
     await h.runtime.idle()
-    expect(wakes(one.sessionId)).toHaveLength(1)
-    expect(wakes(one.sessionId)[0]).toContain('reads a change since your last turn ended')
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', 'slow')]])
+    // Its worker asks a person while the check runs: nothing is told, and what it found waits with the cursor.
+    const later = deferred()
+    check.gate = later.promise; check.log.push('late')
+    vi.setSystemTime(Date.parse('2026-12-17T15:40:00Z'))
+    h.runtime.effects.kick()
+    await vi.waitFor(() => expect(check.since).toHaveLength(3))
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Which one?', human_action: 'A or B?' })
+    later.resolve()
+    await h.runtime.idle()
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, '1'])
   })
-  it('arms no wake while neither the check nor the timer is set, and drops one once a person stopped the ticket', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-17T15:30:00Z') })
+  it('arms no wake while neither the check nor the timer is set, one set since at the next waiting report, and drops it with its ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:39:23.861Z')
-    expect(h.runtime.effects.pending('wake', one.ticket.id)).toBe(false)
-    wakeOn(WAKE, 1)
-    read.line = 'first'
+    const armed = () => h.runtime.effects.pending('wake', one.ticket.id)
+    const cursors = () => h.runtime.store.keys('wake-cursor:')
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:39:00Z')
+    expect(armed()).toBe(false)
+    wakeOn(WAKE, 0)
     h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.'); await h.runtime.idle()
     await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:45:00Z')
-    expect(h.runtime.effects.pending('wake', one.ticket.id)).toBe(true)
-    await h.runtime.engine.stopTicket(one.ticket.id)
-    read.line = 'second'
+    expect([armed(), cursors()]).toEqual([true, [`wake-cursor:${one.ticket.id}`]])
+    h.runtime.engine.stopTicket(one.ticket.id)
+    check.log.push('late')
     await at('2026-12-17T16:00:00Z')
-    expect([wakes(one.sessionId), h.runtime.effects.pending('wake', one.ticket.id)]).toEqual([[], false])
+    expect([wakes(one.sessionId), armed(), cursors()]).toEqual([[], false, []])
   })
 })
 describe('what a worker read', () => {
