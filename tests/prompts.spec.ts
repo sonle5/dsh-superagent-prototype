@@ -45,10 +45,11 @@ it('saves team sections and skills as versions that survive a restart, with hist
 })
 
 it('assembles every role from fixed sections around the team sections, whatever the configuration says', () => {
-  const config = { communication: 'Say little.', scope: '', delivery: 'Attach screenshots.', skills: {} }
+  const config = { goal: 'Make it fast.', communication: 'Say little.', scope: '', delivery: 'Attach screenshots.', skills: {} }
   for (const role of ['orchestrator', 'worker'] as const) {
     const names = promptParts(config, role, 'env').map(part => part.name)
-    expect(names).toEqual(['runtime/shared', `runtime/${role}`, 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', role === 'orchestrator' ? 'runtime/dispatch' : 'runtime/work', ...role === 'orchestrator' ? ['runtime/admission'] : [], 'runtime/handoff', 'runtime/environment'])
+    // The goal is the worker's, who does the work; the main Session only routes.
+    expect(names).toEqual(['runtime/shared', `runtime/${role}`, ...role === 'worker' ? ['goal'] : [], 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', role === 'orchestrator' ? 'runtime/dispatch' : 'runtime/work', ...role === 'orchestrator' ? ['runtime/admission'] : [], 'runtime/handoff', 'runtime/environment'])
     const prompt = composePrompt(config, role)
     for (const fixed of [sharedPrompt, role === 'orchestrator' ? masterPrompt : workerPrompt, guides.subscriptions!, guides.replies!, handoffPolicy(role)]) expect(prompt).toContain(fixed)
     expect(prompt.endsWith(handoffPolicy(role))).toBe(true)
@@ -278,8 +279,7 @@ describe('team sections and new defaults', () => {
   it('read a version saved before sections recorded their default against revision 0, the defaults kept at the first save', () => {
     withStore(store => {
       const prompts = promptsOf(store)
-      const first = { communication: teamDefaults.communication, scope: 'The scope default at the first save.',
-        delivery: 'The delivery default at the first save.', skills: {} }
+      const first = { ...teamDefaults, scope: 'The scope default at the first save.', delivery: 'The delivery default at the first save.', skills: {} }
       store.set(KV.prompts.version(0), { revision: 0, previousRevision: null, savedAt: '', source: 'defaults', config: first })
       store.set(KV.prompts.version(1), { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config: { ...first, scope: 'Our scope.' } })
       store.set(KV.prompts.revision, 1)
@@ -292,11 +292,27 @@ describe('team sections and new defaults', () => {
       expect(prompts.version(0).config).toEqual(defaultPrompts())
     })
   })
+  it('read a version saved before the goal section existed as having none, and list the save that wrote one', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const { goal: _later, ...earlier } = defaultPrompts()
+      store.set(KV.prompts.version(1), { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config: earlier as PromptConfig })
+      store.set(KV.prompts.revision, 1)
+      const { config } = prompts.current()
+      expect(config).toEqual(defaultPrompts())
+      expect(prompts.compose(config, 'worker')).not.toContain('## Goal')
+      // A configuration written before the section existed still saves.
+      expect(prompts.save({ ...earlier, scope: 'Ours.' }, 1, 'panel').config.goal).toBe('')
+      prompts.save({ ...prompts.current().config, goal: 'Make it fast.' }, 2, 'panel')
+      expect(prompts.compose(prompts.current().config, 'worker')).toContain('\n\n## Goal\nMake it fast.\n\n## Communication\n')
+      expect(prompts.history(0, 2).revisions.map(revision => revision.changed)).toEqual([['goal'], ['scope']])
+    })
+  })
   it('record today\'s default for a section at it or changed by a save, keep the base of one a save leaves, and keep today\'s defaults', () => {
     withStore(store => {
       const prompts = promptsOf(store)
       const first = prompts.save({ ...defaultPrompts(), scope: 'Ours.', bases: { scope: 'earlier' } }, 0, 'panel')
-      expect(first.config.bases).toEqual({ communication: today('communication'), scope: 'earlier', delivery: today('delivery') })
+      expect(first.config.bases).toEqual({ goal: today('goal'), communication: today('communication'), scope: 'earlier', delivery: today('delivery') })
       // The defaults it was saved against, kept to show what a later upgrade changed in them.
       expect(store.get(KV.prompts.builtIn(today('delivery')))).toBe(teamDefaults.delivery)
       expect(store.get(KV.prompts.builtIn('earlier'))).toBeUndefined()

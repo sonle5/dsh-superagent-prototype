@@ -238,7 +238,7 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model; a model-setting save retargets the live Sessions of that role for their next request. A metered Ticket's worker and its subagents take the Ticket's meter profile in place of the Executor model's provider. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model; a model-setting save retargets the live Sessions of that role for their next request. A metered Ticket's worker and its subagents take the Ticket's meter profile in place of the Executor model's provider. `install` follows agent events and registers prompts, skills and tools for managed Sessions, and the worker's tool limits and the goal section for each subagent of a worker.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
