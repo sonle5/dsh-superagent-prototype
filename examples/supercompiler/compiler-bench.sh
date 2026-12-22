@@ -13,6 +13,8 @@ eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") ON=\(
 COMMAND=$1; shift
 
 if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
+  # Another session's root (--root) has that session's budget.
+  case " $*" in *" --root"*) OF=' of that session';; *) OF=;; esac
   T=$(mktemp -d "${TMPDIR:-/tmp}/compiler-bench.XXXXXX"); trap 'rm -rf "$T"' EXIT
   TAB=$(printf '\t') n=0 pages=0
   jq -r '.[] | [.name, .state, .context, .namespace, (.chips | join(", "))] | @tsv' "$I" >"$T/index"
@@ -44,11 +46,11 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
     fi
   done <"$T/index" >"$T/pages"
   # What a cluster not read has spent is unknown, so the rest is the least the pool has.
-  awk -F '\t' '{ spent += $2; each = each (NR > 1 ? ", " : "") $1 " " $2 } $2 ~ /^not / { unread++ }
+  awk -F '\t' -v of="$OF" '{ spent += $2; each = each (NR > 1 ? ", " : "") $1 " " $2 } $2 ~ /^not / { unread++ }
     $3 && !seen[$3]++ { budget = budget (budgets++ ? " and " : "") $3 }
     END {
-      if (unread == NR) printf "Budget pool: no spend was read"
-      else printf "Budget pool: %s%.1f", unread ? "at least " : "", spent
+      if (unread == NR) printf "Budget pool%s: no spend was read", of
+      else printf "Budget pool%s: %s%.1f", of, unread ? "at least " : "", spent
       if (budgets == 1) printf " of %s GPU-hours spent, %s%.1f left", budget, unread ? "at most " : "", budget - spent
       else if (unread < NR) printf " GPU-hours spent, %s", budgets ? "the pages name budgets of " budget : "the budget not recorded"
       print "; by cluster: " each ". A page\47s own budget line counts its cluster alone."

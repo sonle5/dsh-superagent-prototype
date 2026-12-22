@@ -615,6 +615,20 @@ it('compiler-bench view prints the page of every connected cluster, with the bud
   expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
 })
 
+it('the goal page says where an earlier session is: at the root and branch prepare gave it, its page and budget told as its own (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const { goal } = PromptConfigSchema.parse(json('prompts.json'))
+  const [, call, branch] = /`compiler-bench (view --root \S+NAME)`.*`(agent\/NAME)`/.exec(goal!)!
+  const { marker, log } = runPrepare(issue('2.5')), { root } = JSON.parse(marker) as { root: string }
+  expect(call!.replace('NAME', 'tune-1')).toBe(`view --root ${root}`)
+  expect(log).toContain(` worktree add -B ${branch!.replace('NAME', 'tune-1')} `)
+  // The compiler's parser takes the last --root it is given.
+  const clusters = RIC.slice(0, 2), args = call!.replace('NAME', 'tune-0').split(' ')
+  const run = runBench(args, { clusters, recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(86)), 'ric1-rd': prints(NO_SESSION) } })
+  expect(run.calls).toEqual(clusters.map(at => `${viewed(at)} --root ${root.replace('tune-1', 'tune-0')}`).sort())
+  expect(run.output).toMatch(/^Budget pool of that session: 86\.0 of 160 GPU-hours spent, 74\.0 left; by cluster: ric2-rd 86\.0, ric1-rd no session\. /)
+  expect(runBench(args, { clusters, pods: { 'ric2-rd': 'exit 1', 'ric1-rd': 'exit 1' } }).output).toMatch(/^Budget pool of that session: no spend was read; /)
+})
+
 it('compiler-bench view names each cluster it cannot read, with why and no address, and keeps the other pages (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
   const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
   const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
