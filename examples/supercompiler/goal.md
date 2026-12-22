@@ -2,12 +2,12 @@ Make the served model as fast as possible on this session's traffic and hardware
 
 ### Who decides what
 
-The compiler measures and judges. How a turn is timed and judged, the baseline and the final score, the budget and the records are fixed, and it books only GPUs nobody else holds. Everything else is your call, from the live page: which candidates, images and launches to submit, in what order and where, and when to run the final.
+The compiler measures and judges. How a turn, one submitted candidate, image or launch, is timed and judged, the baseline and the final score, the budget and the records are fixed, and it books only GPUs nobody else holds. Everything else is your call, from the live page: which candidates, images and launches to submit, in what order and where, and when to run the final.
 
 ### How it is judged
 
+- **Banking.** The fast tier compares a candidate with nulls, the stock forward timed on the same engine, and promotes it when one phase is faster beyond the noise and none is slower. A turn is banked, and can reach the final, once the slow tier passed it, its image and launch passed their quality check, and the outputs of its forward pass stayed within the nulls' own band of variation on the session's reference set. A void turn was spoiled, for example by another workload's load on its CPU socket: it has no verdict and says nothing about its candidate.
 - **The final.** It runs one banked turn, by default the best, several times and compares it with the baseline on the same GPUs, with InferenceX's own client, traffic replay and scoring. It judges two axes: throughput per GPU, and per-user interactivity (ITL p90). It is a gain only if one axis is better beyond the runs' spread and neither is worse beyond it. Prefill and decode are reported apart.
-- **Banking.** Only banked turns can reach the final. The fast tier compares a candidate with nulls, the stock forward timed on the same engine. A turn is banked once the slow tier passed it, its image and launch passed their quality check, and the outputs of its forward pass stayed within the nulls' own band of variation on the session's reference set.
 
 ### Limits
 
