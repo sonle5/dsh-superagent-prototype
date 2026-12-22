@@ -1683,13 +1683,9 @@ function shellVariables(agent?: unknown): Record<string, string> {
   return values
 }
 
-it('sets on the shell commands of a worker, its subagents and the main Session the variables their prompts list', async () => {
-  // As in a deployment, the Source plugins register while setup runs.
-  const next = await restart()
-  next.sources.register(feishuKind); next.sources.register(githubKind)
-  await next.ready
+it('sets on the shell commands of a worker, its subagents and the main Session the variables their prompts list, a Source\'s too when it registered after startup', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  const { name, directory: workspace } = next.store.tickets.get(ticket.id)!.execution!
+  const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
   const listed = (id: string) => Object.fromEntries([...sections.get(id)!.text({}).matchAll(/^- (DSH_\w+) = (".*?"): /gm)]
     .map(([, key, value]) => [key, JSON.parse(value!) as string]))
   expect(listed(sessionId)).toMatchObject({ DSH_SUPERAGENT_DIR: workspace, DSH_SUPERAGENT_NAME: name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets',
@@ -1698,10 +1694,9 @@ it('sets on the shell commands of a worker, its subagents and the main Session t
   expect(shellVariables(agents.get(sessionId))).toEqual(worker)
   expect(shellVariables({ id: 'subagent-1', session: { header: { parentSession: sessionId } } })).toEqual(worker)
   // The main Session has no ticket directory; a Session that is not dsh-superagent's gets nothing.
-  expect(listed(next.masterId)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' })
-  expect(shellVariables(agents.get(next.masterId))).toEqual(listed(next.masterId))
+  expect(listed(runtime.masterId)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' })
+  expect(shellVariables(agents.get(runtime.masterId))).toEqual(listed(runtime.masterId))
   expect(shellVariables({ id: 'someone', session: { header: {} } })).toEqual({})
-  await next.stop()
 })
 
 it('gives the shell commands of a ticket\'s worker and its subagents the ticket\'s temporary directory, and removes it when the ticket ends, also with the workspace kept', async () => {
@@ -1709,7 +1704,6 @@ it('gives the shell commands of a ticket\'s worker and its subagents the ticket\
   const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
   const temp = ticketTemp(directory, name)
   expect(contributors.map(contributor => contributor.name)).toEqual(['dsh-superagent'])
-  // The Sources registered after startup here, so DSH was not told of their variables and gets none of them.
   expect(shellVariables(agents.get(sessionId))).toMatchObject({ DSH_SUPERAGENT_TMPDIR: temp, DSH_SUPERAGENT_DIR: workspace })
   // A subagent of the worker's subagent reaches the ticket through its parents.
   agents.set('subagent-1', { id: 'subagent-1', session: { header: { parentSession: sessionId } } } as never)

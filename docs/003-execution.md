@@ -100,7 +100,7 @@ Worker git takes its author and committer from the environment, set to the agent
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, and the prepare, finish, spend and wake commands run it by that name, with the arguments and standard input of the call and the execution variables. A command cannot take the name `gh`, `git` or `lark-cli`.
+A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish, spend and wake commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 

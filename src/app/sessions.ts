@@ -199,20 +199,21 @@ export class Sessions {
     // its prompt lists, as DSH removes every other `DSH_*` variable from a shell's environment. A ticket's also carries the
     // ticket's temporary directory, which the file BASH_ENV names makes its TMPDIR.
     ctx.inject(['shellEnv'], child => {
-      const shellEnv = child.get('shellEnv') as ShellEnv
-      const variables: Record<string, { description: string }> = {
-        ...Object.fromEntries(this.host.variables().map(({ key, description }) => [key, { description: description.en }])),
-        [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } }
+      const shellEnv = child.get('shellEnv') as ShellEnv, { host } = this
       child.effect(() => shellEnv.register({
-        name: 'dsh-superagent', variables,
+        name: 'dsh-superagent',
+        // DSH refuses a command that gets a variable not declared here, which it reads at each command: a Source installed
+        // since declares its own.
+        get variables(): Record<string, { description: string }> {
+          return { ...Object.fromEntries(host.variables().map(({ key, description }) => [key, { description: description.en }])),
+            [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } }
+        },
         resolve: ({ agent }): Record<string, string> => {
           const ticketId = agent && (ticketOfSession(agent.id) ?? this.parentTicketId(agent))
-          const ticket = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
-          if (!ticket && agent?.id !== this.host.masterId) return {}
-          // DSH refuses the command for a variable that was not declared here, as one of a Source installed later.
-          const values = Object.fromEntries(this.host.environment(ticket).filter(({ key }) => variables[key]).map(({ key, value }) => [key, value]))
-          const name = ticket?.execution?.name
-          return name ? { ...values, [TICKET_TMPDIR]: ticketTemp(this.host.stateDir, name) } : values
+          const ticket = ticketId === undefined ? undefined : host.store.tickets.get(ticketId)
+          if (!ticket && agent?.id !== host.masterId) return {}
+          const values = Object.fromEntries(host.environment(ticket).map(({ key, value }) => [key, value])), name = ticket?.execution?.name
+          return name ? { ...values, [TICKET_TMPDIR]: ticketTemp(host.stateDir, name) } : values
         },
       }))
     })

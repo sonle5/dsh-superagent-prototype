@@ -238,11 +238,11 @@ describe('overrides of built-in parts', () => {
       expect(prompts.compose(edited, 'worker').endsWith(`{constructor} {toString}\n${ENVIRONMENT_LINE}`)).toBe(true)
     })
   })
-  it('says in the environment heading which commands read the variables', () => {
-    expect(composePrompt(defaultPrompts(), 'worker', 'x')).not.toContain('the prepare command')
+  it.each(['orchestrator', 'worker'] as const)('says in the environment heading of the %s which commands have the variables it lists', role => {
+    expect(composePrompt(defaultPrompts(), role, 'x')).not.toContain('the prepare command')
     withStore(store => {
-      expect(promptsOf(store).compose(defaultPrompts(), 'worker')).toContain('an empty value means that part is not configured here). '
-        + `Your shell commands and the prepare command of a ticket directory read the same variables:\n${ENVIRONMENT_LINE}`)
+      expect(promptsOf(store).compose(defaultPrompts(), role)).toContain('an empty value means that part is not configured here). '
+        + `Your shell commands and the prepare command of a ticket directory have these variables set:\n${ENVIRONMENT_LINE}`)
     })
   })
 })
