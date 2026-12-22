@@ -17,7 +17,7 @@ import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { applyRoleModel as applyAgentRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { SKILL_PREFIX, teamSection, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import type { TicketMeters } from './ticket-meter.ts'
 import type { LimitHolds, RouteIdentity } from './limit-holds.ts'
@@ -533,13 +533,15 @@ export class Sessions {
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. A metered ticket's
-   * subagent reaches the model through the ticket's meter key, also one started on another route. Any other agent is left
-   * as it is.
+   * subagent reaches the model through the ticket's meter key, also one started on another route. Its prompt holds the
+   * team's goal, as saved now, at each of its model requests. Any other agent is left as it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
     const ticketId = this.parentTicketId(agent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    const goal = agent.ctx.systemPrompt.section({ name: 'dsh-superagent-goal', order: 9999, interpolate: false,
+      text: () => teamSection(this.host.prompts.current().config, 'goal') })
+    this.bindings.set(agent, { disposers: [...this.workOnly(agent, ticketId), goal], subagent: true })
     const { provider, model, reasoningEffort } = agent.options
     const own = provider && model ? { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } : null
     const route = this.host.meters.route(ticketId, own)
