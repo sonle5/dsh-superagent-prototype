@@ -615,6 +615,20 @@ it('compiler-bench view prints the page of every connected cluster, with the bud
   expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
 })
 
+it('the goal page says where an earlier session is: at the root and branch prepare gave it, its page and budget told as its own (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const { goal } = PromptConfigSchema.parse(json('prompts.json'))
+  const [, call, branch] = /`compiler-bench (view --root \S+NAME)`.*`(agent\/NAME)`/.exec(goal!)!
+  const { marker, log } = runPrepare(issue('2.5')), { root } = JSON.parse(marker) as { root: string }
+  expect(call!.replace('NAME', 'tune-1')).toBe(`view --root ${root}`)
+  expect(log).toContain(` worktree add -B ${branch!.replace('NAME', 'tune-1')} `)
+  // The compiler's parser takes the last --root it is given.
+  const clusters = RIC.slice(0, 2), args = call!.replace('NAME', 'tune-0').split(' ')
+  const run = runBench(args, { clusters, recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(86)), 'ric1-rd': prints(NO_SESSION) } })
+  expect(run.calls).toEqual(clusters.map(at => `${viewed(at)} --root ${root.replace('tune-1', 'tune-0')}`).sort())
+  expect(run.output).toMatch(/^Budget pool of that session: 86\.0 of 160 GPU-hours spent, 74\.0 left; by cluster: ric2-rd 86\.0, ric1-rd no session\. /)
+  expect(runBench(args, { clusters, pods: { 'ric2-rd': 'exit 1', 'ric1-rd': 'exit 1' } }).output).toMatch(/^Budget pool of that session: no spend was read; /)
+})
+
 it('compiler-bench view names each cluster it cannot read, with why and no address, and keeps the other pages (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
   const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
   const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
@@ -1345,12 +1359,16 @@ function compilerCheckout(): string | undefined {
 }
 const COMPILER = compilerCheckout()
 
-it.skipIf(COMPILER === undefined)('quotes only errors nexus-compiler prints, at the commit the next roll deploys (nexus-compiler#729)', () => {
+/** The last nexus-compiler main this skill describes: none after it is deployed before sonle5/nexus-compiler#874's part 9, which takes the
+ * skill out and the test below with it. */
+const DESCRIBED = '17245b785057b7e9d21395c0e8b70d5a812cbba8'
+
+it.skipIf(COMPILER === undefined)('quotes only errors nexus-compiler prints, at the commit the skill describes (nexus-compiler#729)', () => {
   // Each `error: …` the skill quotes, past what it leaves to the compiler's values (an ellipsis, a <name>, a capital standing alone, a
-  // number), is in one of nexus-compiler's strings at NEXUS_COMPILER_REF (default origin/main; fetch it first). An error the compiler no
-  // longer prints sends the agent on a route nothing takes (sonle5/sglang#48's stall, the principle audit's items 1 and 2).
+  // number), is in one of nexus-compiler's strings at NEXUS_COMPILER_REF (default DESCRIBED; fetch it first). An error the compiler does
+  // not print sends the agent on a route nothing takes (sonle5/sglang#48's stall, the principle audit's items 1 and 2).
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8').replace(/```[\s\S]*?```/g, '')
-  const literals: string[] = JSON.parse(execFileSync('python3', ['-c', LITERALS, COMPILER!, process.env.NEXUS_COMPILER_REF ?? 'origin/main'], { encoding: 'utf8', maxBuffer: 1 << 28 }))
+  const literals: string[] = JSON.parse(execFileSync('python3', ['-c', LITERALS, COMPILER!, process.env.NEXUS_COMPILER_REF ?? DESCRIBED], { encoding: 'utf8', maxBuffer: 1 << 28 }))
   const quoted = [...skill.matchAll(/`(error: [^`\n]+)`/g)].map(match => match[1]!)
   expect(quoted.length).toBeGreaterThan(30)
   const placeholder = /…|'?<[^<>]*>'?|\b[A-Z]\b|(?<![#\w.])\d+(?:\.\d+)?(?!\w)/

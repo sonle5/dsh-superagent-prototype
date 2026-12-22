@@ -22,5 +22,6 @@ The compiler measures and judges. How a turn, one submitted candidate, image or 
 
 - **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, the kernel profiles, and what runs and what waits. When something on it changes, the ticket's worker is sent a line for each change since the last time, which also wakes it when it is idle, so it need not poll. A subagent is sent none: it reads the page, or hears from the worker.
 - **The reference**, `compiler-bench doc <topic>`: facts and costs by topic.
+- **Earlier sessions.** `compiler-bench view --root /data/sc-run/supercompiler/NAME` prints the page of the one whose branch is `agent/NAME`, with every candidate it submitted and both tiers' gains. Other reads take the same `--root`.
 - **Each other.** Several agents can work at the same time, each on its own candidates. Engines, fast-tier jobs and slow-tier jobs run side by side.
 - **The engine's source** in this ticket's checkout, and the session's inputs on its issue.
