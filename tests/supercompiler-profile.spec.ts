@@ -43,6 +43,13 @@ it('keeps the default team sections, names no merge CLI and registers the compil
   for (const removed of ['nexus-compiler-agent', '-n supercompiler']) expect(prompts.skills['compiler-bench']).not.toContain(removed)
 })
 
+it('gives every agent of a Ticket the goal page from its source file, which names the accounts the policy lets steer', () => {
+  const { goal } = PromptConfigSchema.parse(json('prompts.json'))
+  expect(goal).toBe(readFileSync(join(dir, 'goal.md'), 'utf8').trimEnd())
+  const allowed = PolicyConfigSchema.parse(json('policy.json')).sources.github!.allowed as { id: string }[]
+  expect(goal).toContain(`${allowed.map(person => person.id).join(' and ')} steers this session`)
+})
+
 it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
   // The README has the deployment set promptMaxChars to this; above it, saving prompts.json fails with promptTooLong.
   const PROMPT_MAX_CHARS = 250_000
