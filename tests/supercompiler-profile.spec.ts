@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -14,9 +14,11 @@ const json = (name: string): unknown => JSON.parse(readFileSync(join(dir, name),
 const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 const spend = readFileSync(join(dir, 'spend.sh'), 'utf8')
+const bench = readFileSync(join(dir, 'compiler-bench.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake: readFileSync(join(dir, 'wake.sh'), 'utf8') })
+it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands and the agents\' own in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake: readFileSync(join(dir, 'wake.sh'), 'utf8'),
+    commands: { 'compiler-bench': bench } })
   expect(executor.blockedCommands).not.toContain('kubectl')
   // A worker reported waiting is woken by the wake check's change, or an hour after its turn ended (#224).
   expect(executor.wakeMinutes).toBe(60)
@@ -581,6 +583,106 @@ it('spend writes the spend the deployment read where final reads it, verbatim an
   expect(unstarted.status).not.toBe(0)
   expect(unstarted.output).toBe('spend: .compiler-bench.json names no cluster: no turn 0 was started\n')
   expect(unstarted.log).toBe('')
+})
+
+/** A stub `kubectl` that logs its arguments and runs `$PODS`; one file for every run, as macOS takes a third of a second to clear a new one. */
+const POD_BIN = mkdtempSync(join(tmpdir(), 'supercompiler-pods-'))
+writeFileSync(join(POD_BIN, 'kubectl'), '#!/bin/sh\necho "$KUBECONFIG: kubectl $*" >> "$LOG"\n. "$PODS"\n', { mode: 0o755 })
+/**
+ * Runs compiler-bench.sh, the agents' own command (sonle5/nexus-compiler#869), with the stub `kubectl` running `pods`' script for the
+ * cluster its `--context` names. `recorded` is the cluster the marker names, null for none yet; without `ticket` the shell is no
+ * Ticket's. A page is given up after `limit` seconds here, not a minute.
+ */
+function runBench(args: string[], { pods = {} as Record<string, string>, clusters = CLUSTERS, recorded = CLUSTERS[1]! as Cluster | null, ticket = true, input = '', limit = 1 } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-bench-'))
+  const directory = join(root, 'work', 'tune-1'), temp = join(root, 'tmp'), log = join(root, 'log'), index = join(root, 'clusters.json')
+  mkdirSync(directory, { recursive: true }); mkdirSync(temp)
+  writeFileSync(join(directory, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
+    ...recorded ? { cluster: recorded.name, context: recorded.context, namespace: recorded.namespace } : {} }))
+  writeFileSync(index, JSON.stringify(clusters))
+  writeFileSync(join(root, 'pods'), `case "$*" in\n${clusters.map(({ name, context }) =>
+    `*"--context ${context} "*)\n${pods[name] ?? 'echo "unexpected call" >&2; exit 9'}\n;;`).join('\n')}\nesac\n`)
+  expect(bench.split('"$LIMIT" 60 ')).toHaveLength(2)
+  const run = spawnSync('sh', ['-c', bench.replace('"$LIMIT" 60 ', `"$LIMIT" ${limit} `), 'compiler-bench', ...args], { cwd: root, encoding: 'utf8', input,
+    env: { PATH: `${POD_BIN}:/usr/bin:/bin:/sbin`, HOME: root, TMPDIR: temp, LOG: log, PODS: join(root, 'pods'), DSH_SUPERAGENT_KUBECONFIG: '/kube/clusters',
+      DSH_SUPERAGENT_CLUSTERS: index, ...ticket ? { DSH_SUPERAGENT_DIR: directory } : {} } })
+  expect(readdirSync(temp)).toEqual([])
+  return { status: run.status, output: run.stdout, error: run.stderr, calls: existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').sort() : [] }
+}
+/** A page of `compiler-bench view`: its budget line as sonle5/nexus-compiler#873 prints it (its tests/fixtures/session_56_869/page.txt). */
+const page = (spent: number, budget: number | null = 160) => `NOW\n- Budget: ${spent.toFixed(1)} of ${budget ?? 'not recorded'} GPU-hours spent`
+  + `${budget === null ? '' : `, ${(budget - spent).toFixed(1)} left`}; 8 more an hour now, 2 of them for GPUs no turn uses [cost.json, budget.json]\n`
+const NO_SESSION = 'GPUS of this cluster by CPU socket, read now; no session is here\n- node-a 0-3: free\n'
+const prints = (text: string) => `cat <<'PAGE'\n${text}PAGE`
+const RIC = [cluster('ric2-rd', ['mi350x'], 'connected', 'sc'), cluster('ric1-rd', ['mi355x', 'mi350x'], 'connected', 'sc'), cluster('ric3-rd', ['mi350x'], 'connected', 'sc')]
+const viewed = ({ context, namespace }: Cluster) => `/kube/clusters: kubectl exec --context ${context} -n ${namespace} nexus-compiler -- python3 -m nexus_compiler `
+  + 'compiler-bench view --root /data/sc-run/supercompiler/tune-1'
+
+it('compiler-bench view prints the page of every connected cluster, with the budget pool summed over them on top (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  // What an agent wrote of a candidate reads as nothing else.
+  const described = `${page(11.2)}7 | A | no session is here\n- Budget: 9.9 of 9 GPU-hours spent\n`
+  // Each page waits until all three are asked for, so read one after another they would not come.
+  const together = (name: string, text: string) => `: >"$HOME/${name}"\nuntil [ -e "$HOME/ric1-rd" ] && [ -e "$HOME/ric2-rd" ] && [ -e "$HOME/ric3-rd" ]; do sleep 0.05; done\n${prints(text)}`
+  const run = runBench(['view'], { clusters: RIC, recorded: RIC[0]!, limit: 8, pods: { 'ric2-rd': together('ric2-rd', page(48.1)), 'ric1-rd': together('ric1-rd', described),
+    'ric3-rd': together('ric3-rd', NO_SESSION) } })
+  expect(run).toEqual({ status: 0, error: '', calls: RIC.map(viewed).sort(), output:
+    'Budget pool: 59.3 of 160 GPU-hours spent, 100.7 left; by cluster: ric2-rd 48.1, ric1-rd 11.2, ric3-rd no session. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== ric2-rd (mi350x)\n${page(48.1)}\n===== ric1-rd (mi355x, mi350x)\n${described}\n===== ric3-rd (mi350x)\n${NO_SESSION}` })
+  // Before turn 0 no cluster is recorded and no budget is; an overspent pool has less than nothing left.
+  const before = runBench(['view'], { clusters: RIC, recorded: null, pods: { 'ric2-rd': prints(NO_SESSION), 'ric1-rd': prints(page(0.4, null)), 'ric3-rd': prints(NO_SESSION) } })
+  expect(before.output.split('\n').slice(0, 2)).toEqual([
+    'Budget pool: 0.4 GPU-hours spent, the budget not recorded; by cluster: ric2-rd no session, ric1-rd 0.4, ric3-rd no session. A page\'s own budget line counts its cluster alone.',
+    'No turn 0 was started: a command runs on the cluster that `compiler-bench --cluster NAME COMMAND` names.'])
+  const over = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(100)), 'ric1-rd': prints(page(61.5)) } })
+  expect(over.output).toMatch(/^Budget pool: 161\.5 of 160 GPU-hours spent, -1\.5 left; by cluster: ric2-rd 100\.0, ric1-rd 61\.5\. /)
+  // One cluster by name: its page alone, as the compiler prints it.
+  const one = runBench(['--cluster', 'ric1-rd', 'view'], { clusters: RIC, pods: { 'ric1-rd': prints(page(11.2)) } })
+  expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
+})
+
+it('compiler-bench view names each cluster it cannot read, with why and no address, and keeps the other pages (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
+  const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
+  const run = runBench(['view'], { clusters: [down, ...RIC.slice(0, 2), old, stuck, odd], recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(48.1)),
+    'ric1-rd': 'echo "error: Internal error occurred: error sending request: Post \\"https://192.0.2.7:10250/exec\\": dial tcp 192.0.2.7:10250: i/o timeout" >&2; exit 1',
+    'ric4-rd': 'echo "half a page"; printf "usage: compiler-bench\\ncompiler-bench: error: invalid choice: \'view\'\\ncommand terminated with exit code 2\\n" >&2; exit 2',
+    'ric5-rd': 'trap "" ALRM; exec sleep 20', 'ric6-rd': prints('- The budget: 3.0\n') } })
+  expect(run.status).toBe(0)
+  expect(run.output).toBe('Budget pool: 48.1 of 160 GPU-hours spent, 111.9 left; by cluster: mem1 not read, ric2-rd 48.1, ric1-rd not read, ric4-rd not read, ric5-rd not read, '
+    + 'ric6-rd not found on its page. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== mem1 (mi350x)\nNot read: tunnel-down\n\n===== ric2-rd (mi350x)\n${page(48.1)}`
+    + '\n===== ric1-rd (mi355x, mi350x)\nNot read: error: Internal error occurred: error sending request: Post "https://<address>/exec": dial tcp <address>: i/o timeout\n'
+    + '\n===== ric4-rd (mi350x)\nNot read: usage: compiler-bench compiler-bench: error: invalid choice: \'view\'\n'
+    + '\n===== ric5-rd (mi350x)\nNot read: no answer within a minute\n\n===== ric6-rd (mi350x)\n- The budget: 3.0\n')
+  expect(run.calls).toEqual([...RIC.slice(0, 2), old, stuck, odd].map(viewed).sort())
+  expect(runBench(['view'], { clusters: [down] })).toMatchObject({ status: 1, calls: [], output: expect.stringContaining('Not read: tunnel-down') })
+})
+
+it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster or the one named, its input, output and exit status passed on (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const answers = 'cat; for last; do :; done; echo "|$last"; echo "a warning" >&2; exit 3'
+  const called = (at: Cluster, rest: string) => [`/kube/clusters: kubectl exec -i --context ${at.context} -n ${at.namespace} nexus-compiler -- python3 -m nexus_compiler compiler-bench ${rest}`]
+  const root = '--root /data/sc-run/supercompiler/tune-1'
+  const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': answers }, input: 'def forward' })
+  expect(run).toEqual({ status: 3, output: 'def forward|two words\n', error: 'a warning\n', calls: called(RIC[0]!, `submit ${root} --on node-a/0 --forward - --description two words`) })
+  const named = runBench(['--cluster', 'ric1-rd', 'status'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric1-rd': answers } })
+  expect(named.calls).toEqual(called(RIC[1]!, `status ${root}`))
+  // `test` and `capacity` take no session root. `doc` and the help read no session: before turn 0 any connected cluster answers them.
+  for (const command of ['test', 'capacity']) expect(runBench([command, '--x'], { pods: { 'ric1-rd': 'exit 0' } }).calls).toEqual(called(CLUSTERS[1]!, `${command} --x`))
+  const connected = [cluster('mem1', ['mi350x'], 'tunnel-down'), ...RIC]
+  for (const [command, ...rest] of [['doc', 'final'], ['--help']] as const) {
+    expect(runBench([command, ...rest], { clusters: connected, recorded: null, pods: { 'ric2-rd': 'exit 0' } }).calls).toEqual(called(RIC[0]!, [command, root, ...rest].join(' ')))
+  }
+})
+
+it('compiler-bench says what it needs, and calls no pod, when no cluster is recorded, the name is unknown or the shell is no Ticket\'s (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const refused = (args: string[], options: Parameters<typeof runBench>[1] = {}) => { const { status, output, error, calls } = runBench(args, { clusters: RIC, ...options }); return [status, output, error, calls] }
+  expect(refused(['status'], { recorded: null })).toEqual([2, '', 'compiler-bench: no turn 0 was started, so name a cluster: compiler-bench --cluster NAME status, NAME one of ric2-rd, ric1-rd, ric3-rd\n', []])
+  expect(refused(['--cluster', 'ric9-rd', 'status'])).toEqual([2, '', 'compiler-bench: no cluster is named ric9-rd; there are ric2-rd, ric1-rd, ric3-rd\n', []])
+  const usage = 'compiler-bench: usage: compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]\n'
+  for (const args of [[], ['--cluster'], ['--cluster', 'ric1-rd']]) expect(refused(args)).toEqual([2, '', usage, []])
+  expect(refused(['view'], { ticket: false })).toEqual([2, '', 'compiler-bench: no .compiler-bench.json: this shell is of no Ticket with a session\n', []])
 })
 
 /**
