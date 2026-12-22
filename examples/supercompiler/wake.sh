@@ -2,18 +2,26 @@ set -eu
 # The Ticket's wake check (executor.wake, sonle5/nexus-compiler#869): what changed on every connected cluster since the last look,
 # by `compiler-bench changes`, which books nothing, and what none of their compilers can tell: the budget pool over all of them,
 # and a cluster that stopped answering. The cursor holds each cluster's own, "<the moment it read up to>-<GPU-hours spent>/<budget>".
-[ -f "$DSH_SUPERAGENT_DIR/.compiler-bench.json" ] || { echo cursor:; exit 0; }  # prepare started no session
-SINCE=${DSH_SUPERAGENT_WAKE_SINCE:-} T=$(mktemp -d "${TMPDIR:-/tmp}/wake.XXXXXX") n=0
+# Each look also writes the Ticket's token spend so far into each session, for its page and its final.
+M=$DSH_SUPERAGENT_DIR/.compiler-bench.json
+[ -f "$M" ] || { echo cursor:; exit 0; }  # prepare started no session
+ROOT=$(jq -r .root "$M") SINCE=${DSH_SUPERAGENT_WAKE_SINCE:-} T=$(mktemp -d "${TMPDIR:-/tmp}/wake.XXXXXX") n=0
 trap 'rm -rf "$T"' EXIT
 [ -n "$SINCE" ] || SINCE='{}'
-# Each cluster is given up after a minute, so one that hangs keeps back no other's changes; compiler-bench.sh says why by perl.
+# Each cluster is given up after a minute, so one that hangs keeps back no other's; compiler-bench.sh says why by perl.
 LIMIT='$t = shift; $p = fork // die; exec @ARGV unless $p; $SIG{ALRM} = sub { kill KILL => $p }; alarm $t; waitpid $p, 0; exit($? != 0)'
-jq -r '.[] | [.name, .state] | @tsv' "${DSH_SUPERAGENT_CLUSTERS:-$HOME/.kube/clusters.json}" >"$T/index"
-while read -r name state; do
+# In the pod: the spend is put in place whole, as final refuses half of one, and `changes` runs at the lowest priority, beside
+# engines that are timed.
+POD='S=$1/session/token_spend.json; [ -z "$2" ] || { printf %s "$2" >"$S.new" && mv "$S.new" "$S"; }; '\
+'shift 2; exec nice -n 19 python3 -m nexus_compiler compiler-bench changes "$@"'
+export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
+jq -r '.[] | [.name, .state, .context, .namespace] | @tsv' "${DSH_SUPERAGENT_CLUSTERS:-$HOME/.kube/clusters.json}" >"$T/index"
+while read -r name state context namespace; do
   n=$((n + 1)); : >"$T/$n"
   [ "$state" = connected ] || continue
   at=$(printf %s "$SINCE" | jq -r --arg name "$name" '.[$name] // empty')
-  { perl -e "$LIMIT" 60 compiler-bench --cluster "$name" changes ${at:+--since "$at"} </dev/null >"$T/$n" 2>/dev/null || : >"$T/$n"; } &
+  { perl -e "$LIMIT" 60 kubectl exec --context "$context" -n "$namespace" nexus-compiler -- sh -c "$POD" sh "$ROOT" \
+      "${DSH_SUPERAGENT_TOKEN_SPEND:-}" --root "$ROOT" ${at:+--since "$at"} </dev/null >"$T/$n" 2>/dev/null || : >"$T/$n"; } &
 done <"$T/index"
 wait
 n=0
