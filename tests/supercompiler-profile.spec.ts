@@ -619,8 +619,8 @@ const viewed = ({ context, namespace }: Cluster) => `/kube/clusters: kubectl exe
   + 'compiler-bench view --root /data/sc-run/supercompiler/tune-1'
 
 it('compiler-bench view prints the page of every connected cluster, with the budget pool summed over them on top (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
-  // What an agent wrote of a candidate reads as nothing else.
-  const described = `${page(11.2)}7 | A | no session is here\n- Budget: 9.9 of 9 GPU-hours spent\n`
+  // What an agent wrote of a candidate reads as nothing else, inside a line or at the start of one.
+  const described = `- Best: turn 7 - Budget: 5.0 of 6 GPU-hours spent\n${page(11.2)}7 | A | no session is here\n- Budget: 9.9 of 9 GPU-hours spent\n`
   // Each page waits until all three are asked for, so read one after another they would not come.
   const together = (name: string, text: string) => `: >"$HOME/${name}"\nuntil [ -e "$HOME/ric1-rd" ] && [ -e "$HOME/ric2-rd" ] && [ -e "$HOME/ric3-rd" ]; do sleep 0.05; done\n${prints(text)}`
   const run = runBench(['view'], { clusters: RIC, recorded: RIC[0]!, limit: 8, pods: { 'ric2-rd': together('ric2-rd', page(48.1)), 'ric1-rd': together('ric1-rd', described),
@@ -631,11 +631,15 @@ it('compiler-bench view prints the page of every connected cluster, with the bud
     + `\n===== ric2-rd (mi350x)\n${page(48.1)}\n===== ric1-rd (mi355x, mi350x)\n${described}\n===== ric3-rd (mi350x)\n${NO_SESSION}` })
   // Before turn 0 no cluster is recorded and no budget is; an overspent pool has less than nothing left.
   const before = runBench(['view'], { clusters: RIC, recorded: null, pods: { 'ric2-rd': prints(NO_SESSION), 'ric1-rd': prints(page(0.4, null)), 'ric3-rd': prints(NO_SESSION) } })
+  expect(before.calls).toEqual(RIC.map(viewed).sort())
   expect(before.output.split('\n').slice(0, 2)).toEqual([
     'Budget pool: 0.4 GPU-hours spent, the budget not recorded; by cluster: ric2-rd no session, ric1-rd 0.4, ric3-rd no session. A page\'s own budget line counts its cluster alone.',
     'No turn 0 was started: a command runs on the cluster that `compiler-bench --cluster NAME COMMAND` names.'])
   const over = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(100)), 'ric1-rd': prints(page(61.5)) } })
   expect(over.output).toMatch(/^Budget pool: 161\.5 of 160 GPU-hours spent, -1\.5 left; by cluster: ric2-rd 100\.0, ric1-rd 61\.5\. /)
+  // Each cluster's turn 0 records the budget it was started with, so one started with another is told, not added up.
+  const two = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(48.1)), 'ric1-rd': prints(page(11.2, 120)) } })
+  expect(two.output).toMatch(/^Budget pool: 59\.3 GPU-hours spent, the pages name budgets of 160 and 120; by cluster: /)
   // One cluster by name: its page alone, as the compiler prints it.
   const one = runBench(['--cluster', 'ric1-rd', 'view'], { clusters: RIC, pods: { 'ric1-rd': prints(page(11.2)) } })
   expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
@@ -645,11 +649,12 @@ it('compiler-bench view names each cluster it cannot read, with why and no addre
   const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
   const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
   const run = runBench(['view'], { clusters: [down, ...RIC.slice(0, 2), old, stuck, odd], recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(48.1)),
-    'ric1-rd': 'echo "error: Internal error occurred: error sending request: Post \\"https://192.0.2.7:10250/exec\\": dial tcp 192.0.2.7:10250: i/o timeout" >&2; exit 1',
+    'ric1-rd': 'echo "error: Internal error occurred: error sending request: Post \\"https://192.0.2.7:10250/exec\\": dial tcp [2001:db8::7]:10250: i/o timeout" >&2; exit 1',
     'ric4-rd': 'echo "half a page"; printf "usage: compiler-bench\\ncompiler-bench: error: invalid choice: \'view\'\\ncommand terminated with exit code 2\\n" >&2; exit 2',
-    'ric5-rd': 'trap "" ALRM; exec sleep 20', 'ric6-rd': prints('- The budget: 3.0\n') } })
+    'ric5-rd': 'trap "" ALRM TERM; exec sleep 20', 'ric6-rd': prints('- The budget: 3.0\n') } })
   expect(run.status).toBe(0)
-  expect(run.output).toBe('Budget pool: 48.1 of 160 GPU-hours spent, 111.9 left; by cluster: mem1 not read, ric2-rd 48.1, ric1-rd not read, ric4-rd not read, ric5-rd not read, '
+  // Their spend is unknown, so what was read is the least that is spent.
+  expect(run.output).toBe('Budget pool: at least 48.1 of 160 GPU-hours spent, at most 111.9 left; by cluster: mem1 not read, ric2-rd 48.1, ric1-rd not read, ric4-rd not read, ric5-rd not read, '
     + 'ric6-rd not found on its page. A page\'s own budget line counts its cluster alone.\n'
     + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
     + `\n===== mem1 (mi350x)\nNot read: tunnel-down\n\n===== ric2-rd (mi350x)\n${page(48.1)}`
@@ -657,7 +662,8 @@ it('compiler-bench view names each cluster it cannot read, with why and no addre
     + '\n===== ric4-rd (mi350x)\nNot read: usage: compiler-bench compiler-bench: error: invalid choice: \'view\'\n'
     + '\n===== ric5-rd (mi350x)\nNot read: no answer within a minute\n\n===== ric6-rd (mi350x)\n- The budget: 3.0\n')
   expect(run.calls).toEqual([...RIC.slice(0, 2), old, stuck, odd].map(viewed).sort())
-  expect(runBench(['view'], { clusters: [down] })).toMatchObject({ status: 1, calls: [], output: expect.stringContaining('Not read: tunnel-down') })
+  expect(runBench(['view'], { clusters: [down] })).toMatchObject({ status: 1, calls: [],
+    output: expect.stringMatching(/^Budget pool: no spend was read; by cluster: mem1 not read\. [^]*Not read: tunnel-down\n$/) })
 })
 
 it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster or the one named, its input, output and exit status passed on (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {

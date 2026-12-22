@@ -9,7 +9,7 @@ M=${DSH_SUPERAGENT_DIR:-}/.compiler-bench.json I=${DSH_SUPERAGENT_CLUSTERS:-$HOM
 export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
 [ "${1:-}" != --cluster ] || [ $# -lt 3 ] || { NAME=$2; shift 2; }
 case ${1:-} in ''|--cluster) fail "usage: compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]";; esac
-eval "$(jq -r '@sh "ROOT=\(.root) AT=\(if .context then "\(.context) \(.namespace)" else "" end) ON=\(.cluster//"")"' "$M")"
+eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") ON=\(.cluster//"")"' "$M")"
 COMMAND=$1; shift
 
 if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
@@ -18,7 +18,7 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
   jq -r '.[] | [.name, .state, .context, .namespace, (.chips | join(", "))] | @tsv' "$I" >"$T/index"
   # Every page at once, each given up after a minute, so a cluster that hangs keeps back no other's. Perl kills kubectl then,
   # as macOS has no `timeout` and a Go program ignores an alarm.
-  LIMIT='$t = shift; $p = fork // die; exec @ARGV unless $p; $SIG{ALRM} = sub { kill TERM => $p }; alarm $t; waitpid $p, 0; exit($? != 0)'
+  LIMIT='$t = shift; $p = fork // die; exec @ARGV unless $p; $SIG{ALRM} = sub { kill KILL => $p }; alarm $t; waitpid $p, 0; exit($? != 0)'
   while IFS=$TAB read -r name state context namespace _; do
     n=$((n + 1))
     [ "$state" = connected ] || { echo "$state" >"$T/$n.why"; continue; }
@@ -39,14 +39,18 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
     else
       # kubectl's last line only repeats the exit status, and an error may hold a machine's address.
       printf 'Not read: %s\n' "$(grep -v '^command terminated' "$T/$n.why" | tail -n 2 | tr '\n' ' ' |
-        sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?/<address>/g; s/ $//' | cut -c1-400)"
+        sed -E 's/(([0-9]{1,3}\.){3}[0-9]{1,3}|\[[0-9A-Fa-f:]+\])(:[0-9]+)?/<address>/g; s/ $//' | cut -c1-400)"
       printf '%s\tnot read\n' "$name" >>"$T/spent"
     fi
   done <"$T/index" >"$T/pages"
-  awk -F '\t' '{ spent += $2; if ($3 > budget) budget = $3; each = each (NR > 1 ? ", " : "") $1 " " $2 }
+  # What a cluster not read has spent is unknown, so the rest is the least the pool has.
+  awk -F '\t' '{ spent += $2; each = each (NR > 1 ? ", " : "") $1 " " $2 } $2 ~ /^not / { unread++ }
+    $3 && !seen[$3]++ { budget = budget (budgets++ ? " and " : "") $3 }
     END {
-      if (budget) printf "Budget pool: %.1f of %s GPU-hours spent, %.1f left", spent, budget, budget - spent
-      else printf "Budget pool: %.1f GPU-hours spent, the budget not recorded", spent
+      if (unread == NR) printf "Budget pool: no spend was read"
+      else printf "Budget pool: %s%.1f", unread ? "at least " : "", spent
+      if (budgets == 1) printf " of %s GPU-hours spent, %s%.1f left", budget, unread ? "at most " : "", budget - spent
+      else if (unread < NR) printf " GPU-hours spent, %s", budgets ? "the pages name budgets of " budget : "the budget not recorded"
       print "; by cluster: " each ". A page\47s own budget line counts its cluster alone."
     }' "$T/spent"
   if [ -n "$ON" ]; then printf 'A command runs on %s, or' "$ON"; else printf 'No turn 0 was started: a command runs'; fi
@@ -57,13 +61,14 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
 fi
 
 NAMES=$(jq -r '[.[].name] | join(", ")' "$I")
+at() { eval "$(jq -r --arg name "$NAME" "first(.[] | select($1)) | @sh \"CTX=\(.context) NS=\(.namespace)\"" "$I")"; }
 if [ -n "$NAME" ]; then
-  AT=$(jq -r --arg name "$NAME" '.[] | select(.name == $name) | "\(.context) \(.namespace)"' "$I")
-  [ -n "$AT" ] || fail "no cluster is named $NAME; there are $NAMES"
-elif [ -z "$AT" ]; then
+  CTX=; at '.name == $name'
+  [ -n "$CTX" ] || fail "no cluster is named $NAME; there are $NAMES"
+elif [ -z "$CTX" ]; then
   # The reference and the help read no session, so any connected cluster answers them.
-  case $COMMAND in doc|--help|-h) AT=$(jq -r 'first(.[] | select(.state == "connected") | "\(.context) \(.namespace)")' "$I");; esac
+  case $COMMAND in doc|--help|-h) at '.state == "connected"';; esac
+  [ -n "$CTX" ] || fail "no turn 0 was started, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
 fi
-[ -n "$AT" ] || fail "no turn 0 was started, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
 case $COMMAND in test|capacity) ;; *) set -- --root "$ROOT" "$@";; esac  # those two take no session root
-exec kubectl exec -i --context "${AT% *}" -n "${AT#* }" nexus-compiler -- python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"
+exec kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"
