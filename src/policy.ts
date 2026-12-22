@@ -98,6 +98,7 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
  * Assignment whose worker stopped may stay without a report before its ticket fails (`silenceMinutes`, 0 turns this off),
  * the `wake` command that prints what changed around an open ticket's work for its worker, and how many minutes after a waiting
  * report with nothing of its running a worker is woken when nothing else woke it (`wakeMinutes`, 0 turns this off), the
+ * `page` command that prints a ticket's live page for the people who look at it, the
  * deployment's own `commands` for its agents' shells, each an `sh` script under the name they call it by, and blocked commands.
  */
 export const ExecutorConfigSchema = z.object({
@@ -114,6 +115,7 @@ export const ExecutorConfigSchema = z.object({
   silenceMinutes: z.number().int().min(LIMITS.silenceMinutes.min).max(LIMITS.silenceMinutes.max).default(60),
   wake: z.string().max(LIMITS.wakeCommand).default(''),
   wakeMinutes: z.number().int().min(LIMITS.wakeMinutes.min).max(LIMITS.wakeMinutes.max).default(0),
+  page: z.string().max(LIMITS.pageCommand).default(''),
   commands: z.record(CommandNameSchema, z.string().max(LIMITS.agentCommand).refine(script => script.trim() !== '', 'An empty script')).default({}),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()

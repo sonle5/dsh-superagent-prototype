@@ -36,6 +36,7 @@ import { ProviderControlError, addProxyProvider, providerControl, resetProvider,
 import { LIMITS } from '../limits.ts'
 import type { LimitHolds } from './limit-holds.ts'
 import { MeterAnswer, type TicketMeters } from './ticket-meter.ts'
+import type { LivePages } from './live-page.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -51,6 +52,8 @@ export interface HttpHost {
   readonly limits: Pick<LimitHolds, 'list' | 'resumeAll' | 'githubWaiting' | 'budget'>
   /** The Ticket meter keys this deployment's Tickets asked the gateway for. */
   readonly meters: Pick<TicketMeters, 'wants' | 'answer'>
+  /** The pages this deployment's page command prints for its Tickets. */
+  readonly livePages: Pick<LivePages, 'view'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -213,6 +216,7 @@ const limit = (fallback: number, max: number) => z.coerce.number().int().positiv
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000) })
 const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed'), offset, limit: limit(20, 1000) })
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
+const LivePageQuery = z.object({ at: z.string().optional(), drawing: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
   limit: limit(30, 200) })
 const count = z.coerce.number().int().nonnegative()
@@ -284,6 +288,7 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
       return ticketList(views(runtime), state, offset, limit)
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
+    'GET tickets/:id/live-page': ({ params, query }) => runtime.livePages.view(ticket(params.id), LivePageQuery.parse(query)),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST tickets/:id/workspace': ({ params }) => runtime.executor.recoverWorkspace(ticket(params.id)),

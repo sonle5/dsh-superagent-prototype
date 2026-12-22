@@ -21,9 +21,9 @@ import { KV } from '../kv.ts'
  */
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
-/** Executor settings that control shell execution paths, prepare, finish, spend and wake commands, the token budget, and command shims. */
+/** Executor settings that control shell execution paths, prepare, finish, spend, wake and page commands, the token budget, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.finish, executor.tokenBudget,
-  executor.spend, executor.wake, executor.commands, executor.blockedCommands])
+  executor.spend, executor.wake, executor.page, executor.commands, executor.blockedCommands])
 /** What the worker command shims are written from. */
 const shims = ({ executor, sources }: SettingsValue) => JSON.stringify([executor.commands, executor.blockedCommands, reviewGateNames(sources.github?.config)])
 
