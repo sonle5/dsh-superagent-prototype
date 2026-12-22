@@ -698,7 +698,8 @@ it('compiler-bench says what it needs, and calls no pod, when no cluster is reco
   expect(refused(['view'], { ticket: false })).toEqual([2, '', 'compiler-bench: no .compiler-bench.json: this shell is of no Ticket with a session\n', []])
 })
 
-const asked = (cluster: Cluster, since?: string) => viewed(cluster).replace('exec', 'exec -i').replace(' view ', ' changes ') + (since === undefined ? '' : ` --since ${since}`)
+/** How the wake check asks a cluster: at the lowest priority, as it runs every two minutes on a machine whose engines are timed. */
+const asked = (cluster: Cluster, since?: string) => viewed(cluster).replace('exec', 'exec -i').replace('-- ', '-- nice -n 19 ').replace(' view ', ' changes ') + (since === undefined ? '' : ` --since ${since}`)
 /**
  * The cursor `compiler-bench changes` prints first (sonle5/nexus-compiler#869), `minute` minutes past nine: the moment it read up to,
  * the GPU-hours its cluster spent by then and, once turn 0 recorded it, the session's budget.
