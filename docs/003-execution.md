@@ -77,7 +77,7 @@ With `executor.tokenBudget` set to a path inside the Ticket directory, every Tic
 
 The meter refuses a call once the Ticket's spend reaches either limit; a Ticket with no limit is never refused, and its spend is still recorded. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, models, limit, asOf}` with `asOf` the UTC time of the read and `models` the same spend per model with each model's first and last call, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
 
-While the Ticket runs, its worker's `orchestrator_token_spend` call has the gateway read the spend so far, which keeps the key, and runs the spend command (`executor.spend`) once with that spend as `DSH_SUPERAGENT_TOKEN_SPEND`: with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The call returns the spend. It fails with no spend command, for a Ticket with no key, when the gateway cannot read the spend within two minutes, or with the command's output when the command fails. A profile uses it to write the spend where a record reads it before the record is written.
+While the Ticket runs, each look of its wake check (`executor.wake`, above) has the gateway read the spend so far, which keeps the key, and gets it in `DSH_SUPERAGENT_TOKEN_SPEND` too, so a profile can write it where the Ticket's worker and its records read it. A look whose spend the gateway does not read within 20 seconds runs without it.
 
 ### Concurrency
 
@@ -89,7 +89,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish, spend, wake and page commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
+The prepare, finish, wake and page commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ Worker git takes its author and committer from the environment, set to the agent
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish, spend, wake and page commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
+A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish, wake and page commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 

@@ -6,7 +6,6 @@ export const LIMITS = {
   maxWorkers: { min: 1, max: 16 },
   prepareCommand: 6000,
   finishCommand: 4000,
-  spendCommand: 4000,
   wakeCommand: 4000,
   pageCommand: 4000,
   agentCommand: 6000,

@@ -71,5 +71,4 @@ elif [ -z "$CTX" ]; then
   [ -n "$CTX" ] || fail "no turn 0 was started, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
 fi
 case $COMMAND in test|capacity) ;; *) set -- --root "$ROOT" "$@";; esac  # those two take no session root
-LOW=; [ "$COMMAND" != changes ] || LOW='nice -n 19'  # the wake check runs it every two minutes, beside engines that are timed
-exec kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- $LOW python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"
+exec kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"
