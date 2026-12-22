@@ -89,7 +89,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish and wake commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
+The prepare, finish, wake and page commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -104,9 +104,34 @@ Worker git takes its author and committer from the environment, set to the agent
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish and wake commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
+A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, the main Session, and the prepare, finish, wake and page commands run it by that name, with the arguments and standard input of the call and the execution variables of whoever runs it, which for the main Session leave out a Ticket's. A command cannot take the name `gh`, `git` or `lark-cli`.
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
+
+### The live page
+
+`executor.page`, off by default, is a command that prints a page about a Ticket for the people who look at it, such as what its work does on other machines. The page shows on the Ticket's page in the panel, and beside the conversation of its Executor Session, in a tab of the right Sidebar that a button in the conversation's header opens. Without a command, or before it printed a first page, there is neither.
+
+The command runs with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. It prints one JSON object of at most 1 MiB:
+
+```json
+{"title": "Build", "html": "<!doctype html>…", "data": {"done": 3}}
+```
+
+`title` names the tab and the section, in at most 100 characters. `html` is the whole page, with its script, styles and fonts in it. `data` is an object with what the page shows, which dsh-superagent hands over unread. Any other output fails the read.
+
+Everybody who looks at a Ticket shares one read. A request gets the last page at once, and starts the next read when the latest one ended 60 seconds ago; while nobody looks, nothing is read. The first read waits until a worker of the Ticket started. When a read fails or the deployment cannot be reached, the last page stays, greyed, under a line that says why. After the finish command of an ended Ticket the page is read once more, and the store keeps it as it was then.
+
+The page is a command's output, so the panel does not trust it. It runs in two sandboxed frames without an origin: the inner one runs it, and the outer one, the panel's own, refuses every request. So the page reaches neither the panel nor its storage nor the person's Session, and cannot load anything, open a window, submit a form or save a file. A browser still does three things for it that are no requests: a name look-up, a connection without content (`preconnect`) and WebRTC. With those, script on the page could send out what the command printed, so a page inserts `data` as text, never as HTML. A link takes the page out of its frame and leaves the frame empty, so a page has none.
+
+The page and the panel speak MCP Apps, JSON-RPC messages over `window.parent.postMessage`, so a self-contained page made for an MCP App works unchanged:
+
+- The page asks `ui/initialize` and learns the theme, `light` or `dark`, and the app's colours and fonts under that protocol's names, such as `--color-text-primary`.
+- After its `ui/notifications/initialized` it gets `data` as the `structuredContent` of `ui/notifications/tool-result`, then again after every read. A new theme comes as `ui/notifications/host-context-changed`.
+- Its frame takes the `height` that `ui/notifications/size-changed` states.
+- Every other request is refused, so nothing on the page can act.
+
+A page declares `color-scheme: light dark` in its own styles, or the browser paints it on white in the dark theme.
 
 ## Merging
 

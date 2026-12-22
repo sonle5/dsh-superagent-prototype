@@ -24,6 +24,7 @@ import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningW
   untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
+import type { LivePages } from '../app/live-page.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -278,6 +279,8 @@ export interface ExecutorHost {
   readonly limits: Pick<LimitHolds, 'executorWaiting' | 'holdModel' | 'clearedModel' | 'ticketKeyed'>
   /** The meter keys of tickets with a token budget (`executor.tokenBudget`): their launch keys them, and their end ends them. */
   readonly meters: Pick<TicketMeters, 'key' | 'read' | 'end'>
+  /** The pages the deployment prints for its tickets, whose last one shows how a ticket ended. */
+  readonly livePages: Pick<LivePages, 'last'>
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
@@ -638,12 +641,13 @@ export class DshExecutor implements Executor {
   }
   /**
    * What an ended ticket does once its background work stopped: its meter key ends, then its finish command runs with the
-   * spend, and its workspace goes. A failed finish command, or a key the gateway did not end in time, which the gateway ends
-   * once it can, still lets what follows run; the executor's health reports the failure.
+   * spend, its live page is read for the last time, and its workspace goes. A failed finish command, or a key the gateway did
+   * not end in time, which the gateway ends once it can, still lets what follows run; the executor's health reports the failure.
    */
   private async ended(ticketId: string): Promise<void> {
     const spend = await this.spend(ticketId).then(usage => ({ usage }), (error: unknown) => ({ error }))
-    await this.finish(ticketId, 'usage' in spend ? spend.usage : undefined).finally(() => this.removeWorkspace(ticketId))
+    await this.finish(ticketId, 'usage' in spend ? spend.usage : undefined).finally(() => this.host.livePages.last(ticketId))
+      .finally(() => this.removeWorkspace(ticketId))
     if ('error' in spend) throw spend.error
   }
   /**

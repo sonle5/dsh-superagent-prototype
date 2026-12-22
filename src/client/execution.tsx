@@ -145,6 +145,11 @@ export function ExecutionSettings() {
               placeholder={t('wakeCommandEmpty')} value={value.wake}
               onChange={event => edit({ wake: event.target.value })} />
           </Field>
+          <Field label={t('pageCommand')} hint={t('pageCommandHint')}>
+            <textarea className="dt-textarea dt-mono" rows={3} maxLength={LIMITS.pageCommand} spellCheck={false}
+              placeholder={t('pageCommandEmpty')} value={value.page}
+              onChange={event => edit({ page: event.target.value })} />
+          </Field>
           <EnvironmentVariables groups={environment.variables} sources={sources} onPick={insert} />
           {Object.entries(value.commands).map(([name, script]) => <Field key={name} label={t('agentCommand', { name })}
             hint={t('agentCommandHint')}>

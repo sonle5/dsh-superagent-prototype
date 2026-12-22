@@ -9,6 +9,7 @@ import type { Budget, Hold } from './app/limit-holds.ts'
 import type { ProviderCooldown, StoppedWork } from './core/model.ts'
 import type { Retry } from './sources/github.ts'
 import type { MeterEntry } from './app/ticket-meter.ts'
+import type { LivePage } from './app/live-page.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -41,6 +42,8 @@ export const KV = {
   limits: { holds: record<Hold[]>('limit-holds') },
   /** Ticket meter keys: what each metered Ticket asked the gateway for, until its key ended (`TicketMeters`). */
   meters: { ticket: family<MeterEntry, [ticket: string]>('ticket-meter:') },
+  /** Live pages: the last page each Ticket's page command printed, which stays after the Ticket ended (`LivePages`). */
+  livePages: { last: family<LivePage, [ticket: string]>('live-page:') },
   /**
    * Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents;
    * and the cursor of each open ticket's wake command, up to which its worker was told what changed.

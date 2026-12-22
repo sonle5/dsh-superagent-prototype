@@ -18,6 +18,8 @@ function fixture() {
     slots: { inject: (_name: string, register: () => void) => register(), register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
     locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
     effect: (effect: () => unknown) => { effect() },
+    // A DSH without a right Sidebar.
+    inject: () => {},
   }
   apply(ctx as never)
   const entry = (name: string) => entries.find(item => item.options.name === name)!

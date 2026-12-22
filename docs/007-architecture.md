@@ -210,6 +210,8 @@ Transient provider and network failures get three retries. Launches use effect b
 
 With `executor.tokenBudget` set, a launch waits for the Ticket's meter key (`TicketMeters`, `src/app/ticket-meter.ts`) before its Session starts; the gateway gives it through the native-capability `GET meter` and `PUT meter/:ticket` routes. An ended Ticket's key ends before its finish command runs, which receives the spend the gateway read. Each look of the wake check asks through the same routes for the spend so far (`TicketMeters.read`), which keeps the key, and gives it to the wake command. A meter refusal of a call past the budget reports the Ticket `dropped`.
 
+`LivePages` (`src/app/live-page.ts`) runs the page command for the people who look at a Ticket. `view` answers a viewer from the store (`live-page:<ticket>`) without waiting, and starts the one read that all viewers share; `DshExecutor.ended` asks for the last one between the finish command and the workspace's removal. In the browser, `src/client/live-page.tsx` draws it in its two frames.
+
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
 ### MasterAssessor
@@ -340,6 +342,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/limit-holds.ts` | `LimitHolds`: the stored holds on model routes and GitHub tokens, their probes on backoff and stated reset times, the GitHub budgets every response updates, and Resume now |
 | `src/app/ticket-meter.ts` | `TicketMeters`: each metered Ticket's key, spend so far and spend as the deployment asks the gateway for them, the route its worker takes, and `readBudget` |
+| `src/app/live-page.ts` | `LivePages`: what the page command prints for the people who look at a Ticket, one read for all of them, and the last page in the store |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and applies the current role model to a Session's next request |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
@@ -390,11 +393,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
-| `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
+| `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel, the page in DeepSeek Harness's Plugin Manager, and the live page's button and tab beside a worker's conversation |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, management deployment context, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts; deployment changes persist only the management/unscoped-selection context and never reload Desktop or replace the aggregate native Session tree |
 | `src/client/native-transport.ts` | Desktop-only replacement of the Gateway Remote WebSocket URL with the controller-owned aggregate native transport |
-| `src/client/native-id.ts` | Browser-safe encoding of deployment-scoped aggregate Session ids used by links to a Ticket's main and worker Sessions |
+| `src/client/native-id.ts` | Browser-safe encoding of deployment-scoped aggregate Session ids used by links to a Ticket's main and worker Sessions, and `workerTicket`, the Ticket of a worker Session on screen |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
@@ -404,6 +407,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/clusters.tsx` | Access → Clusters: the person's connected Kubernetes clusters with state and token expiry, the two-step connect form (host-key fingerprint confirmation; the minter token is write-only), renew, and remove with the key line to delete on the far end |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
+| `src/client/live-page.tsx` | A Ticket's live page: its reads, the two locked frames that draw it and the messages they exchange, and the three places that show it: the Ticket's page, the tab and its button |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/providers.tsx` | The deployment-scoped Models settings: redacted provider state, model capabilities, advanced provider profiles, write-only credential replacement and inherited-override reset |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
@@ -457,6 +461,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/fleet.spec.ts` | Fleet registry validation, aggregation from independent deployments, gateway sign-in and onboarding proxies, native-capability forwarding, protected-proxy and one-click Claude and ChatGPT callback flows, stopped-versus-unreachable status, log tails, managed-target lookup and fixed-profile lifecycle invocation |
 | `tests/onboarding-helper.spec.ts` | The fixed privileged helper’s dry-run plans: derived person and protected-proxy users, per-person deployment units and health/recovery timers, token directories, agent CLI wrappers and invalid input rejection |
 | `tests/model-meter.spec.ts` | The per-Ticket token meter against a fake provider: refusal before forwarding once the limit is spent, stream usage, the ledger across restarts, revoked keys, the spend reader and the time of its read, its spend per model with each model's first and last call, the helper’s Ticket-key actions, and the Executor's reading of its refusal |
+| `tests/live-page.spec.ts` | One read for all viewers and at most one a minute, what a viewer already has, a failed read, other output, and the last read of an ended Ticket |
 | `tests/ticket-meter.spec.ts` | A metered Ticket's key, spend so far and end as the gateway is asked for them: answers, errors, aborts, restarts, the route its worker takes and the budget file |
 | `tests/native-aggregate.spec.ts` | Aggregate identity round trips and validation, request-tree remapping, owner detection, title projection prefixing and bounded Session-search merging |
 | `tests/native-routing.spec.ts` | Deployment-aware native API and Remote-mux URL construction, Desktop-baseline gating, and remote-state path ownership |
@@ -480,6 +485,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-fleet.spec.tsx` | The native fleet page, its deployment details, lifecycle actions and management-context switching, against a fake management API |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
+| `tests/panel-live-page.spec.tsx` | A Ticket's live page: its two frames, the messages it gets and those refused, light and dark, what shows while a read fails and after the Ticket ended, and the button and the tab beside a worker's conversation |
 | `tests/panel-access.spec.tsx` | Human cloud session, agent credential, protected model gateway, one-click Claude and ChatGPT logins, deployment protection and effective role routes |
 | `tests/panel-providers.spec.tsx` | Provider and model onboarding, redacted credentials, write-only key replacement, revision refusal, reset and deployment isolation |
 | `tests/provider-control.spec.ts` | DSH provider and credential adapter reads, writes, transactional protected-proxy migration, a Ticket's meter profile, secret redaction, conflict mapping and user-layer reset |

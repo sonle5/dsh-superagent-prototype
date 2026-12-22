@@ -1,0 +1,102 @@
+/**
+ * A Ticket's live page: what the deployment's `executor.page` command prints for the people who look at the Ticket. It is a
+ * title, the HTML file that draws the page, and the data the page shows, which nothing here reads.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-subprocess'
+import { z } from 'zod'
+import { key, liveTicket, type Ticket } from '../core/index.ts'
+import type { Machine } from '../deployment.ts'
+import { runAsWorker } from '../infra/environment.ts'
+import { KV } from '../kv.ts'
+import { executionRoot, type Variable } from './execution-environment.ts'
+import type { Store } from './store.ts'
+
+/** How long after a read ended the next one may start, and how long one may take. */
+const PAGE_READ_MS = 60_000
+const PAGE_TIMEOUT_MS = 2 * 60_000
+/** What the page command prints. `data` is an object, as the page gets it in an MCP message's `structuredContent`. */
+const PrintedPage = z.object({ title: z.string().trim().min(1).max(100), html: z.string().min(1), data: z.record(z.string(), z.unknown()) })
+/** The last page a Ticket's command printed: when that read started, and a name for its HTML, which changes only with it. */
+export type LivePage = z.infer<typeof PrintedPage> & { at: string; drawing: string }
+/**
+ * A Ticket's page as one viewer gets it. `live` says that more reads follow, and `error` why the latest one failed. The page is
+ * the last one printed, without the HTML and the data that viewer has.
+ */
+export interface LivePageView {
+  live: boolean
+  error?: string
+  page?: Pick<LivePage, 'title' | 'at' | 'drawing'> & Partial<Pick<LivePage, 'html' | 'data'>>
+}
+
+/** Host dependencies used by `LivePages`. */
+export interface LivePagesHost {
+  readonly context: Pick<Context, 'subprocess'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set'>
+  readonly machine: Pick<Machine, 'stateDir'>
+  readonly lifetime: AbortSignal
+  environment(ticket: Ticket): Variable[]
+}
+
+/**
+ * Reads the live pages of this deployment's Tickets. Everybody who looks at a Ticket shares one read: a viewer gets the last
+ * page at once, and asking for it starts the next read when one is due, so nothing is read while nobody looks. The store
+ * keeps the last page, so that an ended Ticket shows its page as it was then.
+ */
+export class LivePages {
+  /** Each Ticket's reads in this process: the one under way, when the latest one ended, and why it failed. */
+  private readonly reads = new Map<string, { running?: Promise<void>; ended?: number; error?: string }>()
+  constructor(private readonly host: LivePagesHost) {}
+
+  /**
+   * What a viewer gets who has the read of `seen.at` and the HTML `seen.drawing` names: nothing without a page command. Starts a
+   * read when the latest one ended `PAGE_READ_MS` ago, for an open Ticket whose worker started; the answer never waits for it.
+   */
+  view(ticketId: string, seen: { at?: string | undefined; drawing?: string | undefined }): LivePageView {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !this.command()) return { live: false }
+    const live = liveTicket(ticket), read = this.reads.get(ticketId), page = this.host.store.get(KV.livePages.last(ticketId))
+    if (live && launched(ticket) && !read?.running && Date.now() - (read?.ended ?? 0) >= PAGE_READ_MS) void this.read(ticket)
+    const error = (live || page) && read?.error ? { error: read.error } : {}
+    if (!page) return { live, ...error }
+    const { html, data, ...rest } = page
+    return { live, ...error, page: { ...rest, ...rest.drawing === seen.drawing ? {} : { html }, ...rest.at === seen.at ? {} : { data } } }
+  }
+  /** One more read for a Ticket that ended, whose page stays as this read finds it. It never fails: its error shows beside the page. */
+  async last(ticketId: string): Promise<void> {
+    await this.reads.get(ticketId)?.running
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (ticket && !liveTicket(ticket) && launched(ticket) && this.command()) await this.read(ticket)
+  }
+  private command(): string { return this.host.store.settings().executor.page.trim() }
+  /** Runs the page command and keeps the page it prints, or why it failed. The page before stays when it fails or prints nothing. */
+  private read(ticket: Ticket): Promise<void> {
+    const at = new Date().toISOString()
+    const running = this.print(ticket).then(page => {
+      if (page) this.host.store.set(KV.livePages.last(ticket.id), { ...page, at, drawing: key(page.html) })
+      return {}
+    }).catch((error: unknown) => ({ error: (error instanceof Error ? error.message : String(error)).trim().slice(0, 300) }))
+      .then(result => { this.reads.set(ticket.id, { ended: Date.now(), ...result }) })
+    this.reads.set(ticket.id, { ...this.reads.get(ticket.id), running })
+    return running
+  }
+  /**
+   * One run of the page command, as the wake command runs: with sh in the execution root and the Ticket's execution
+   * environment variables, for at most `PAGE_TIMEOUT_MS`. It prints nothing while the Ticket has no page.
+   * @throws Error when the command fails or prints anything else than a page.
+   */
+  private async print(ticket: Ticket): Promise<z.infer<typeof PrintedPage> | undefined> {
+    const { context, store, machine, lifetime } = this.host
+    const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+    const output = await runAsWorker(context.subprocess, ['sh', '-c', this.command()], executionRoot(store.settings(), machine.stateDir),
+      AbortSignal.any([lifetime, AbortSignal.timeout(PAGE_TIMEOUT_MS)]), { env, label: 'the page command', timeoutMs: PAGE_TIMEOUT_MS })
+    if (!output.trim()) return undefined
+    let value: unknown
+    try { value = JSON.parse(output) } catch { throw new Error('The page command\'s output is not JSON') }
+    const page = PrintedPage.safeParse(value)
+    if (page.success) return page.data
+    throw new Error(`The page command's output is no {title, html, data}: ${page.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`)
+  }
+}
+/** Whether a worker of the Ticket ever started, so its directory was prepared. */
+const launched = (ticket: Ticket): boolean => ticket.assignments.some(assignment => assignment.startedAt)
