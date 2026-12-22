@@ -441,6 +441,20 @@ esac`)
     await expect(writeEnvironment(testDeployment({ stateDir: dir }), [], [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by dsh-superagent`)
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toBe('[user]\n\tname = someone\n')
   })
+  it('write each command the deployment gives its agents, which runs its script with the arguments and variables of the shell that names it', async () => {
+    const commands = (scripts: Record<string, string>) => writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'], [], scripts)
+    // The way DSH runs a shell command of an agent, from any directory, with the shims first on PATH.
+    const run = async (command: string) => (await exec('bash', ['-c', command], { cwd: tmpdir(),
+      env: { PATH: `${workerBin(dir)}:${process.env.PATH}`, DSH_SUPERAGENT_NAME: 'tune-1' } })).stdout
+    await commands({ page: 'printf "%s|" "$DSH_SUPERAGENT_NAME" "$@"; cat' })
+    expect(await run('echo in | page view "a b"')).toBe('tune-1|view|a b|in\n')
+    // A script saved again is the one the next call runs, and a command no longer given is gone.
+    await commands({ page: 'exit 3', other: 'echo other' })
+    await expect(run('page')).rejects.toMatchObject({ code: 3 })
+    expect(await run('other')).toBe('other\n')
+    await commands({ other: 'echo other' })
+    expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'git', 'github-linked-at', 'lark-cli', 'old-cli', 'other'])
+  })
   it('replaces the files it wrote under the project\'s earlier names', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli', 'older-cli'], [])
     const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))

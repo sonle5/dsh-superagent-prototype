@@ -11,13 +11,14 @@ import { mandateInstructions, ticketOfSession, workerSessionId } from '../execut
 import { NO_PUSH, TICKET_TMPDIR, ticketTemp } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { RoleModel } from '../policy.ts'
+import type { VariableSpec } from '../sources/kind.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects, ResultSettlement } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { applyRoleModel as applyAgentRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { SKILL_PREFIX, teamSection, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import type { TicketMeters } from './ticket-meter.ts'
 import type { LimitHolds, RouteIdentity } from './limit-holds.ts'
@@ -46,8 +47,13 @@ export interface SessionsHost {
   readonly stateDir: string
   readonly lifetime: AbortSignal
   closing(): boolean
-  /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
-  environment(ticket: Ticket): Variable[]
+  /**
+   * Execution environment variables for `ticket`, rendered into its worker's system prompt and set in its agents' shells;
+   * without one, those of the deployment, which the main Session has.
+   */
+  environment(ticket?: Ticket): Variable[]
+  /** Every execution environment variable the Executor and the installed Sources declare. */
+  variables(): VariableSpec[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Records how a probe turn's route stood: a turn that worked ends the route's hold, one that failed holds it again. */
@@ -189,16 +195,25 @@ export class Sessions {
       this.updateModelHealth()
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
-    // Each shell command of a ticket's worker, and of the subagents under it, carries the ticket's temporary directory, which
-    // the file BASH_ENV names makes its TMPDIR.
+    // Each shell command of a ticket's worker, of the subagents under it and of the main Session has the execution variables
+    // its prompt lists, as DSH removes every other `DSH_*` variable from a shell's environment. A ticket's also carries the
+    // ticket's temporary directory, which the file BASH_ENV names makes its TMPDIR.
     ctx.inject(['shellEnv'], child => {
-      const shellEnv = child.get('shellEnv') as ShellEnv
+      const shellEnv = child.get('shellEnv') as ShellEnv, { host } = this
       child.effect(() => shellEnv.register({
-        name: 'dsh-superagent', variables: { [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } },
+        name: 'dsh-superagent',
+        // DSH refuses a command that gets a variable not declared here, which it reads at each command: a Source installed
+        // since declares its own.
+        get variables(): Record<string, { description: string }> {
+          return { ...Object.fromEntries(host.variables().map(({ key, description }) => [key, { description: description.en }])),
+            [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } }
+        },
         resolve: ({ agent }): Record<string, string> => {
           const ticketId = agent && (ticketOfSession(agent.id) ?? this.parentTicketId(agent))
-          const name = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)?.execution?.name
-          return name ? { [TICKET_TMPDIR]: ticketTemp(this.host.stateDir, name) } : {}
+          const ticket = ticketId === undefined ? undefined : host.store.tickets.get(ticketId)
+          if (!ticket && agent?.id !== host.masterId) return {}
+          const values = Object.fromEntries(host.environment(ticket).map(({ key, value }) => [key, value])), name = ticket?.execution?.name
+          return name ? { ...values, [TICKET_TMPDIR]: ticketTemp(host.stateDir, name) } : values
         },
       }))
     })
@@ -533,13 +548,15 @@ export class Sessions {
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. A metered ticket's
-   * subagent reaches the model through the ticket's meter key, also one started on another route. Any other agent is left
-   * as it is.
+   * subagent reaches the model through the ticket's meter key, also one started on another route. Its prompt holds the
+   * team's goal, as saved now, at each of its model requests. Any other agent is left as it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
     const ticketId = this.parentTicketId(agent)
     if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+    const goal = agent.ctx.systemPrompt.section({ name: 'dsh-superagent-goal', order: 9999, interpolate: false,
+      text: () => teamSection(this.host.prompts.current().config, 'goal') })
+    this.bindings.set(agent, { disposers: [...this.workOnly(agent, ticketId), goal], subagent: true })
     const { provider, model, reasoningEffort } = agent.options
     const own = provider && model ? { provider, model, ...reasoningEffort ? { reasoningEffort } : {} } : null
     const route = this.host.meters.route(ticketId, own)

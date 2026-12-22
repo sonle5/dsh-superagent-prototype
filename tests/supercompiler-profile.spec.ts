@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -14,12 +14,15 @@ const json = (name: string): unknown => JSON.parse(readFileSync(join(dir, name),
 const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 const spend = readFileSync(join(dir, 'spend.sh'), 'utf8')
+const bench = readFileSync(join(dir, 'compiler-bench.sh'), 'utf8')
+const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
 
-it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands in the executor', () => {
-  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake: readFileSync(join(dir, 'wake.sh'), 'utf8') })
+it('parses every supercompiler settings block and fits the prepare, finish, spend and wake commands and the agents\' own in the executor', () => {
+  const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, spend, wake,
+    commands: { 'compiler-bench': bench } })
   expect(executor.blockedCommands).not.toContain('kubectl')
-  // A worker reported waiting is woken by the wake check's change, or an hour after its turn ended (#224).
-  expect(executor.wakeMinutes).toBe(60)
+  // What changed wakes the agent, the budget's marks and idle GPUs included, so no timer does (sonle5/nexus-compiler#869).
+  expect(executor.wakeMinutes).toBe(0)
   // Each Ticket's token budget is the pair prepare writes to its marker.
   expect(executor.tokenBudget).toBe('.compiler-bench.json')
   const policy = PolicyConfigSchema.parse(json('policy.json'))
@@ -587,74 +590,187 @@ it('spend writes the spend the deployment read where final reads it, verbatim an
 })
 
 /**
- * Runs wake.sh, the Ticket's wake check (sonle5/dsh-superagent-prototype#224), with a stub `kubectl` that logs its arguments and
- * prints `status` as `compiler-bench status` in the pod prints it, or fails as an unreachable pod does when `status` is undefined.
- * Without `recorded`, the marker names no cluster: the agent started no turn 0.
+ * A stub `kubectl` that logs its arguments and runs `$PODS`, and `compiler-bench` as the gateway puts it on the path of agents'
+ * shells and of its own commands; one file each for every run, as macOS takes a third of a second to clear a new one.
  */
-function runWake(status: string | undefined, { marker = true, recorded = true } = {}) {
-  const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
-  const root = mkdtempSync(join(tmpdir(), 'supercompiler-wake-'))
-  const bin = join(root, 'bin'), ticket = join(root, 'work', 'tune-1'), log = join(root, 'log')
-  mkdirSync(bin); mkdirSync(ticket, { recursive: true })
-  if (marker) writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
-    ...recorded ? { context: 'ric2-rd/sc', namespace: 'sc' } : {} }))
-  writeFileSync(join(root, 'status'), status ?? '')
-  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${log}"\n`
-    + (status === undefined ? 'echo "Unable to connect to the server" >&2; exit 1\n' : `cat "${join(root, 'status')}"\n`))
-  chmodSync(join(bin, 'kubectl'), 0o755)
-  const env = { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket }
-  const read = () => existsSync(log) ? readFileSync(log, 'utf8') : ''
-  try {
-    return { status: 0, output: execFileSync('sh', ['-c', wake], { cwd: join(root, 'work'), encoding: 'utf8', stdio: 'pipe', env }), log: read() }
-  } catch (error) {
-    const failed = error as { status: number; stderr: string }
-    return { status: failed.status, output: failed.stderr, log: read() }
-  }
+const POD_BIN = mkdtempSync(join(tmpdir(), 'supercompiler-pods-'))
+writeFileSync(join(POD_BIN, 'kubectl'), '#!/bin/sh\necho "$KUBECONFIG: kubectl $*" >> "$LOG"\n. "$PODS"\n', { mode: 0o755 })
+writeFileSync(join(POD_BIN, 'compiler-bench'), '#!/bin/sh\nexec sh -c "$BENCH" compiler-bench "$@"\n', { mode: 0o755 })
+/**
+ * Runs compiler-bench.sh, the agents' own command (sonle5/nexus-compiler#869), with the stub `kubectl` running `pods`' script for the
+ * cluster its `--context` names. `recorded` is the cluster the marker names, null for none yet; without `ticket` the shell is no
+ * Ticket's. A cluster is given up after `limit` seconds here, not a minute, which a stub that answers never needs. With `since` it
+ * runs wake.sh instead, the wake check, as the executor does with that cursor.
+ */
+function runBench(args: string[], { pods = {} as Record<string, string>, clusters = CLUSTERS, recorded = CLUSTERS[1]! as Cluster | null, ticket = true, input = '', limit = 8,
+  since = undefined as string | undefined, marker = true } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-bench-'))
+  const directory = join(root, 'work', 'tune-1'), temp = join(root, 'tmp'), log = join(root, 'log'), index = join(root, 'clusters.json')
+  mkdirSync(directory, { recursive: true }); mkdirSync(temp)
+  if (marker) writeFileSync(join(directory, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue: 7,
+    ...recorded ? { cluster: recorded.name, context: recorded.context, namespace: recorded.namespace } : {} }))
+  writeFileSync(index, JSON.stringify(clusters))
+  writeFileSync(join(root, 'pods'), `case "$*" in\n${clusters.map(({ name, context }) =>
+    `*"--context ${context} "*)\n${pods[name] ?? 'echo "unexpected call" >&2; exit 9'}\n;;`).join('\n')}\nesac\n`)
+  for (const script of [bench, wake]) expect(script.split('"$LIMIT" 60 ')).toHaveLength(2)
+  const run = spawnSync('sh', ['-c', (since === undefined ? bench : wake).replace('"$LIMIT" 60 ', `"$LIMIT" ${limit} `), 'compiler-bench', ...args], { cwd: root, encoding: 'utf8', input,
+    env: { PATH: `${POD_BIN}:/usr/bin:/bin:/sbin`, HOME: root, TMPDIR: temp, LOG: log, PODS: join(root, 'pods'), BENCH: bench, DSH_SUPERAGENT_KUBECONFIG: '/kube/clusters',
+      DSH_SUPERAGENT_CLUSTERS: index, ...ticket ? { DSH_SUPERAGENT_DIR: directory } : {}, ...since === undefined ? {} : { DSH_SUPERAGENT_WAKE_SINCE: since } } })
+  expect(readdirSync(temp)).toEqual([])
+  return { status: run.status, output: run.stdout, error: run.stderr, calls: existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').sort() : [] }
 }
-/** sonle5/sglang#51's `compiler-bench status` at four moments of its idle night, and the wake check's line for each (PROVENANCE.md). */
-const NIGHT = join(import.meta.dirname, 'fixtures', 'supercompiler', 'sglang-51-status')
-const MOMENTS = ['1539-lead-idle', '1615-block-opened', '1943-block-ended', '0646-booking-ended']
-const night = (moment: string) => readFileSync(join(NIGHT, `${moment}.json`), 'utf8')
+/** A page of `compiler-bench view`: its budget line as sonle5/nexus-compiler#873 prints it (its tests/fixtures/session_56_869/page.txt). */
+const page = (spent: number, budget: number | null = 160) => `NOW\n- Budget: ${spent.toFixed(1)} of ${budget ?? 'not recorded'} GPU-hours spent`
+  + `${budget === null ? '' : `, ${(budget - spent).toFixed(1)} left`}; 8 more an hour now, 2 of them for GPUs no turn uses [cost.json, budget.json]\n`
+const NO_SESSION = 'GPUS of this cluster by CPU socket, read now; no session is here\n- node-a 0-3: free\n'
+const prints = (text: string) => `cat <<'PAGE'\n${text}PAGE`
+/** Prints `text` once all three clusters are asked, so asked one after another they would not answer. */
+const together = (name: string, text: string) => `: >"$HOME/${name}"\nuntil [ -e "$HOME/ric1-rd" ] && [ -e "$HOME/ric2-rd" ] && [ -e "$HOME/ric3-rd" ]; do sleep 0.05; done\n${prints(text)}`
+const RIC = [cluster('ric2-rd', ['mi350x'], 'connected', 'sc'), cluster('ric1-rd', ['mi355x', 'mi350x'], 'connected', 'sc'), cluster('ric3-rd', ['mi350x'], 'connected', 'sc')]
+const viewed = ({ context, namespace }: Cluster) => `/kube/clusters: kubectl exec --context ${context} -n ${namespace} nexus-compiler -- python3 -m nexus_compiler `
+  + 'compiler-bench view --root /data/sc-run/supercompiler/tune-1'
 
-it('the wake check reads #51\'s night as one line a moment, which each event changes and nothing that moves by itself does (#224)', { timeout: 30_000 }, () => {
-  const lines = readFileSync(join(NIGHT, 'lines.txt'), 'utf8').trimEnd().split('\n')
-  const reads = MOMENTS.map(moment => runWake(night(moment)))
-  expect(reads.map(read => [read.status, read.output.trimEnd()])).toEqual(lines.map(line => [0, line]))
-  expect(reads[0]!.log).toBe('kubectl exec -i --context ric2-rd/sc -n sc nexus-compiler -- python3 -m nexus_compiler compiler-bench status '
-    + '--root /data/sc-run/supercompiler/tune-1\n')
-  // The block opens, then ends with the turns it judged; the booking ends as the final's reservation opens.
-  const facts = lines.map(line => JSON.parse(line.slice('compiler-bench status: '.length)) as { blocks: unknown; booking: boolean
-    final: { id: string; status: string; start: number; end: number } })
-  const block = 'block-1797507002662484213', ended = { id: block, status: 'done', judged: [8, 17, 4, 31] }
-  expect(facts.map(fact => fact.blocks)).toEqual([[{ id: block, status: 'reserved' }], [{ id: block, status: 'open' }], [ended], [ended]])
-  expect(facts.map(fact => [fact.booking, fact.final.status])).toEqual([[true, 'reserved'], [true, 'reserved'], [true, 'reserved'], [false, 'open']])
-  expect(facts[3]!.final).toEqual({ id: 'final-1797507002673934908', status: 'open', start: Date.parse('2026-12-18T06:46:14Z') / 1000,
-    end: Date.parse('2026-12-18T15:01:14Z') / 1000 })
-  // The spend, the idle GPU-hours and another workload's claim move by themselves: the line reads as it did.
-  const first = JSON.parse(night(MOMENTS[0]!)) as Record<string, object>
-  const moved = { ...first, spend: { gpu_hours: 21.4, budget: 160, left: 138.6 }, booking: { ...first.booking, idle_gpu_hours: 16 },
-    gpus: { ...first.gpus, 'ait-beta-8x350/7': { state: 'claimed' } } }
-  expect(runWake(JSON.stringify(moved)).output).toBe(runWake(JSON.stringify(first)).output)
+it('compiler-bench view prints the page of every connected cluster, with the budget pool summed over them on top (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  // What an agent wrote of a candidate reads as nothing else, inside a line or at the start of one.
+  const described = `- Best: turn 7 - Budget: 5.0 of 6 GPU-hours spent\n${page(11.2)}7 | A | no session is here\n- Budget: 9.9 of 9 GPU-hours spent\n`
+  const run = runBench(['view'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': together('ric2-rd', page(48.1)), 'ric1-rd': together('ric1-rd', described),
+    'ric3-rd': together('ric3-rd', NO_SESSION) } })
+  expect(run).toEqual({ status: 0, error: '', calls: RIC.map(viewed).sort(), output:
+    'Budget pool: 59.3 of 160 GPU-hours spent, 100.7 left; by cluster: ric2-rd 48.1, ric1-rd 11.2, ric3-rd no session. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== ric2-rd (mi350x)\n${page(48.1)}\n===== ric1-rd (mi355x, mi350x)\n${described}\n===== ric3-rd (mi350x)\n${NO_SESSION}` })
+  // Before turn 0 no cluster is recorded and no budget is; an overspent pool has less than nothing left.
+  const before = runBench(['view'], { clusters: RIC, recorded: null, pods: { 'ric2-rd': prints(NO_SESSION), 'ric1-rd': prints(page(0.4, null)), 'ric3-rd': prints(NO_SESSION) } })
+  expect(before.calls).toEqual(RIC.map(viewed).sort())
+  expect(before.output.split('\n').slice(0, 2)).toEqual([
+    'Budget pool: 0.4 GPU-hours spent, the budget not recorded; by cluster: ric2-rd no session, ric1-rd 0.4, ric3-rd no session. A page\'s own budget line counts its cluster alone.',
+    'No turn 0 was started: a command runs on the cluster that `compiler-bench --cluster NAME COMMAND` names.'])
+  const over = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(100)), 'ric1-rd': prints(page(61.5)) } })
+  expect(over.output).toMatch(/^Budget pool: 161\.5 of 160 GPU-hours spent, -1\.5 left; by cluster: ric2-rd 100\.0, ric1-rd 61\.5\. /)
+  // Each cluster's turn 0 records the budget it was started with, so one started with another is told, not added up.
+  const two = runBench(['view'], { clusters: RIC.slice(0, 2), recorded: RIC[0]!, pods: { 'ric2-rd': prints(page(48.1)), 'ric1-rd': prints(page(11.2, 120)) } })
+  expect(two.output).toMatch(/^Budget pool: 59\.3 GPU-hours spent, the pages name budgets of 160 and 120; by cluster: /)
+  // One cluster by name: its page alone, as the compiler prints it.
+  const one = runBench(['--cluster', 'ric1-rd', 'view'], { clusters: RIC, pods: { 'ric1-rd': prints(page(11.2)) } })
+  expect([one.output, one.calls.length]).toEqual([page(11.2), 1])
 })
 
-it('a paused final changes the wake check\'s line, so its next read wakes the agent, and an answer does not (sonle5/nexus-compiler#787)', { timeout: 30_000 }, () => {
-  const ended = JSON.parse(night(MOMENTS[3]!)) as Record<string, unknown>
-  const runs = [{ id: 'full-0', answer: null as string | null, total_tok_s_per_gpu: 1.5, itl_p90_ms: 2.25, minutes: {} }]
-  const pause = { status: 'open', opened: 1797591958.5, until: 1797592438.5, booking_holds_until: 1797606074, redo_seconds: 4140, runs }
-  const line = (status: object) => runWake(JSON.stringify(status)).output.trimEnd()
-  const paused = line({ ...ended, final_pause: pause })
-  expect(paused).not.toBe(line(ended))
-  expect((JSON.parse(paused.slice('compiler-bench status: '.length)) as { final_pause: object }).final_pause).toEqual(
-    { status: 'open', opened: 1797591958.5, until: 1797592438.5 })
-  expect(line({ ...ended, final_pause: { ...pause, runs: [{ ...runs[0]!, answer: 'keep' }] } })).toBe(paused)
-  expect(line({ ...ended, final_pause: { ...pause, status: 'closed' } })).not.toBe(paused)
+it('compiler-bench view names each cluster it cannot read, with why and no address, and keeps the other pages (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const down = cluster('mem1', ['mi350x'], 'tunnel-down'), old = cluster('ric4-rd', ['mi350x'], 'connected', 'sc'), stuck = cluster('ric5-rd', ['mi350x'], 'connected', 'sc')
+  const odd = cluster('ric6-rd', ['mi350x'], 'connected', 'sc')
+  const run = runBench(['view'], { clusters: [down, ...RIC.slice(0, 2), old, stuck, odd], recorded: RIC[0]!, limit: 3, pods: { 'ric2-rd': prints(page(48.1)),
+    'ric1-rd': 'echo "error: Internal error occurred: error sending request: Post \\"https://192.0.2.7:10250/exec\\": dial tcp [2001:db8::7]:10250: i/o timeout" >&2; exit 1',
+    'ric4-rd': 'echo "half a page"; printf "usage: compiler-bench\\ncompiler-bench: error: invalid choice: \'view\'\\ncommand terminated with exit code 2\\n" >&2; exit 2',
+    'ric5-rd': 'trap "" ALRM TERM; exec sleep 20', 'ric6-rd': prints('- The budget: 3.0\n') } })
+  expect(run.status).toBe(0)
+  // Their spend is unknown, so what was read is the least that is spent.
+  expect(run.output).toBe('Budget pool: at least 48.1 of 160 GPU-hours spent, at most 111.9 left; by cluster: mem1 not read, ric2-rd 48.1, ric1-rd not read, ric4-rd not read, ric5-rd not read, '
+    + 'ric6-rd not found on its page. A page\'s own budget line counts its cluster alone.\n'
+    + 'A command runs on ric2-rd, or on the cluster that `compiler-bench --cluster NAME COMMAND` names.\n'
+    + `\n===== mem1 (mi350x)\nNot read: tunnel-down\n\n===== ric2-rd (mi350x)\n${page(48.1)}`
+    + '\n===== ric1-rd (mi355x, mi350x)\nNot read: error: Internal error occurred: error sending request: Post "https://<address>/exec": dial tcp <address>: i/o timeout\n'
+    + '\n===== ric4-rd (mi350x)\nNot read: usage: compiler-bench compiler-bench: error: invalid choice: \'view\'\n'
+    + '\n===== ric5-rd (mi350x)\nNot read: no answer within a minute\n\n===== ric6-rd (mi350x)\n- The budget: 3.0\n')
+  expect(run.calls).toEqual([...RIC.slice(0, 2), old, stuck, odd].map(viewed).sort())
+  expect(runBench(['view'], { clusters: [down] })).toMatchObject({ status: 1, calls: [],
+    output: expect.stringMatching(/^Budget pool: no spend was read; by cluster: mem1 not read\. [^]*Not read: tunnel-down\n$/) })
 })
 
-it('the wake check fails, so it wakes no one, when the pod does not answer, and reads one line before turn 0 (#224)', { timeout: 30_000 }, () => {
-  const down = runWake(undefined)
-  expect([down.status === 0, down.output]).toEqual([false, 'Unable to connect to the server\n'])
-  expect(runWake(undefined, { marker: false })).toEqual({ status: 0, output: 'wake: no .compiler-bench.json: prepare started no session\n', log: '' })
-  expect(runWake(undefined, { recorded: false })).toEqual({ status: 0, output: 'wake: .compiler-bench.json names no cluster: no turn 0 was started\n', log: '' })
+it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster or the one named, its input, output and exit status passed on (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const answers = 'cat; for last; do :; done; echo "|$last"; echo "a warning" >&2; exit 3'
+  const called = (at: Cluster, rest: string) => [`/kube/clusters: kubectl exec -i --context ${at.context} -n ${at.namespace} nexus-compiler -- python3 -m nexus_compiler compiler-bench ${rest}`]
+  const root = '--root /data/sc-run/supercompiler/tune-1'
+  const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': answers }, input: 'def forward' })
+  expect(run).toEqual({ status: 3, output: 'def forward|two words\n', error: 'a warning\n', calls: called(RIC[0]!, `submit ${root} --on node-a/0 --forward - --description two words`) })
+  const named = runBench(['--cluster', 'ric1-rd', 'status'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric1-rd': answers } })
+  expect(named.calls).toEqual(called(RIC[1]!, `status ${root}`))
+  // `test` and `capacity` take no session root. `doc` and the help read no session: before turn 0 any connected cluster answers them.
+  for (const command of ['test', 'capacity']) expect(runBench([command, '--x'], { pods: { 'ric1-rd': 'exit 0' } }).calls).toEqual(called(CLUSTERS[1]!, `${command} --x`))
+  const connected = [cluster('mem1', ['mi350x'], 'tunnel-down'), ...RIC]
+  for (const [command, ...rest] of [['doc', 'final'], ['--help']] as const) {
+    expect(runBench([command, ...rest], { clusters: connected, recorded: null, pods: { 'ric2-rd': 'exit 0' } }).calls).toEqual(called(RIC[0]!, [command, root, ...rest].join(' ')))
+  }
+})
+
+it('compiler-bench says what it needs, and calls no pod, when no cluster is recorded, the name is unknown or the shell is no Ticket\'s (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const refused = (args: string[], options: Parameters<typeof runBench>[1] = {}) => { const { status, output, error, calls } = runBench(args, { clusters: RIC, ...options }); return [status, output, error, calls] }
+  expect(refused(['status'], { recorded: null })).toEqual([2, '', 'compiler-bench: no turn 0 was started, so name a cluster: compiler-bench --cluster NAME status, NAME one of ric2-rd, ric1-rd, ric3-rd\n', []])
+  expect(refused(['--cluster', 'ric9-rd', 'status'])).toEqual([2, '', 'compiler-bench: no cluster is named ric9-rd; there are ric2-rd, ric1-rd, ric3-rd\n', []])
+  const usage = 'compiler-bench: usage: compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]\n'
+  for (const args of [[], ['--cluster'], ['--cluster', 'ric1-rd']]) expect(refused(args)).toEqual([2, '', usage, []])
+  expect(refused(['view'], { ticket: false })).toEqual([2, '', 'compiler-bench: no .compiler-bench.json: this shell is of no Ticket with a session\n', []])
+})
+
+/** How the wake check asks a cluster: at the lowest priority, as it runs every two minutes on a machine whose engines are timed. */
+const asked = (cluster: Cluster, since?: string) => viewed(cluster).replace('exec', 'exec -i').replace('-- ', '-- nice -n 19 ').replace(' view ', ' changes ') + (since === undefined ? '' : ` --since ${since}`)
+/**
+ * The cursor `compiler-bench changes` prints first (sonle5/nexus-compiler#869), `minute` minutes past nine: the moment it read up to,
+ * the GPU-hours its cluster spent by then and, once turn 0 recorded it, the session's budget.
+ */
+const upTo = (minute: number, spent = 0, budget: number | null = 160) => `${Date.UTC(2026, 11, 22, 9, minute) / 1000}-${spent.toFixed(2)}${budget === null ? '' : `/${budget}`}`
+/** One look of the wake check, wake.sh, as the executor runs it with the `cursor` of the look before, empty at the first. */
+function look(cursor: string, pods: Record<string, string>, { clusters = RIC, marker = true, limit = 8 } = {}) {
+  const run = runBench([], { clusters, pods, since: cursor, marker, limit }), [first = '', ...changes] = run.output.trimEnd().split('\n')
+  return { ...run, cursor: first.replace('cursor: ', ''), changes }
+}
+const PAGE = 'The page as it is now: `compiler-bench view`'
+
+it('the wake check asks every connected cluster what changed since its own cursor, and tells each change with its cluster\'s name, and where the page is (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const quiet = Object.fromEntries(RIC.map(({ name }) => [name, prints(`${upTo(0)}\n`)]))
+  // The first look has nothing to compare with.
+  const first = look('', { ...quiet, 'ric1-rd': 'exit 1' })
+  expect(first).toMatchObject({ status: 0, error: '', output: `cursor: ${JSON.stringify({ 'ric2-rd': upTo(0), 'ric3-rd': upTo(0) })}\n` })
+  expect(first.calls).toEqual(RIC.map(each => asked(each)).sort())
+  const now = { 'ric2-rd': upTo(2, 48.4), 'ric1-rd': upTo(2, 0, null), 'ric3-rd': upTo(2, 0, null) }
+  const next = look(first.cursor, { 'ric2-rd': together('ric2-rd', `${now['ric2-rd']}\n- 09:01 Turn 31, setup B: banked, +3.1% over the baseline [turns.jsonl]\n- 09:02 GPUs taken at 08:52.\n`),
+    'ric1-rd': together('ric1-rd', `${now['ric1-rd']}\n`), 'ric3-rd': together('ric3-rd', `${now['ric3-rd']}\n- 09:00 GPUs freed at 08:50.\n`) })
+  expect(next).toMatchObject({ status: 0, error: '', output: `cursor: ${JSON.stringify(now)}\n- ric2-rd: 09:01 Turn 31, setup B: banked, +3.1% over the baseline [turns.jsonl]\n`
+    + `- ric2-rd: 09:02 GPUs taken at 08:52.\n- ric1-rd: connected since the last look\n- ric3-rd: 09:00 GPUs freed at 08:50.\n${PAGE}\n` })
+  expect(next.calls).toEqual([asked(RIC[0]!, upTo(0)), asked(RIC[1]!), asked(RIC[2]!, upTo(0))].sort())
+  // Nothing changed: the cursor alone, which wakes no one.
+  expect(look(next.cursor, quiet)).toMatchObject({ status: 0, output: first.output.replace('"ric3-rd"', `"ric1-rd":"${upTo(0)}","ric3-rd"`) })
+  // A Ticket without a session has nothing to tell.
+  expect(look('', {}, { marker: false })).toMatchObject({ status: 0, output: 'cursor:\n', calls: [] })
+})
+
+it('the wake check tells once of a cluster it could not read for ten minutes, keeps its cursor, and says when it reads it again (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  let cursor = ''
+  const at = (minute: number, pod: string, { state = 'connected', limit = 8 } = {}) => {
+    const run = look(cursor, { 'ric2-rd': prints(`${upTo(minute)}\n`), 'ric3-rd': pod }, { clusters: [RIC[0]!, { ...RIC[2]!, state }], limit })
+    cursor = run.cursor
+    return run.changes
+  }
+  const up = (minute: number, change = '') => prints(`${upTo(minute, 0, null)}\n${change}`), down = `printf '${upTo(0)}\\n- half an answer'; exit 1`
+  expect(at(0, up(0))).toEqual([])
+  expect(at(2, down)).toEqual([])
+  expect(JSON.parse(cursor)).toEqual({ 'ric2-rd': upTo(2), 'ric3-rd': upTo(0, 0, null) })
+  // A cluster that hangs keeps back no other's changes: this one would answer, but far too late.
+  expect(at(8, `trap "" ALRM TERM; sleep 12; ${up(8)}`, { limit: 3 })).toEqual([])
+  expect(at(10, down)).toEqual(['- ric3-rd: not read since 09:00; `compiler-bench view` says why', PAGE])
+  expect(at(12, '', { state: 'tunnel-down' })).toEqual([])
+  expect(at(14, up(14, '- 09:05 GPUs freed at 08:55.\n'))).toEqual(['- ric3-rd: read again', '- ric3-rd: 09:05 GPUs freed at 08:55.', PAGE])
+  // A short gap is no news.
+  expect([at(16, up(16)), at(18, down), at(20, up(20))]).toEqual([[], [], []])
+  // With no cluster read there is no cursor, which the executor tells once and people see in the wake's health.
+  const none = look(cursor, { 'ric2-rd': down }, { clusters: [RIC[0]!, { ...RIC[2]!, state: 'tunnel-down' }] })
+  expect(none).toMatchObject({ status: 1, output: '', calls: [asked(RIC[0]!, upTo(20))], error: 'wake: no connected cluster could be read; `compiler-bench view` says why\n' })
+})
+
+it('the wake check tells once when the spend of several clusters passes a mark of the budget, which none of their compilers can (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const clusters = RIC.slice(0, 2)
+  const spent = (before: number[], after: number[], budgets: (number | null)[] = [160, 160]) => {
+    const cursors = (hours: number[], minute: number) => clusters.map(({ name }, at) => [name, upTo(minute, hours[at], budgets[at])] as const)
+    const { changes } = look(JSON.stringify(Object.fromEntries(cursors(before, 0))),
+      Object.fromEntries(cursors(after, 2).map(([name, cursor]) => [name, prints(`${cursor}\n`)])), { clusters })
+    return changes.filter(line => line !== PAGE)
+  }
+  expect(spent([40.1, 39.8], [40.3, 39.9])).toEqual(['- all clusters: past 50% of the budget: 80.2 of 160 GPU-hours spent'])
+  expect(spent([40.3, 39.9], [40.5, 40])).toEqual([])
+  expect(spent([70, 48], [80, 66])).toEqual(['- all clusters: past 90% of the budget: 146 of 160 GPU-hours spent'])
+  expect(spent([70, 89], [70, 91])).toEqual(['- all clusters: past 100% of the budget: 161 of 160 GPU-hours spent'])
+  // One cluster's spend is its own compiler's to tell, and two budgets have no common mark.
+  expect(spent([79, 0], [81, 0], [160, null])).toEqual([])
+  expect(spent([40, 39.9], [60, 60.2], [160, 120])).toEqual([])
 })
 
 /**
@@ -1008,15 +1124,9 @@ it('the skill names no vendor profiling tool, env, counter or register, as the c
   expect(skill).not.toMatch(/rocprof|rocattach|amd-smi|nvidia-smi|\bnsys\b|\bncu\b|CUPTI|\bROCP_|\bROCPROF|\bGRBM_|\bSQ_[A-Z]|\bTCC_|MfmaUtil|VALUBusy|LdsUtil|FETCH_SIZE|WRITE_SIZE|MeanOccupancyPerCU|\b[vsa]gpr\b|s_waitcnt/i)
 })
 
-it('the skill states what wakes the lead and what does not, the spend left, the idle charge an hour and the final\'s reservation, as facts (#224, nexus-compiler#772)', () => {
+it('the skill states what reaches the lead by itself, the spend left, the idle charge an hour and the final\'s reservation, as facts (nexus-compiler#772, #869)', () => {
   const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
-  for (const fact of ['Once your own turn has ended with nothing of yours running, no subagent and no shell job, and the Ticket is open, the deployment '
-    + 'reports you waiting and wakes you again on its own (sonle5/dsh-superagent-prototype#224)', 'Every 2 minutes the profile\'s wake check (`wake.sh`) reads one line of `cb status`',
-  'The message gives the line it first read after it reported you waiting and the line it reads now, with their times',
-  '**60 minutes after it reported you waiting**, when nothing else woke you', 'It reports you waiting at your turn\'s end, or, when a shell job of yours '
-    + 'outlasts the turn, once that job ends or is killed 60 minutes after the turn', 'The line is what is compared: the spend, '
-    + 'the idle GPU-hours, the engines and other workloads\' claims are not in it, so their changes wake no one', 'A failed read wakes no one',
-  'While a subagent or a shell job of yours runs, the deployment wakes you on neither',
+  for (const fact of ['What changes on a connected cluster reaches you by itself, also while you, your subagents or your shell jobs work (sonle5/nexus-compiler#869)',
   '`idle_gpu_hours_per_hour`, the GPU-hours that charge takes an hour as of the read', '(sonle5/nexus-compiler#772; feature `idle_rate`)',
   'Each submit\'s feedback gives `spend`, as `cb status` does: the GPU-hours spent (`gpu_hours`), the `budget`, and the GPU-hours `left` of it',
   '(sonle5/nexus-compiler#772; feature `spend_left`)', '`cb status` gives that reservation while it is held, `reserved` or `open` from its start (`final`',
