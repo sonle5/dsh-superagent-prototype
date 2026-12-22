@@ -88,7 +88,7 @@ export const EvalConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
-  .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
+  .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked or replaced`)
 /**
  * Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command,
  * how many more times a failed `prepare` command runs on the launch backoff (`prepareRetries`), the `finish` command an ended
@@ -97,7 +97,8 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
  * many minutes a running
  * Assignment whose worker stopped may stay without a report before its ticket fails (`silenceMinutes`, 0 turns this off),
  * the `wake` command whose changed output wakes a waiting worker, and how many minutes after its turn ended such a worker is
- * woken when nothing else woke it (`wakeMinutes`, 0 turns this off), and blocked commands.
+ * woken when nothing else woke it (`wakeMinutes`, 0 turns this off), the deployment's own `commands` for its agents' shells,
+ * each an `sh` script under the name they call it by, and blocked commands.
  */
 export const ExecutorConfigSchema = z.object({
   model: RoleModelSchema.nullable().default(null),
@@ -113,6 +114,7 @@ export const ExecutorConfigSchema = z.object({
   silenceMinutes: z.number().int().min(LIMITS.silenceMinutes.min).max(LIMITS.silenceMinutes.max).default(60),
   wake: z.string().max(LIMITS.wakeCommand).default(''),
   wakeMinutes: z.number().int().min(LIMITS.wakeMinutes.min).max(LIMITS.wakeMinutes.max).default(0),
+  commands: z.record(CommandNameSchema, z.string().max(LIMITS.agentCommand).refine(script => script.trim() !== '', 'An empty script')).default({}),
   blockedCommands: z.array(CommandNameSchema).default([]),
 }).strict()
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()

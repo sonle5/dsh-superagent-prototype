@@ -85,7 +85,7 @@ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `wor
 
 ### Execution variables
 
-The prepare, finish, spend and wake commands and Executor instructions receive the same execution variables. The command reads environment variables; the Executor reads their values and descriptions in its prompt. None contains credentials.
+The prepare, finish, spend and wake commands, the shell commands of the Executor and its subagents, and Executor instructions receive the same execution variables. A command reads environment variables; the Executor reads their values and descriptions in its prompt. The main Session's prompt and shell commands have those that do not depend on a Ticket. None contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
@@ -99,6 +99,8 @@ The prepare, finish, spend and wake commands and Executor instructions receive t
 Worker git takes its author and committer from the environment, set to the agent account and its no-reply email; `git commit --author` names another author, an amend keeps the commit's author, and the committer stays the agent account. Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
+
+A deployment can give its agents commands of its own: `executor.commands` holds an `sh` script under each command's name, and an Executor, its subagents, and the prepare, finish, spend and wake commands run it by that name, with the arguments and standard input of the call and the execution variables. A command cannot take the name `gh`, `git` or `lark-cli`.
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 

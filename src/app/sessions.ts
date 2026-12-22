@@ -11,6 +11,7 @@ import { mandateInstructions, ticketOfSession, workerSessionId } from '../execut
 import { NO_PUSH, TICKET_TMPDIR, ticketTemp } from '../infra/environment.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { RoleModel } from '../policy.ts'
+import type { VariableSpec } from '../sources/kind.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects, ResultSettlement } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
@@ -46,8 +47,13 @@ export interface SessionsHost {
   readonly stateDir: string
   readonly lifetime: AbortSignal
   closing(): boolean
-  /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
-  environment(ticket: Ticket): Variable[]
+  /**
+   * Execution environment variables for `ticket`, rendered into its worker's system prompt and set in its agents' shells;
+   * without one, those of the deployment, which the main Session has.
+   */
+  environment(ticket?: Ticket): Variable[]
+  /** Every execution environment variable the Executor and the installed Sources declare. */
+  variables(): VariableSpec[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
   /** Records how a probe turn's route stood: a turn that worked ends the route's hold, one that failed holds it again. */
@@ -189,16 +195,24 @@ export class Sessions {
       this.updateModelHealth()
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
-    // Each shell command of a ticket's worker, and of the subagents under it, carries the ticket's temporary directory, which
-    // the file BASH_ENV names makes its TMPDIR.
+    // Each shell command of a ticket's worker, of the subagents under it and of the main Session has the execution variables
+    // its prompt lists, as DSH removes every other `DSH_*` variable from a shell's environment. A ticket's also carries the
+    // ticket's temporary directory, which the file BASH_ENV names makes its TMPDIR.
     ctx.inject(['shellEnv'], child => {
       const shellEnv = child.get('shellEnv') as ShellEnv
+      const variables: Record<string, { description: string }> = {
+        ...Object.fromEntries(this.host.variables().map(({ key, description }) => [key, { description: description.en }])),
+        [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } }
       child.effect(() => shellEnv.register({
-        name: 'dsh-superagent', variables: { [TICKET_TMPDIR]: { description: 'The ticket\'s temporary directory, which TMPDIR names' } },
+        name: 'dsh-superagent', variables,
         resolve: ({ agent }): Record<string, string> => {
           const ticketId = agent && (ticketOfSession(agent.id) ?? this.parentTicketId(agent))
-          const name = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)?.execution?.name
-          return name ? { [TICKET_TMPDIR]: ticketTemp(this.host.stateDir, name) } : {}
+          const ticket = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
+          if (!ticket && agent?.id !== this.host.masterId) return {}
+          // DSH refuses the command for a variable that was not declared here, as one of a Source installed later.
+          const values = Object.fromEntries(this.host.environment(ticket).filter(({ key }) => variables[key]).map(({ key, value }) => [key, value]))
+          const name = ticket?.execution?.name
+          return name ? { ...values, [TICKET_TMPDIR]: ticketTemp(this.host.stateDir, name) } : values
         },
       }))
     })

@@ -255,7 +255,7 @@ describe('settings migration', () => {
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: { provider: 'p', model: 'm' } },
       executor: { model: null, maxWorkers: 5, directory: '', prepare: '', prepareRetries: 20, finish: '', tokenBudget: '', spend: '',
-        silenceMinutes: 60, wake: '', wakeMinutes: 0, blockedCommands: [] },
+        silenceMinutes: 60, wake: '', wakeMinutes: 0, commands: {}, blockedCommands: [] },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })
@@ -263,6 +263,13 @@ describe('settings migration', () => {
     const migrated = SettingsSchema.parse(migrateSettings({ allowedChats: [CHAT], members: [], admission: { mode: 'off', chats: [OBSERVED] } }))
     expect(migrated.sources.feishu!.config).toEqual({ chats: [{ chatId: CHAT, listen: 'mentions' }], directMessages: true })
   })
+})
+
+it('takes a deployment\'s own commands by names that leave the commands workers need alone, each with a script', () => {
+  const commands = (name: string, script: string) => SettingsSchema.shape.executor.safeParse({ commands: { [name]: script } })
+  expect(commands('page', 'echo page').data?.commands).toEqual({ page: 'echo page' })
+  for (const name of ['gh', 'git', 'lark-cli', '../page', '..', '']) expect(commands(name, 'echo page').success, name).toBe(false)
+  expect(commands('page', ' ').success).toBe(false)
 })
 
 it('renames the variables a stored prepare command reads from earlier project names to the current one', () => {

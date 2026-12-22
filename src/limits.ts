@@ -8,6 +8,7 @@ export const LIMITS = {
   finishCommand: 4000,
   spendCommand: 4000,
   wakeCommand: 4000,
+  agentCommand: 6000,
   tokenBudget: 200,
   prepareRetries: { min: 0, max: 100 },
   silenceMinutes: { min: 0, max: 1440 },

