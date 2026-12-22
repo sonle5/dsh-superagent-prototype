@@ -6,7 +6,7 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 
 | File | Settings block |
 | --- | --- |
-| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh`, `spend` from `spend.sh` and `wake` from `wake.sh`, below) |
+| [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh`, `spend` from `spend.sh`, `wake` from `wake.sh` and `commands["compiler-bench"]` from `compiler-bench.sh`, below) |
 | [source-github.json](source-github.json) | `source:github` |
 | [policy.json](policy.json) | `policy` |
 | [prompts.json](prompts.json) | prompts: the default team sections with the compiler text appended, and the `compiler-bench` skill |
@@ -14,6 +14,7 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 | [finish.sh](finish.sh) | the Ticket finish command, at most 4,000 characters |
 | [spend.sh](spend.sh) | the Ticket spend command, at most 4,000 characters |
 | [wake.sh](wake.sh) | the Ticket wake check, at most 4,000 characters |
+| [compiler-bench.sh](compiler-bench.sh) | the agents' own `compiler-bench` command, at most 6,000 characters |
 | [skill-compiler-bench.md](skill-compiler-bench.md) | the source of `skills["compiler-bench"]` in `prompts.json` |
 
 The default rules are replaced by the single `agentic-compiler` rule. Every inferred admission cell is `ignore`, so only an explicit assignment, mention or request from an allow-listed person (`sonle5`) starts work. `assignments` is on, which needs `notifications`. A fine-grained PAT cannot read notifications, so the agent CLI needs a classic token or an OAuth login.
@@ -27,6 +28,12 @@ The issue template is `.github/ISSUE_TEMPLATE/agentic-compiler.yml` on the fork.
 prepare writes `.compiler-bench.json` with the session `root`, `/data/sc-run/supercompiler/<ticket name>`, the `issue` (its repository, number and the sha256 of its body as read) and `budget_tokens`. The agent writes its inputs there as `inputs` (schema `nexus-compiler/session-inputs/v2`, which the skill describes). The skill's start command writes them to `<root>/inputs.json` in the pod of the cluster the agent starts turn 0 on, and starts `compiler-bench zero --root <root> --inputs <root>/inputs.json --budget-gpu-hours B --commit <engine commit>` there, with `--first` on the session's first turn 0 and `--lock L` when the agent reuses a lock, detached, its output in `<root>/zero.log` and its pid in `<root>/pid`; it starts none where `zero.log` exists. A retried prepare keeps the fork head it took first, in the fork clone's `refs/dsh-superagent/<ticket>-start`.
 
 prepare reads no cluster index and runs no `kubectl`. The agent reads the index, starts turn 0 on a cluster, and records that cluster's `cluster`, `context` and `namespace` in `.compiler-bench.json`. The index is `DSH_SUPERAGENT_CLUSTERS` (default `$HOME/.kube/clusters.json`), a JSON list of `{name, context, namespace, chips, state, expiresAt}` with `state` one of `connected`, `tunnel-down`, `auth-failed` or `minter-expired`. The kubeconfig is `DSH_SUPERAGENT_KUBECONFIG` (default `$HOME/.kube/clusters`), one merged file with a context per cluster. Every kubectl call, the skill's, `spend.sh`'s and `finish.sh`'s, passes the entry's `--context` and `-n`, so every turn and `final` stay on the recorded cluster unless the agent starts another at the same root (sonle5/nexus-compiler#691). Before a `final` on another cluster, the agent sets those three fields to that cluster's, and `spend.sh` and `finish.sh` then act there. While `.compiler-bench.json` names no cluster, no turn 0 was started: `spend.sh` refuses and `finish.sh` does nothing.
+
+## The agents' command
+
+`compiler-bench.sh` is the command `compiler-bench` in the shells of the lead and of every subagent (sonle5/nexus-compiler#869): `compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]`. It runs that command of compiler-bench in a cluster's nexus-compiler pod with the session root as `--root`, and passes on its standard input, output and exit status. The cluster is the one `--cluster` names in the index, otherwise the one `.compiler-bench.json` records. `compiler-bench doc` needs neither, since the reference reads no session. A command lives as long as the shell that runs it, so `zero` and `final` are still started with the skill's blocks.
+
+`compiler-bench view` without `--cluster` reads the live page of every connected cluster at once, each for at most a minute. On top it prints the budget pool: each cluster's spend, as its page's budget line gives it, summed against the session's GPU-hour budget, since a cluster's compiler counts only its own. A cluster it cannot read is named with why, and the pool's line then gives the least that was spent and the most that is left. The page needs a compiler with the feature `live_page`.
 
 ## The end of a session
 
@@ -42,12 +49,13 @@ A comment that names the path counts as the record posted, whoever wrote it. A f
 
 ## Waking the agent
 
-When the lead's turn ends with no subagent or shell job running and the Ticket open, it is reported waiting, and the executor wakes it again on its own (sonle5/dsh-superagent-prototype#224):
+`wake.sh` is the executor's wake check (`executor.wake`, sonle5/nexus-compiler#869). From the Ticket's launch to its handoff the executor runs it every 2 minutes, also while the lead, its subagents and its shell jobs work. What it prints reaches a working lead at its next step, and opens a turn for an idle one ([003 Execution](../../docs/003-execution.md)).
 
-- **On a change:** `wake.sh`, the executor's wake check, runs `compiler-bench status`, which books nothing, in the recorded cluster's pod every 2 minutes and prints one line of it: each block's `status`, and the turns it `judged` once it ended; whether turn 0 is recorded and which of its steps failed; the state of turn 0's rest and of its points; whether the session's booking is held; the final's reservation held now (`final`, sonle5/nexus-compiler#772), with its status, which turns `open` at its start, and its window; and the final's pause for the lead's keep or redo of each run (`final_pause`, sonle5/nexus-compiler#787), with its status, when it opened and when it ends, so a paused final wakes the lead at the next read. When the line differs from its first after the report, the lead is woken with both lines and their times. The spend, the idle GPU-hours and other workloads' claims are not in the line, so they wake no one. A failed read, such as a pod that does not answer, wakes no one either. Before the marker names a cluster, the line is the same each time.
-- **On the timer:** 60 minutes after the report (`wakeMinutes`), when nothing else woke it, with what the check read.
+- **What changed:** it runs `compiler-bench changes`, which books nothing, on every connected cluster at once, each for at most a minute, and gives each line it prints with the cluster's name in front. What counts as a change is the compiler's to say. A last line names `compiler-bench view`, the page as it is now.
+- **What none of the compilers can tell:** a mark of the budget (50, 75, 90 or 100%) that several clusters passed together, since each counts only its own spend; a cluster connected since the last look; and a cluster that has not answered for 10 minutes, once, and once more when it does.
+- **The cursor** holds each cluster's own. A cluster that was not read keeps its last, so its changes come once it answers. When none answers, the check fails: the executor tells the lead once after 10 minutes, and the `wake` health entry shows it to people.
 
-A wake is kept in the deployment's effect queue, so a restart of the service keeps it. It waits while a subagent works, whose end wakes the lead, and goes once a person's message or another Input wakes the lead first.
+No timer wakes the lead (`wakeMinutes` stays 0), as the compiler also tells idle GPUs with what they are charged, the budget's marks and a booking's coming end. The check needs a compiler with the feature `changes`.
 
 ## Applying it on `dsh-superagent-cloud`
 
@@ -76,6 +84,8 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench build --help
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench resolve --help
    KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench test --help
+   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench view --help
+   KUBECONFIG=~/.kube/nexus-compiler-agent kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench changes --help
    ```
 
 4. Apply the settings through the Management API of the new deployment, as in [006 Deployment](../../docs/006-deployment.md). Run this on the Droplet as the deployment's user, with `port` and `state` set to the deployment's values:
@@ -85,8 +95,8 @@ Before these steps, the outside pieces must be in place. Each is set up outside 
    api=http://127.0.0.1:$port/orchestrator/api
    h=(-H 'x-orchestrator-request: 1' -H "x-dsh-superagent-native: $(tr -d '\n' < $state/native-proxy-token)" -H 'content-type: application/json')
    put() { rev=$(curl -s "${h[@]}" $api/settings | jq "$2"); jq -c --argjson rev "$rev" '{value: ., revision: $rev}' "$3" | curl -s -X PUT "${h[@]}" "$api/settings/$1" -d @-; }
-   jq --rawfile prepare prepare.sh --rawfile finish finish.sh --rawfile spend spend.sh --rawfile wake wake.sh \
-     '.prepare = $prepare | .finish = $finish | .spend = $spend | .wake = $wake' executor.json > /tmp/executor.json
+   jq --rawfile prepare prepare.sh --rawfile finish finish.sh --rawfile spend spend.sh --rawfile wake wake.sh --rawfile bench compiler-bench.sh \
+     '.prepare = $prepare | .finish = $finish | .spend = $spend | .wake = $wake | .commands["compiler-bench"] = $bench' executor.json > /tmp/executor.json
    put executor '.blocks.executor.revision' /tmp/executor.json
    put policy '.blocks.policy.revision' policy.json
    jq --arg cli "<agent CLI>" '.config.cli = $cli' source-github.json > /tmp/source.json

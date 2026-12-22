@@ -41,8 +41,11 @@ export const KV = {
   limits: { holds: record<Hold[]>('limit-holds') },
   /** Ticket meter keys: what each metered Ticket asked the gateway for, until its key ended (`TicketMeters`). */
   meters: { ticket: family<MeterEntry, [ticket: string]>('ticket-meter:') },
-  /** Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents. */
-  executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:') },
+  /**
+   * Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents;
+   * and the cursor of each open ticket's wake command, up to which its worker was told what changed.
+   */
+  executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:'), wakeCursor: family<string, [ticket: string]>('wake-cursor:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

@@ -1,19 +1,43 @@
 set -eu
-# The Ticket's wake check (executor.wake, sonle5/dsh-superagent-prototype#224): one line of what `compiler-bench status`, which
-# books nothing, reads of the work the agent waits on. The executor wakes a worker reported waiting when the line reads
-# otherwise than at its first read after that report; a failed read wakes nothing.
-M=$DSH_SUPERAGENT_DIR/.compiler-bench.json
-[ -f "$M" ] || { echo "wake: no .compiler-bench.json: prepare started no session"; exit 0; }
-eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"")"' "$M")"
-[ -n "$CTX" ] && [ -n "$NS" ] || { echo "wake: .compiler-bench.json names no cluster: no turn 0 was started"; exit 0; }
-export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
-S=$(kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench status --root "$ROOT")
-# Each block's status and, once it ended, the turns it judged; turn 0, its failed step, its rest and its points; whether the
-# session's booking is held; the final's reservation held now, with its status and window; and the final's pause for your keep
-# or redo of each run, with its status, when it opened and when it ends (sonle5/nexus-compiler#787), so a paused final wakes you
-# at the next read. Nothing that moves by itself, such as the spend, the idle GPU-hours or other workloads' claims, is in the line.
-L=$(printf %s "$S" | jq -ec '{blocks: [.blocks[] | {id, status} + (if .outcome then {judged: .outcome.judged} else {} end)],
-  turn0, turn0_failed: [.turn0_steps.steps[]? | select(.state == "failed") | .step], rest: .rest.status, points: .points.status,
-  booking: (.booking != null), final: (.final | if . then {id, status, start, end} else null end),
-  final_pause: (.final_pause | if . then {status, opened, until} else null end)}')
-echo "compiler-bench status: $L"
+# The Ticket's wake check (executor.wake, sonle5/nexus-compiler#869): what changed on every connected cluster since the last look,
+# by `compiler-bench changes`, which books nothing, and what none of their compilers can tell: the budget pool over all of them,
+# and a cluster that stopped answering. The cursor holds each cluster's own, "<the moment it read up to>-<GPU-hours spent>/<budget>".
+[ -f "$DSH_SUPERAGENT_DIR/.compiler-bench.json" ] || { echo cursor:; exit 0; }  # prepare started no session
+SINCE=${DSH_SUPERAGENT_WAKE_SINCE:-} T=$(mktemp -d "${TMPDIR:-/tmp}/wake.XXXXXX") n=0
+trap 'rm -rf "$T"' EXIT
+[ -n "$SINCE" ] || SINCE='{}'
+# Each cluster is given up after a minute, so one that hangs keeps back no other's changes; compiler-bench.sh says why by perl.
+LIMIT='$t = shift; $p = fork // die; exec @ARGV unless $p; $SIG{ALRM} = sub { kill KILL => $p }; alarm $t; waitpid $p, 0; exit($? != 0)'
+jq -r '.[] | [.name, .state] | @tsv' "${DSH_SUPERAGENT_CLUSTERS:-$HOME/.kube/clusters.json}" >"$T/index"
+while read -r name state; do
+  n=$((n + 1)); : >"$T/$n"
+  [ "$state" = connected ] || continue
+  at=$(printf %s "$SINCE" | jq -r --arg name "$name" '.[$name] // empty')
+  { perl -e "$LIMIT" 60 compiler-bench --cluster "$name" changes ${at:+--since "$at"} </dev/null >"$T/$n" 2>/dev/null || : >"$T/$n"; } &
+done <"$T/index"
+wait
+n=0
+while read -r name _; do
+  n=$((n + 1)); jq -Rsc --arg name "$name" 'split("\n") | {name: $name, cursor: .[0], changes: .[1:-1]}' "$T/$n"
+done <"$T/index" | jq -rs --argjson since "$SINCE" '
+  def at: split("-")[0] | tonumber;
+  def silent: at + 600;
+  def hours: [.[] | split("-")[1] | split("/")[0] | tonumber];
+  (map(select(.cursor) | {(.name): .cursor}) | add) as $read
+  | if $read then . else "wake: no connected cluster could be read; `compiler-bench view` says why\n" | halt_error(1) end
+  # A cluster that was not read keeps its last cursor, so its changes come once it answers, and is told once after ten minutes.
+  | (map({(.name): (.cursor // $since[.name])} | select(.[])) | add) as $new
+  | ([$since[] | at] | max) as $before | ([$read[] | at] | max) as $now
+  | [(.[] | $since[.name] as $last | "- \(.name): " + (
+        if .cursor | not then select($last and ($last | silent > $before and silent <= $now))
+          | "not read since \($last | at | strftime("%H:%M")); `compiler-bench view` says why"
+        else (if $before and ($last | not) then "connected since the last look"
+              elif $last and ($last | silent) <= $before then "read again" else empty end),
+          (.changes[] | ltrimstr("- ")) end)),
+     # The marks of the budget that several clusters passed together; one alone tells its own.
+     (([$new[] | split("/")[1] | select(.) | tonumber] | unique) as $budget | ($new | hours) as $spent
+        | select(($budget | length) == 1 and ($spent | map(select(. > 0)) | length) > 1)
+        | ($since | hours | add // 0) as $was | ($spent | add) as $is
+        | [50, 75, 90, 100] | map(select($was < . * $budget[0] / 100 and $is >= . * $budget[0] / 100)) | select(length > 0)
+        | "- all clusters: past \(last)% of the budget: \($is * 10 | round / 10) of \($budget[0]) GPU-hours spent")]
+  | "cursor: \($new | tojson)", .[], (select(length > 0) | "The page as it is now: `compiler-bench view`")'

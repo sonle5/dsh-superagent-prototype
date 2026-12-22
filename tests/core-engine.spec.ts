@@ -535,13 +535,16 @@ describe('context threads and notes', () => {
     const ticketId = accepted(h).ticketId!
     expect(h.engine.note(ticketId, 'The other ticket renamed the API').inputs.at(-1)).toMatchObject({ kind: 'note',
       text: 'The other ticket renamed the API' })
-    // A worker that reported blocked waits for a person: a note does not wake it.
+    // A worker that reported blocked waits for a person: neither a note nor what its wake found wakes it.
     h.settle()
     h.engine.report(ticketId, { state: 'blocked', summary: 'needs a decision' })
-    const note = h.engine.note(ticketId, 'Ticket B changed the schema').inputs.at(-1)!
-    h.settle()
-    expect(h.delivered.map(([, id]) => id)).not.toContain(note.id)
-    expect(h.repo.tickets.get(ticketId)!.inputs).toContainEqual(note)
+    for (const kind of ['note', 'wake'] as const) {
+      const note = h.engine.note(ticketId, 'Ticket B changed the schema', kind).inputs.at(-1)!
+      h.settle()
+      expect(note.kind).toBe(kind)
+      expect(h.delivered.map(([, id]) => id)).not.toContain(note.id)
+      expect(h.repo.tickets.get(ticketId)!.inputs).toContainEqual(note)
+    }
     h.engine.stopTicket(ticketId, 'done')
     expect(() => h.engine.note(ticketId, 'Too late')).toThrow(new UserError('ticketEnded'))
   })
