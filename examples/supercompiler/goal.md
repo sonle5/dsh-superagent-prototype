@@ -6,8 +6,8 @@ The compiler measures and judges. How a test is timed and judged, the baseline a
 
 ### How it is judged
 
-- **The final.** It runs the best banked change several times and compares it with the baseline on the same GPUs, with InferenceX's own client, traffic replay and scoring. Two axes count: throughput per GPU, and per-user interactivity (P90 time between tokens). It is a gain only if one axis is better beyond the runs' spread and neither is worse beyond it. Prefill and decode are reported apart.
-- **Banking.** Only banked changes can reach the final. A quick test compares a change with the unchanged model on the same engine; only a test at full depth banks it. A change whose outputs leave the unchanged model's own band of variation is not banked.
+- **The final.** It runs one banked change, by default the best, several times and compares it with the baseline on the same GPUs, with InferenceX's own client, traffic replay and scoring. Two axes count: throughput per GPU, and per-user interactivity (P90 time between tokens). It is a gain only if one axis is better beyond the runs' spread and neither is worse beyond it. Prefill and decode are reported apart.
+- **Banking.** Only banked changes can reach the final. A quick test compares a change with the unchanged model on the same engine. A change is banked once it passed a test at full depth, its image and launch passed their quality check, and the outputs of its forward pass stayed within the unchanged model's own band of variation.
 
 ### Limits
 
@@ -20,7 +20,7 @@ The compiler measures and judges. How a test is timed and judged, the baseline a
 
 ### What you have
 
-- **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, where the time goes, and what runs and what waits. When something on it changes, the ticket's worker is woken with a line for each change, so nobody needs to poll it.
+- **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, where the time goes, and what runs and what waits. When something on it changes, the ticket's worker is sent a line for each change since the last time, which also wakes it when it is idle, so it need not poll. A subagent is sent none: it reads the page, or hears from the worker.
 - **The reference**, `compiler-bench doc <topic>`: facts and costs by topic.
 - **Each other.** Several agents can work at the same time, each on its own candidates. Engines, quick tests and slow tests run side by side.
 - **The engine's source** in this ticket's checkout, and the session's inputs on its issue.
