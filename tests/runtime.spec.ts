@@ -368,6 +368,25 @@ it('records worker reports, binds the task PR, ends the ticket on ready without 
   expect(notice ?? runtime.store.replyStatus(key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged'))).toBeTruthy()
 })
 
+/** Runs what is due `ms` from now, such as the next try of an effect that had to wait. */
+const later = async (ms: number) => {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + ms })
+  try { await runtime.idle() } finally { vi.useRealTimers() }
+}
+
+it('makes a pass by itself every 2 seconds', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    const next = await restart()
+    await next.ready; await next.idle()
+    const pass = vi.spyOn(next.engine, 'evaluateDue')
+    await vi.advanceTimersByTimeAsync(1999)
+    expect(pass).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(pass).toHaveBeenCalledOnce()
+  } finally { vi.useRealTimers() }
+})
+
 it('publishes one concise fallback result when the orchestrator ends without replying, even across restart', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   const main = agents.get(runtime.masterId)!
@@ -379,18 +398,21 @@ it('publishes one concise fallback result when the orchestrator ends without rep
   const resultId = resultReplyId(ticket.id, report)
   main.status = 'idle'
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent: main, status: 'idle' } as never)
-  await vi.waitFor(() => expect(runtime.effects.pending('result-fallback')).toBe(false), { timeout: 5000 })
+  await later(2000)
+  expect(runtime.effects.pending('result-fallback')).toBe(false)
   expect(runtime.store.replyStatus(resultId)).toBe('sent')
   const replies = () => vi.mocked(Commands.prototype.lark).mock.calls
     .map(([args]) => args).filter(args => args[1] === '+messages-reply')
   expect(replies()).toHaveLength(1)
   expect(replies()[0]).toEqual(expect.arrayContaining(['--markdown', expect.stringMatching(/^Ready\. Implemented the guard/)]))
 
+  const reply = vi.spyOn(runtime.engine, 'reply')
   runtime.effects.enqueue('result-fallback', 'repeat', {
     ticketId: ticket.id, reportAt: report.at, state: report.state as 'ready', summary: report.summary,
   })
   await runtime.idle()
   expect(replies()).toHaveLength(1)
+  expect(reply).not.toHaveBeenCalled()
 
   await restart()
   vi.mocked(Commands.prototype.lark).mockClear()
@@ -417,7 +439,8 @@ it('waits while the orchestrator is running and lets its normal result reply sup
   main.inbox.nextStep.length = 0
   main.status = 'idle'
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent: main, status: 'idle' } as never)
-  await vi.waitFor(() => expect(runtime.effects.pending('result-fallback')).toBe(false), { timeout: 5000 })
+  await later(2000)
+  expect(runtime.effects.pending('result-fallback')).toBe(false)
   const replies = vi.mocked(Commands.prototype.lark).mock.calls
     .map(([args]) => args).filter(args => args[1] === '+messages-reply')
   expect(replies).toHaveLength(1)
@@ -458,13 +481,12 @@ it('discards a fallback result that Replies refuses because its ticket ended wit
   // The relay of the ready report queued the fallback.
   await runtime.idle()
   expect(runtime.effects.pending('result-fallback')).toBe(true)
-  // The orchestrator ends each turn, including the one the closed PR's notice starts, without replying.
-  await vi.waitFor(() => {
-    main.inbox.nextStep.length = 0
-    main.status = 'idle'
-    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent: main, status: 'idle' } as never)
-    expect(runtime.effects.pending('result-fallback')).toBe(false)
-  }, { timeout: 5000 })
+  // The orchestrator ends its turn, with the closed PR's notice in it, without replying.
+  main.inbox.nextStep.length = 0
+  main.status = 'idle'
+  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent: main, status: 'idle' } as never)
+  await later(2000)
+  expect(runtime.effects.pending('result-fallback')).toBe(false)
   expect(runtime.store.replyStatus(resultReplyId(ticket.id, report))).toBeUndefined()
 })
 
