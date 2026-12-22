@@ -2,6 +2,8 @@
 
 This is the Superagent deployment profile for nexus-compiler's agentic compiler runs. A person opens an "agentic compiler" issue on the fork `sonle5/sglang` and assigns it to the agent account. The issue is the session's initial context (sonle5/nexus-compiler#758). The Ticket's prepare command records it, the sha256 of its body, and reads no part of it but the Token budget, which the Ticket meter needs before the agent's first call (below). It creates the Ticket worktree on the fork, from the Ticket's pushed `agent/<ticket name>` branch, otherwise from the fork's default-branch head, and writes `.compiler-bench.json`. It picks no cluster and starts no turn 0. The worker follows the `compiler-bench` skill: it distills the session's inputs from the issue and its comments, starts turn 0, `compiler-bench zero`, in the nexus-compiler pod of the cluster the issue names, or of the connected cluster it chooses, submits one triple per turn (setup image digest, launch command, candidate) and ends with `compiler-bench final`.
 
+The worker and every subagent of it have the goal, how it is judged and the limits in their prompt, also after a compaction ([goal.md](goal.md), sonle5/nexus-compiler#869).
+
 The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-compiler -- python3 -m nexus_compiler compiler-bench zero|build|submit|final`, with the kubeconfig `$HOME/.kube/nexus-compiler-agent`. That kubeconfig grants `pods/exec` on `nexus-compiler` and nothing else. No profile file merges anything: the delivery section names no merge CLI, the policy rule forbids merges and auto-merge, and only a person merges on the fork's `main`.
 
 | File | Settings block |
@@ -9,7 +11,8 @@ The agent reaches the GPUs only through `kubectl exec -i -n supercompiler nexus-
 | [executor.json](executor.json) | `executor` (set `prepare` from `prepare.sh`, `finish` from `finish.sh`, `wake` from `wake.sh` and `commands["compiler-bench"]` from `compiler-bench.sh`, below) |
 | [source-github.json](source-github.json) | `source:github` |
 | [policy.json](policy.json) | `policy` |
-| [prompts.json](prompts.json) | prompts: the default team sections with the compiler text appended, and the `compiler-bench` skill |
+| [prompts.json](prompts.json) | prompts: the goal, the default team sections with the compiler text appended, and the `compiler-bench` skill |
+| [goal.md](goal.md) | the source of `goal` in `prompts.json`; it names the accounts `policy.json` allows |
 | [prepare.sh](prepare.sh) | the Ticket prepare command, at most 6,000 characters |
 | [finish.sh](finish.sh) | the Ticket finish command, at most 4,000 characters |
 | [wake.sh](wake.sh) | the Ticket wake check, at most 4,000 characters |
