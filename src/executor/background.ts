@@ -188,6 +188,19 @@ export async function resumeSubagents(ctx: Context, agent: Agent, stopped: Stopp
   return failed
 }
 
+/**
+ * Send one subagent of the worker a message from the worker, as `resumeSubagents` does, resuming one that is not loaded with
+ * its history (DSH's cold resume). False when no subagents or worker agent is at hand, or DSH refuses it.
+ */
+export async function tellSubagent(ctx: Context, agent: Agent | undefined, targetId: string, text: string, signal: AbortSignal): Promise<boolean> {
+  const subagents = subagentsOf(ctx)
+  if (!subagents || !agent || targetId === agent.id) return false
+  try {
+    await subagents.sendMessage(agent, targetId as SessionId, [{ type: 'text', text }], { signal })
+    return true
+  } catch { return false }
+}
+
 /** Whether a subagent of the worker, at any depth, works now; false for a profile without subagents. */
 export async function subagentsWork(ctx: Context, agent: Agent): Promise<boolean> {
   const subagents = subagentsOf(ctx)

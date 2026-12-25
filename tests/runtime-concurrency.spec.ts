@@ -1034,6 +1034,92 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await at('2026-12-17T16:00:00Z')
     expect([wakes(one.sessionId), armed(), cursors()]).toEqual([[], false, []])
   })
+  it('gives a writer its own result after its turn ended, resuming it with its history, and sends no copy to the lead', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer)
+    expect([h.subagents.live(writer), h.agents.has(writer)]).toEqual([false, false])
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, footer)
+    await at('2026-12-17T15:34:00Z')
+    const told = found('2026-12-17T15:34:00Z', line, footer)
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: told }])
+    expect(wakes(one.sessionId)).toEqual([])
+    expect([h.subagents.live(writer), h.agents.has(writer)]).toEqual([true, true])
+    const resumed = h.agents.get(writer) as unknown as { status: string; session: { snapshotEvents: () => unknown[] } }
+    expect(resumed.status).toBe('running')
+    expect(resumed.session.snapshotEvents()).toEqual([
+      expect.objectContaining({ type: 'assistant/message' }),
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: told }] } },
+    ])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
+  })
+  it('gives two writers with crossed results each its own, with neither result sent to the other or the lead', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const first = h.subagents.spawn(one.sessionId, 'first'), second = h.subagents.spawn(one.sessionId, 'second')
+    h.subagents.remember(first, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 1.' }] } } })
+    h.subagents.remember(second, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 2.' }] } } })
+    h.subagents.settle(first); h.subagents.settle(second)
+    const line2 = `- work: turn 2: banked +0.50% [turns.jsonl] [sender=${second}]`
+    const line1 = `- work: turn 1: banked +1.50% [turns.jsonl] [sender=${first}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line2, line1, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect(h.subagents.messages).toEqual([
+      { sender: one.sessionId, target: second, text: found('2026-12-17T15:34:00Z', line2, footer) },
+      { sender: one.sessionId, target: first, text: found('2026-12-17T15:34:00Z', line1, footer) },
+    ])
+    expect(wakes(one.sessionId)).toEqual([])
+    const saidTo = (id: string) => h.subagents.history(id).filter(event => event.type === 'user/message')
+      .map(event => (event.data as { content: { text: string }[] }).content.map(block => block.text).join(''))
+    expect(saidTo(first)).toEqual([found('2026-12-17T15:34:00Z', line1, footer)])
+    expect(saidTo(second)).toEqual([found('2026-12-17T15:34:00Z', line2, footer)])
+  })
+  it('gives a writer its result after a host restart between its submit and the result, resuming it with its history', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 4.' }] } } })
+    h.subagents.settle(writer)
+    // The host restarts in this process, while the writer is cold and its result has not arrived.
+    h.runtime.executor.resume()
+    await h.runtime.pump(); await h.runtime.idle()
+    expect(h.agents.has(writer)).toBe(false)
+    const line = `- work: turn 4: banked +0.75% [turns.jsonl] [sender=${writer}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, footer)
+    await at('2026-12-17T15:36:00Z')
+    const told = found('2026-12-17T15:36:00Z', line, footer)
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: told }])
+    expect(wakes(one.sessionId)).toEqual([])
+    expect(h.subagents.live(writer)).toBe(true)
+    const resumed = h.agents.get(writer) as unknown as { status: string; session: { snapshotEvents: () => unknown[] } }
+    expect(resumed.status).toBe('running')
+    expect(resumed.session.snapshotEvents()).toEqual([
+      expect.objectContaining({ type: 'assistant/message' }),
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: told }] } },
+    ])
+  })
+  it('sends the lead lines without a sender and results whose writer is gone, while another writer still gets its own', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const present = h.subagents.spawn(one.sessionId, 'present'), gone = h.subagents.spawn(one.sessionId, 'gone')
+    h.subagents.settle(present); h.subagents.settle(gone)
+    h.subagents.forget(gone)
+    const presentLine = `- work: turn 8: banked +0.75% [turns.jsonl] [sender=${present}]`
+    const plainLine = '- work: turn 7: the page changed'
+    const goneLine = `- work: turn 7: failed [turns.jsonl] [sender=${gone}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(presentLine, plainLine, goneLine, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: present, text: found('2026-12-17T15:34:00Z', presentLine, footer) }])
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:34:00Z', plainLine, goneLine, footer)]])
+    expect(h.subagents.live(gone)).toBe(false)
+  })
 })
 describe('what a worker read', () => {
   const later = () => new Promise(resolve => setTimeout(resolve, 5))

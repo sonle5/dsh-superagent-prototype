@@ -1,8 +1,9 @@
 set -eu
 # compiler-bench for the Ticket's agent and its subagents (executor.commands, sonle5/nexus-compiler#869): one command of
 # compiler-bench in a connected cluster's nexus-compiler pod, at the Ticket's session root, with this call's standard input,
-# output and exit status. Without --cluster it runs on the cluster .compiler-bench.json records, and `view` prints the page of
-# every connected cluster, with the budget pool summed over them on top.
+# output and exit status. A submit gives the pod the calling agent's DSH_SESSION_ID and returns once its detached run starts.
+# Without --cluster it runs on the cluster .compiler-bench.json records, and `view` prints the page of every connected cluster,
+# with the budget pool summed over them on top.
 fail() { echo "compiler-bench: $*" >&2; exit 2; }
 M=${DSH_SUPERAGENT_DIR:-}/.compiler-bench.json I=${DSH_SUPERAGENT_CLUSTERS:-$HOME/.kube/clusters.json} NAME=
 [ -f "$M" ] || fail "no .compiler-bench.json: this shell is of no Ticket with a session"
@@ -73,4 +74,6 @@ elif [ -z "$CTX" ]; then
   [ -n "$CTX" ] || fail "no turn 0 was started, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
 fi
 case $COMMAND in test|capacity) ;; *) set -- --root "$ROOT" "$@";; esac  # those two take no session root
+SUBMIT='S=$1; shift; if [ -n "$S" ]; then NEXUS_COMPILER_SENDER=$S; export NEXUS_COMPILER_SENDER; fi; NEXUS_COMPILER_NO_FOLLOW=1; export NEXUS_COMPILER_NO_FOLLOW; exec "$@"'
+if [ "$COMMAND" = submit ]; then exec kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- sh -c "$SUBMIT" sh "${DSH_SESSION_ID:-}" python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"; fi
 exec kubectl exec -i --context "$CTX" -n "$NS" nexus-compiler -- python3 -m nexus_compiler compiler-bench "$COMMAND" "$@"

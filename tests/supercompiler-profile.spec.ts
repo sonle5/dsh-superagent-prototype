@@ -15,6 +15,8 @@ const prepare = readFileSync(join(dir, 'prepare.sh'), 'utf8')
 const finish = readFileSync(join(dir, 'finish.sh'), 'utf8')
 const bench = readFileSync(join(dir, 'compiler-bench.sh'), 'utf8')
 const wake = readFileSync(join(dir, 'wake.sh'), 'utf8')
+/** The script compiler-bench.sh runs in the pod for submit, as it assigns it. */
+const SUBMIT_IN_POD = execFileSync('sh', ['-c', `${/^SUBMIT=.*$/m.exec(bench)?.[0] ?? 'SUBMIT='}\nprintf %s "$SUBMIT"`], { encoding: 'utf8' })
 
 it('parses every supercompiler settings block and fits the prepare, finish and wake commands and the agents\' own in the executor', () => {
   const executor = ExecutorConfigSchema.parse({ ...json('executor.json') as object, prepare, finish, wake,
@@ -446,6 +448,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(JSON.stringify(json('policy.json'))).toContain('compiler-bench zero, build, submit and final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('nexus_compiler compiler-bench test --help')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('How many subagents run at once is set by DSH\'s `maxActiveSubagents` (default 8), per subagent tree; the lead consumes no slot.')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {
@@ -578,7 +581,7 @@ writeFileSync(join(POD_BIN, 'kubectl'), '#!/bin/sh\necho "$KUBECONFIG: kubectl $
  * runs wake.sh instead, the wake check, as the executor does with that cursor and, of a metered Ticket, its `spend` so far.
  */
 function runBench(args: string[], { pods = {} as Record<string, string>, clusters = CLUSTERS, recorded = CLUSTERS[1]! as Cluster | null, ticket = true, input = '', limit = 8,
-  since = undefined as string | undefined, spend = undefined as string | undefined, marker = true } = {}) {
+  since = undefined as string | undefined, spend = undefined as string | undefined, marker = true, sessionId = 'session-1' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'supercompiler-bench-'))
   const directory = join(root, 'work', 'tune-1'), temp = join(root, 'tmp'), log = join(root, 'log'), index = join(root, 'clusters.json')
   mkdirSync(directory, { recursive: true }); mkdirSync(temp)
@@ -591,7 +594,7 @@ function runBench(args: string[], { pods = {} as Record<string, string>, cluster
   const run = spawnSync('sh', ['-c', (since === undefined ? bench : wake).replace('"$LIMIT" 60 ', `"$LIMIT" ${limit} `), 'compiler-bench', ...args], { cwd: root, encoding: 'utf8', input,
     env: { PATH: `${POD_BIN}:/usr/bin:/bin:/sbin`, HOME: root, TMPDIR: temp, LOG: log, PODS: join(root, 'pods'), DSH_SUPERAGENT_KUBECONFIG: '/kube/clusters',
       DSH_SUPERAGENT_CLUSTERS: index, ...ticket ? { DSH_SUPERAGENT_DIR: directory } : {}, ...since === undefined ? {} : { DSH_SUPERAGENT_WAKE_SINCE: since },
-      ...spend === undefined ? {} : { DSH_SUPERAGENT_TOKEN_SPEND: spend } } })
+      ...spend === undefined ? {} : { DSH_SUPERAGENT_TOKEN_SPEND: spend }, DSH_SESSION_ID: sessionId } })
   expect(readdirSync(temp)).toEqual([])
   return { status: run.status, output: run.stdout, error: run.stderr, calls: existsSync(log) ? readFileSync(log, 'utf8').trimEnd().split('\n').sort() : [] }
 }
@@ -669,9 +672,11 @@ it('compiler-bench view names each cluster it cannot read, with why and no addre
 it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster or the one named, its input, output and exit status passed on (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
   const answers = 'cat; for last; do :; done; echo "|$last"; echo "a warning" >&2; exit 3'
   const called = (at: Cluster, rest: string) => [`/kube/clusters: kubectl exec -i --context ${at.context} -n ${at.namespace} nexus-compiler -- python3 -m nexus_compiler compiler-bench ${rest}`]
+  const submitted = (at: Cluster, sender: string, rest: string) => [`/kube/clusters: kubectl exec -i --context ${at.context} -n ${at.namespace} nexus-compiler -- `
+    + `sh -c ${SUBMIT_IN_POD} sh ${sender} python3 -m nexus_compiler compiler-bench ${rest}`]
   const root = '--root /data/sc-run/supercompiler/tune-1'
   const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': answers }, input: 'def forward' })
-  expect(run).toEqual({ status: 3, output: 'def forward|two words\n', error: 'a warning\n', calls: called(RIC[0]!, `submit ${root} --on node-a/0 --forward - --description two words`) })
+  expect(run).toEqual({ status: 3, output: 'def forward|two words\n', error: 'a warning\n', calls: submitted(RIC[0]!, 'session-1', `submit ${root} --on node-a/0 --forward - --description two words`) })
   const named = runBench(['--cluster', 'ric1-rd', 'status'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric1-rd': answers } })
   expect(named.calls).toEqual(called(RIC[1]!, `status ${root}`))
   // `test` and `capacity` take no session root. `doc` and the help read no session: before turn 0 any connected cluster answers them.
@@ -680,6 +685,38 @@ it('compiler-bench runs a command at the Ticket\'s root on the recorded cluster 
   for (const [command, ...rest] of [['doc', 'final'], ['--help']] as const) {
     expect(runBench([command, ...rest], { clusters: connected, recorded: null, pods: { 'ric2-rd': 'exit 0' } }).calls).toEqual(called(RIC[0]!, [command, root, ...rest].join(' ')))
   }
+})
+
+it('compiler-bench submit gives the pod the calling agent id and returns when its run starts (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-submit-')), bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'python3'), `#!/bin/sh\nprintf '%s|%s|%s\\n' "\${NEXUS_COMPILER_SENDER-<unset>}" "\${NEXUS_COMPILER_NO_FOLLOW-}" "$*" >> "${root}/asked"\ncat\n`, { mode: 0o755 })
+  const pod = `while [ "$1" != -- ]; do shift; done; shift; PATH="${bin}:$PATH" exec "$@"`
+  const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': pod }, input: 'def forward', sessionId: 'session-7f' })
+  expect(run).toMatchObject({ status: 0, error: '', output: 'def forward' })
+  const anonymous = runBench(['submit'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': pod }, sessionId: '' })
+  expect(anonymous).toMatchObject({ status: 0, error: '', output: '' })
+  expect(readFileSync(join(root, 'asked'), 'utf8')).toBe('session-7f|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1 --on node-a/0 --forward - --description two words\n'
+    + '<unset>|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1\n')
+})
+
+it('the skill\'s cb passes the calling agent id and no-follow on submit, and leaves other commands as they were (sonle5/nexus-compiler#874)', { timeout: 30_000 }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'supercompiler-cb-')), bin = join(root, 'bin'), ticket = join(root, 'ticket')
+  const asked = join(root, 'asked'), calls = join(root, 'calls')
+  mkdirSync(bin); mkdirSync(ticket)
+  writeFileSync(join(ticket, '.compiler-bench.json'), JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', context: 'ric1-rd', namespace: 'sc' }))
+  writeFileSync(join(bin, 'kubectl'), `#!/bin/sh\necho "kubectl $*" >> "${calls}"\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 })
+  writeFileSync(join(bin, 'python3'), `#!/bin/sh\nprintf '%s|%s|%s\\n' "\${NEXUS_COMPILER_SENDER-<unset>}" "\${NEXUS_COMPILER_NO_FOLLOW-<unset>}" "$*" >> "${asked}"\n`, { mode: 0o755 })
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8'), at = skill.indexOf('```sh\n') + 6
+  const run = (script: string, env: Record<string, string> = {}) => spawnSync('sh', ['-c', `${skill.slice(at, skill.indexOf('```', at))}\n${script}`], { encoding: 'utf8',
+    env: { PATH: `${bin}:/usr/bin:/bin:/sbin`, HOME: root, DSH_SUPERAGENT_DIR: ticket, ...env } })
+  expect(run('cb submit --root "$ROOT" --on node-a/0 --forward -', { DSH_SESSION_ID: 'session-7f' })).toMatchObject({ status: 0, stderr: '' })
+  expect(run('cb submit --root "$ROOT"')).toMatchObject({ status: 0, stderr: '' })
+  expect(run('cb status --root "$ROOT"')).toMatchObject({ status: 0, stderr: '' })
+  expect(readFileSync(asked, 'utf8')).toBe('session-7f|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1 --on node-a/0 --forward -\n'
+    + '<unset>|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1\n'
+    + '<unset>|<unset>|-m nexus_compiler compiler-bench status --root /data/sc-run/supercompiler/tune-1\n')
+  expect(readFileSync(calls, 'utf8')).toContain('--context ric1-rd -n sc nexus-compiler -- sh -c ')
 })
 
 it('compiler-bench says what it needs, and calls no pod, when no cluster is recorded, the name is unknown or the shell is no Ticket\'s (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
@@ -1217,6 +1254,18 @@ it('the skill states that a submit runs detached, survives its client and is rea
   // #260's sentence held only while a submit's output fit the pipe (#836).
   expect(skill).not.toContain('A submit runs in the compiler\'s pod and does not end with its client')
   expect(skill).not.toMatch(/runs detached in the compiler's pod[^\n]*\b(resubmit|submit it again|should|must)\b/)  // facts, never a rule
+})
+
+it('the skill states a submit names its sender and wakes it, gated on the compiler\'s feature (sonle5/nexus-compiler#874)', () => {
+  const skill = readFileSync(join(dir, 'skill-compiler-bench.md'), 'utf8')
+  for (const fact of [
+    'With feature `submit_sender` (sonle5/nexus-compiler#874), `cb submit` returns once its detached run starts, so a subagent can write the next file or end its turn while its candidate is measured; the result wakes that subagent (below)',
+    'With feature `submit_sender` (sonle5/nexus-compiler#874), `cb submit` passes the compiler the calling agent\'s DSH session id and returns as soon as its detached run starts, printing the attempt; the agent can write the next file or end its turn while it runs, and the wake line names `[sender=<id>]` at its end so the deployment sends the result to that agent (below)',
+    'With feature `submit_sender` (sonle5/nexus-compiler#874), a line from a submit ends with `[sender=<id>]`, and the deployment sends that line to the agent it names instead of you, resuming it with its history if its turn ended; a line without a sender, or whose sender cannot be reached, goes to you',
+  ]) expect(skill).toContain(fact)
+  expect(skill).toContain('NEXUS_COMPILER_SENDER=$S')
+  expect(skill).toContain('"${DSH_SESSION_ID:-}"')
+  expect(skill).toContain('NEXUS_COMPILER_NO_FOLLOW=1')
 })
 
 it('the skill states that a block inside the session\'s booking runs beside one on other GPUs, each block under its own key, as facts (nexus-compiler#805, #819)', () => {

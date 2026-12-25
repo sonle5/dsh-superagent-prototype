@@ -20,8 +20,8 @@ import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningWork, stopBackground, stopSubagents, subagentsWork, until,
-  untilQuiet } from './background.ts'
+import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningWork, stopBackground, stopSubagents, subagentsWork,
+  tellSubagent, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 import type { LivePages } from '../app/live-page.ts'
@@ -59,6 +59,16 @@ const WAKE_SPEND_MS = 20_000
 const WAKE_CURSOR = 'cursor:'
 /** Character limit for the changes one look of the wake command tells a worker. */
 const WAKE_CHARS = 8000
+/** The page footer the wake command prints after the changes it lists. */
+const WAKE_PAGE = 'The page as it is now: `compiler-bench view`'
+/** The marker the compiler ends a change line with, naming the agent that sent it. */
+const WAKE_SENDER = / \[sender=([A-Za-z0-9_.:@-]+)\]$/
+/** One wake check's message: its lines and page footer, bounded by `WAKE_CHARS`. */
+function wakeText(at: string, lines: string[], footer?: string): string {
+  const changes = [...lines, ...(footer ? [footer] : [])].join('\n')
+  return `The deployment's wake check (executor.wake) found, at ${at}:\n`
+    + (changes.length <= WAKE_CHARS ? changes : `${changes.slice(0, WAKE_CHARS)}…`)
+}
 /** How long the wake command fails without a break before its worker, which then hears of no change, is told so. */
 const WAKE_FAILED_MS = 10 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
@@ -1434,8 +1444,7 @@ export class DshExecutor implements Executor {
     if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
     let text: string | undefined
     if (read && 'changes' in read && read.changes) {
-      text = `The deployment's wake check (executor.wake) found, at ${at}:\n`
-        + (read.changes.length <= WAKE_CHARS ? read.changes : `${read.changes.slice(0, WAKE_CHARS)}…`)
+      text = await this.tellChanges(ticketId, read.changes, at)
     } else if (fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
       fails.told = true
       text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
@@ -1449,6 +1458,29 @@ export class DshExecutor implements Executor {
     })
     // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
     if (fails) throw new Error(failure)
+  }
+  /**
+   * Sends each agent named on a change line its own lines through DSH's subagents, resuming one left cold with its history,
+   * and returns the message the worker still needs: the lines without a sender and those whose sender it could not reach, as
+   * the wake check gave them.
+   */
+  private async tellChanges(ticketId: string, changes: string, at: string): Promise<string | undefined> {
+    const lines = changes.split('\n')
+    const footer = lines.length > 1 && lines.at(-1) === WAKE_PAGE ? lines.pop() : undefined
+    const groups = new Map<string, string[]>()
+    for (const line of lines) {
+      const sender = WAKE_SENDER.exec(line)?.[1]
+      if (sender) groups.set(sender, [...groups.get(sender) ?? [], line])
+    }
+    const worker = this.host.context.agents.get(workerSessionId(ticketId) as SessionId), unreached = new Set<string>()
+    for (const [sender, said] of groups) {
+      if (!await tellSubagent(this.host.context, worker, sender, wakeText(at, said, footer), this.host.lifetime)) unreached.add(sender)
+    }
+    const lead = lines.filter(line => {
+      const sender = WAKE_SENDER.exec(line)?.[1]
+      return !sender || unreached.has(sender)
+    })
+    return lead.length ? wakeText(at, lead, footer) : undefined
   }
   /** When a ticket's worker was reported waiting, while that report stands and neither its turn, a subagent nor a shell job of it runs. */
   private async waitingSince(ticket: Ticket): Promise<string | undefined> {
