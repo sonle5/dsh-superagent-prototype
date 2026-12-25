@@ -1442,6 +1442,84 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await at(minute(4)); await at(minute(7)); await at(minute(10))
     expect([failed, h.subagents.messages.length]).toEqual([true, 1])
   })
+  it('keeps a writer it already told across a host restart until the cursor is stored', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer), FOOTER)
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    await at(minute(4))
+    h.runtime.executor.resume(); await h.runtime.pump(); await h.runtime.idle()
+    for (const n of [8, 12, 16]) await at(minute(n))
+    expect([failed, h.subagents.messages.length]).toEqual([true, 1])
+  })
+  it('tells a writer a new identical result after the cursor is stored', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer))
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    await at(minute(4))
+    check.log.push(result(writer))
+    await at(minute(7)); await at(minute(10))
+    const afterRetry = h.subagents.messages.length
+    check.log.push(result(writer))
+    await at(minute(13)); await at(minute(16))
+    expect([failed, afterRetry, h.subagents.messages.length]).toEqual([true, 2, 3])
+  })
+  it('frees a stopped ticket\'s slot and its deferred sender line for a retry', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const gate = deferred()
+    h.subagents.service.sendMessage.mockImplementationOnce(async () => { await gate.promise; return 'message-1' })
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick()
+    await vi.waitFor(() => expect(h.subagents.service.sendMessage).toHaveBeenCalled())
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    expect([slots.used(), slots.launches()]).toEqual([1, 0])
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    try {
+      h.runtime.engine.deliveryFailed(one.ticket.id, latestAssignment(ticket())!.id, 'Session busy')
+      h.runtime.engine.retryTicket(one.ticket.id)
+      await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    } finally { gate.resolve(); await h.runtime.idle() }
+  })
+  it('frees a delivery\'s slot when its message was already taken and starts no turn', async () => {
+    wakeOn('', 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const recorded = h.runtime.engine.inputsDelivered.bind(h.runtime.engine)
+    let failed = false
+    vi.spyOn(h.runtime.engine, 'inputsDelivered').mockImplementation((...args) => {
+      if (args[0] === one.ticket.id && !failed) { failed = true; throw new Error('disk full') }
+      return recorded(...args)
+    })
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await pause(60)
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+    idle(one.sessionId); await pause(30)
+    for (const n of [3, 5, 9]) { await at(minute(n)); await pause(10) }
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    expect([failed, h.agents.get(one.sessionId)!.status, slots.used()]).toEqual([true, 'idle', 1])
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle(); await pause(30)
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三'))
+    await at(minute(12))
+    await vi.waitFor(() => expect(h.agents.get(three.sessionId)?.status).toBe('running'))
+  })
   it('keeps the look\'s slot while a delivery that came during the look waits to start its worker', async () => {
     wakeOn(WAKE, 0, { maxWorkers: 1 })
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1777,8 +1855,8 @@ it('ends a worker\'s turn only when the stop that ended its Assignment commits',
 
 describe('the Executor\'s parts', () => {
   it('holds one worker slot per ticket that runs or starts, and lets launches take the slots no worker or wake holds', () => {
-    const running = ['t1']
-    const slots = new WorkerSlots(() => running, () => 3, () => [])
+    const slots = new WorkerSlots(() => 3)
+    slots.holdTurn('t1')
     slots.reserve('t2', 'launch')
     const look = slots.reserve('t3', 'wake')
     const shared = slots.reserve('t3', 'wake')
@@ -1794,8 +1872,8 @@ describe('the Executor\'s parts', () => {
     expect(slots.used()).toBe(3)
   })
   it('wakes a worker for a person\'s message in the one slot beyond the limit, and ahead of launches once a slot frees up', () => {
-    const running = ['t1', 't2', 't3']
-    const slots = new WorkerSlots(() => running, () => 3, () => [])
+    const slots = new WorkerSlots(() => 3)
+    for (const ticketId of ['t1', 't2', 't3']) slots.holdTurn(ticketId)
     expect(() => slots.reserve('t4', 'launch')).toThrow(Later)
     expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
     slots.reserve('t5', 'person')
@@ -1808,13 +1886,13 @@ describe('the Executor\'s parts', () => {
     expect(slots.launches()).toBeLessThanOrEqual(0)
     // No second person's wake fits beyond the limit; once a worker ends, it does, while a launch still waits.
     expect(() => slots.reserve('t6', 'person')).toThrow(Later)
-    running.splice(0, 1)
+    slots.releaseTurn('t1')
     expect(() => slots.reserve('t7', 'launch')).toThrow(Later)
     slots.reserve('t6', 'person')
     expect(slots.used()).toBe(4)
   })
   it('releases only the lease its operation owns, so a stale release cannot free another operation\'s reservation', () => {
-    const slots = new WorkerSlots(() => [], () => 1, () => [])
+    const slots = new WorkerSlots(() => 1)
     const first = slots.reserve('t1', 'wake')
     const second = slots.reserve('t1', 'wake')
     expect(slots.used()).toBe(1)
@@ -1830,13 +1908,23 @@ describe('the Executor\'s parts', () => {
     expect(slots.used()).toBe(0)
   })
   it('keeps a person\'s extra slot from standing in for a normal wake or launch reservation', () => {
-    const slots = new WorkerSlots(() => ['t1'], () => 1, () => [])
+    const slots = new WorkerSlots(() => 1)
+    slots.holdTurn('t1')
     const extra = slots.reserve('t2', 'person')
     expect(slots.extraOnly('t2')).toBe(true)
     expect(() => slots.reserve('t2', 'wake')).toThrow(Later)
     expect(() => slots.reserve('t2', 'launch')).toThrow(Later)
     slots.release(extra)
     expect(slots.used()).toBe(1)
+  })
+  it('moves an extra hold to a normal slot as soon as one is free', () => {
+    const slots = new WorkerSlots(() => 1)
+    slots.holdTurn('t1')
+    slots.reserve('t2', 'person')
+    expect(slots.extraOnly('t2')).toBe(true)
+    slots.releaseTurn('t1')
+    expect(slots.slotOf('t2')).toBe('normal')
+    expect(() => slots.reserve('t2', 'wake')).not.toThrow(Later)
   })
   it('words an assignment, and the limits an inferred mandate sets, from the ticket alone', () => {
     const settings = SettingsSchema.parse({ policy: { rules: [{ id: 'copy', name: 'Copy fixes', enabled: true,
