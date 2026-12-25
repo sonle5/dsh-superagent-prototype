@@ -455,7 +455,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('How many subagents run at once is set by DSH\'s `maxActiveSubagents` (default 8), per subagent tree; the lead consumes no slot.')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('a line ending with ` [sender=<id>]` goes instead to that subagent, resuming it with its history')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses the resume and the line goes to the lead')
-  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('The check looks also while an Input waits for the lead, after a handoff to a person, or while the lead\'s turn waits for its model provider')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('At handoff it does not look: the cursor stays, and the first look once the person\'s message arrives sends everything since, writers\' lines included')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('The check looks also while an Input waits for the lead, or while the lead\'s turn waits for its model provider')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {

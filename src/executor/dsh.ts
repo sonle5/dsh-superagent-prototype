@@ -63,11 +63,29 @@ const WAKE_CHARS = 8000
 const WAKE_PAGE = 'The page as it is now: `compiler-bench view`'
 /** The marker the compiler ends a change line with, naming the agent that sent it. */
 const WAKE_SENDER = / \[sender=([A-Za-z0-9_.:@-]+)\]$/
-/** One wake check's message: its lines and page footer, bounded by `WAKE_CHARS`. */
-function wakeText(at: string, lines: string[], footer?: string): string {
-  const changes = [...lines, ...(footer ? [footer] : [])].join('\n')
+/** The newest lines one look tells the worker within `WAKE_CHARS`, the footer, and how many older lines it left out. */
+type WakeFit = { lines: string[]; older: number; footer?: string }
+/** Says how many older change lines a wake left out, as the compiler's `changes` command does. */
+const wakeLeftOut = (older: number): string => `- ${older} older changes are left out; the page has the state now`
+/**
+ * Keeps the newest lines and the page footer that fit with any count line within `WAKE_CHARS`, counting the `older` lines
+ * already left out. The footer stays even when no line fits.
+ */
+function wakeFit(lines: string[], footer?: string, older = 0): WakeFit {
+  const joined = (shown: string[], left: number): string =>
+    [...(left ? [wakeLeftOut(left)] : []), ...shown, ...(footer ? [footer] : [])].join('\n')
+  let kept: string[] = []
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const shown = [lines[index]!, ...kept]
+    if (joined(shown, older + lines.length - shown.length).length > WAKE_CHARS) break
+    kept = shown
+  }
+  return { lines: kept, older: older + lines.length - kept.length, ...(footer ? { footer } : {}) }
+}
+/** One wake check's message: what it found, any older lines left out, the newest lines, and the footer. */
+function wakeText(at: string, fit: WakeFit): string {
   return `The deployment's wake check (executor.wake) found, at ${at}:\n`
-    + (changes.length <= WAKE_CHARS ? changes : `${changes.slice(0, WAKE_CHARS)}…`)
+    + [...(fit.older ? [wakeLeftOut(fit.older)] : []), ...fit.lines, ...(fit.footer ? [fit.footer] : [])].join('\n')
 }
 /** How long the wake command fails without a break before its worker, which then hears of no change, is told so. */
 const WAKE_FAILED_MS = 10 * 60_000
@@ -1418,10 +1436,12 @@ export class DshExecutor implements Executor {
    * subagents and shell jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting
    * report with nothing of the worker's running, the Input says that instead.
    *
-   * It looks while an Input is on its way, the worker handed off to a person, or its turn waits for the model provider or a
-   * transient backoff: a sender line still goes to its writer then, and only the worker's own lines wait in `wakeHeld` while
-   * it cannot hear an Input, in one message. After a `ready` report or a question an Input can reach it, so those lines go
-   * to it at that look. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
+   * It does not look while the worker handed off to a person: the cursor stays as it was, and the first look after the person's
+   * message routes everything since, writers' lines included. It looks while an Input is on its way, or the worker's turn waits
+   * for the model provider or a transient backoff: a sender line goes to its writer then, and only the worker's own lines wait
+   * in `wakeHeld` while it cannot hear an Input, in one message. Held lines keep the newest that fit with the footer in
+   * `WAKE_CHARS` and say how many older ones were left out. A command that fails is told to the worker once it failed for
+   * `WAKE_FAILED_MS`.
    */
   private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
     const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
@@ -1433,8 +1453,8 @@ export class DshExecutor implements Executor {
     }
     const hearing = (): { ticket: Ticket; blocked: boolean } => {
       const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
-      if (!ticket || !assignment || this.host.closing()) throw new Later('The worker hears of no change now')
-      const blocked = !!ticket.undelivered.length || waitsForPerson(ticket) || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
+      if (!ticket || !assignment || this.host.closing() || handedOff(ticket)) throw new Later('The worker hears of no change now')
+      const blocked = !!ticket.undelivered.length || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
       return { ticket, blocked }
     }
     const first = hearing()
@@ -1456,11 +1476,12 @@ export class DshExecutor implements Executor {
         footer = told.footer ?? footer
       }
     }
+    const fit = wakeFit(held, footer, pending?.older ?? 0)
+    const hasHeld = fit.lines.length > 0 || fit.older > 0
+    const deliver = !blocked && hasHeld
     let text: string | undefined
-    let keep = held
-    if (!blocked && held.length) {
-      text = wakeText(at, held, footer)
-      keep = []
+    if (deliver) {
+      text = wakeText(at, fit)
     } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
       fails.told = true
       text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
@@ -1469,7 +1490,8 @@ export class DshExecutor implements Executor {
     }
     this.host.store.atomic(() => {
       if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
-      if (keep.length) this.host.store.set(heldKey, { lines: keep, ...(footer ? { footer } : {}) })
+      if (!deliver && hasHeld) this.host.store.set(heldKey, { lines: fit.lines, ...(fit.older ? { older: fit.older } : {}),
+        ...(fit.footer ? { footer: fit.footer } : {}) })
       else this.host.store.delete(heldKey)
       if (text) this.host.engine.note(ticketId, text, 'wake')
       if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
@@ -1492,7 +1514,7 @@ export class DshExecutor implements Executor {
     }
     const worker = this.host.context.agents.get(workerSessionId(ticketId) as SessionId), unreached = new Set<string>()
     for (const [sender, said] of groups) {
-      if (!await tellSubagent(this.host.context, worker, sender, wakeText(at, said, footer), this.host.lifetime)) unreached.add(sender)
+      if (!await tellSubagent(this.host.context, worker, sender, wakeText(at, wakeFit(said, footer)), this.host.lifetime)) unreached.add(sender)
     }
     const lead = lines.filter(line => {
       const sender = WAKE_SENDER.exec(line)?.[1]

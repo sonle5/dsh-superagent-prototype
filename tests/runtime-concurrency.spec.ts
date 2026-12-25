@@ -890,41 +890,61 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect(wakes(one.sessionId)).toHaveLength(3)
     expect(new Set(check.since)).toEqual(new Set(['', '0', '1', '3', '4']))
   })
-  it('looks while its worker waits for a person and holds its own lines until the person\'s message', async () => {
+  it('does not look while its worker has handed off to a person, and sends what changed after the person\'s message', async () => {
     wakeOn(WAKE, 0)
     const one = await h.acceptedTicket(feishu('10', '@bot 修一'))
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
     idle(one.sessionId); await h.runtime.idle()
-    const looks = check.since.length, start = Date.now()
+    const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`), start = Date.now()
     check.log.push('first')
     await at(new Date(start + 3 * 60_000).toISOString())
     check.log.push('second')
     await at(new Date(start + 6 * 60_000).toISOString())
-    expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([2, []])
-    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({ lines: ['first', 'second'] })
+    expect([check.since.length - looks, wakes(one.sessionId), h.runtime.store.get(`wake-cursor:${one.ticket.id}`),
+      h.runtime.store.get(`wake-held:${one.ticket.id}`)]).toEqual([0, [], cursor, undefined])
     h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_10' })); await h.runtime.idle()
     const time = new Date(start + 9 * 60_000).toISOString()
     await at(time)
+    expect(check.since.length - looks).toBe(1)
     expect(wakes(one.sessionId)).toEqual([['steer', found(time, 'first', 'second')]])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
     expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
     h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
   })
-  it('tells its worker what changed after a handoff whose question or ready report lets an Input reach it', async () => {
+  it('does not look after a question or a ready report, and after the person\'s message routes everything, writers\' lines included', async () => {
     wakeOn(WAKE, 0)
     const cases = [
       { args: { state: 'progress' as const, summary: 'Which one?', human_action: 'A or B?' }, followed: false },
       { args: { state: 'ready' as const, summary: 'PR ready' }, followed: true },
     ]
     for (const [index, item] of cases.entries()) {
-      const one = await h.acceptedTicket(feishu(String(30 + index), '@bot 修一'))
+      check.log.length = 0
+      const id = String(30 + index), one = await h.acceptedTicket(feishu(id, '@bot 修一'))
       if (item.followed) h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+      const writer = h.subagents.spawn(one.sessionId, 'writer')
+      h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
       await h.runTool(one.sessionId, 'orchestrator_report', item.args); await h.runtime.idle()
       idle(one.sessionId); await h.runtime.idle()
-      check.log.push(`own ${index}`)
-      const time = new Date(Date.now() + 3 * 60_000).toISOString()
+      await vi.waitFor(() => expect(h.subagents.live(writer)).toBe(false))
+      const writerLine = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+      const leadLine = `- work: turn 7: page changed ${index}`
+      const footer = 'The page as it is now: `compiler-bench view`'
+      const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`), start = Date.now()
+      check.log.push(writerLine, leadLine, footer)
+      await at(new Date(start + 3 * 60_000).toISOString())
+      expect({ looks: check.since.length - looks, wakes: wakes(one.sessionId),
+        writerMessages: h.subagents.messages.filter(each => each.target === writer).length, writerLive: h.subagents.live(writer),
+        cursor: h.runtime.store.get(`wake-cursor:${one.ticket.id}`), held: h.runtime.store.get(`wake-held:${one.ticket.id}`) })
+        .toEqual({ looks: 0, wakes: [], writerMessages: 0, writerLive: false, cursor, held: undefined })
+      h.runtime.receive(feishu(String(40 + index), '用 A', { mentions: [], root_id: `om_${id}` })); await h.runtime.idle()
+      const time = new Date(start + 6 * 60_000).toISOString()
       await at(time)
-      expect(wakes(one.sessionId)).toEqual([['queue', found(time, `own ${index}`)]])
-      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
+      expect(check.since.length - looks).toBe(1)
+      expect(h.subagents.messages.filter(each => each.target === writer))
+        .toEqual([{ sender: one.sessionId, target: writer, text: found(time, writerLine, footer) }])
+      expect(h.subagents.live(writer)).toBe(true)
+      expect(wakes(one.sessionId)).toEqual([['steer', found(time, leadLine, footer)]])
+      expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('3')
       h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
     }
   })
@@ -1027,7 +1047,7 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     gate.resolve()
     await h.runtime.idle()
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', 'slow')]])
-    // Its worker asks a person while the check runs: its line goes to the worker at that look, and the cursor moves past it.
+    // Its worker asks a person while the check runs: nothing is routed, and the cursor stays for the first look after the person's message.
     const later = deferred()
     check.gate = later.promise; check.log.push('late')
     vi.setSystemTime(Date.parse('2026-12-17T15:40:00Z'))
@@ -1036,6 +1056,10 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Which one?', human_action: 'A or B?' })
     later.resolve()
     await h.runtime.idle()
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`), h.runtime.store.get(`wake-held:${one.ticket.id}`)])
+      .toEqual([1, '1', undefined])
+    h.runtime.receive(feishu('20', 'A', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await at('2026-12-17T15:43:00Z')
     expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([2, '2'])
     expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['slow'], ['late']])
     expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
@@ -1141,7 +1165,7 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:34:00Z', plainLine, goneLine, footer)]])
     expect(h.subagents.live(gone)).toBe(false)
   })
-  it('sends a writer its result while the worker waits for a person, and holds the worker\'s own lines until it can hear', async () => {
+  it('sends a writer its result only after a person\'s message when its worker has handed off to that person', async () => {
     wakeOn(WAKE, 0)
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
@@ -1152,13 +1176,17 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
     const leadLine = '- work: turn 7: page changed'
     const footer = 'The page as it is now: `compiler-bench view`'
+    const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`)
     check.log.push(line, leadLine, footer)
     await at('2026-12-17T15:34:00Z')
-    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:34:00Z', line, footer) }])
-    expect(wakes(one.sessionId)).toEqual([])
+    expect({ looks: check.since.length - looks, wakes: wakes(one.sessionId), writerMessages: h.subagents.messages.length,
+      cursor: h.runtime.store.get(`wake-cursor:${one.ticket.id}`), held: h.runtime.store.get(`wake-held:${one.ticket.id}`) })
+      .toEqual({ looks: 0, wakes: [], writerMessages: 0, cursor, held: undefined })
     h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
     await at('2026-12-17T15:37:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:37:00Z', line, footer) }])
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('3')
   })
   it('sends a writer its result while an input for the worker waits, and holds the worker\'s own lines until it can hear', async () => {
     wakeOn(WAKE, 0, { maxWorkers: 1 })
@@ -1214,6 +1242,51 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
       await h.runtime.idle()
       await at('2026-12-17T15:37:00Z')
       expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+    } finally { executor.after = original }
+  })
+  it('keeps the newest held lines and the page footer, says how many older ones were left out, and keeps wakeHeld bounded', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const timers: (() => void)[] = []
+    const executor = h.runtime.executor as unknown as { after: (ms: number, then: () => void) => void }
+    const original = executor.after
+    executor.after = function (this: unknown, ms: number, then: () => void) {
+      if (ms === 15_000) timers.push(then)
+      else original.call(this, ms, then)
+    }
+    try {
+      const refusal = () => Object.assign(new Error('All credentials for model claude-opus-5-5 are cooling down'),
+        { name: 'LlmError', code: 'model_cooldown', status: 429, provider: 'claude-sonle161290' })
+      const refusedAt = Date.parse('2026-12-17T15:33:00Z')
+      h.ctx.emit('session/event', h.session(one.sessionId) as never, { type: 'llm/retry', time: refusedAt, seq: 1,
+        data: { turn: 1, step: 1, retry: 1, provider: 'claude-sonle161290', failure: refusal() } } as never)
+      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: refusal() } as never)
+      await h.runtime.idle()
+      const footer = 'The page as it is now: `compiler-bench view`'
+      const line = (look: number, n: number) => `- work: look ${look} line ${n}: ${'x'.repeat(130)}`
+      const start = Date.parse('2026-12-17T15:34:00Z')
+      for (let look = 0; look < 40; look++) {
+        check.log.push(line(look, 0), line(look, 1), footer)
+        await at(new Date(start + look * 2 * 60_000 + 1000).toISOString())
+      }
+      const held = h.runtime.store.get(`wake-held:${one.ticket.id}`) as { lines: string[]; older?: number; footer?: string } | undefined
+      expect(held).toBeDefined()
+      expect(held!.footer).toBe(footer)
+      expect(held!.lines.at(-1)).toBe(line(39, 1))
+      expect((held!.older ?? 0) + held!.lines.length).toBe(80)
+      expect(held!.older).toBeGreaterThan(0)
+      expect(JSON.stringify(held).length).toBeLessThan(8500)
+      for (const then of timers.splice(0)) then()
+      await h.runtime.idle()
+      const time = new Date(start + 90 * 60_000).toISOString()
+      await at(time)
+      const last = h.runtime.store.tickets.get(one.ticket.id)!.inputs.flatMap(input => input.kind === 'wake' ? [input.text] : []).at(-1)!
+      const [head, ...rest] = last.split('\n')
+      expect(head).toBe(`The deployment's wake check (executor.wake) found, at ${time}:`)
+      expect(rest.at(-1)).toBe(footer)
+      expect(rest[0]).toBe(`- ${held!.older} older changes are left out; the page has the state now`)
+      expect(rest.slice(1, -1)).toEqual(held!.lines)
+      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
     } finally { executor.after = original }
   })
 })
