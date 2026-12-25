@@ -1419,8 +1419,9 @@ export class DshExecutor implements Executor {
    * report with nothing of the worker's running, the Input says that instead.
    *
    * It looks while an Input is on its way, the worker handed off to a person, or its turn waits for the model provider or a
-   * transient backoff: a sender line still goes to its writer then, and only the worker's own lines wait in `wakeHeld` until it
-   * can hear them, in one message. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
+   * transient backoff: a sender line still goes to its writer then, and only the worker's own lines wait in `wakeHeld` while
+   * it cannot hear an Input, in one message. After a `ready` report or a question an Input can reach it, so those lines go
+   * to it at that look. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
    */
   private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
     const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
@@ -1433,7 +1434,7 @@ export class DshExecutor implements Executor {
     const hearing = (): { ticket: Ticket; blocked: boolean } => {
       const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
       if (!ticket || !assignment || this.host.closing()) throw new Later('The worker hears of no change now')
-      const blocked = !!ticket.undelivered.length || handedOff(ticket) || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
+      const blocked = !!ticket.undelivered.length || waitsForPerson(ticket) || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
       return { ticket, blocked }
     }
     const first = hearing()

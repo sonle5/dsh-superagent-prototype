@@ -890,24 +890,41 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect(wakes(one.sessionId)).toHaveLength(3)
     expect(new Set(check.since)).toEqual(new Set(['', '0', '1', '3', '4']))
   })
-  it('looks for no change while its worker waits for a person, and tells it all of them at once after the person\'s message', async () => {
+  it('looks while its worker waits for a person and holds its own lines until the person\'s message', async () => {
     wakeOn(WAKE, 0)
-    for (const [index, args] of [{ state: 'blocked', summary: 'No credentials' }, { state: 'progress', summary: 'Which one?', human_action: 'A or B?' }].entries()) {
-      const one = await h.acceptedTicket(feishu(String(10 + index), '@bot 修一'))
-      await h.runTool(one.sessionId, 'orchestrator_report', args); await h.runtime.idle()
+    const one = await h.acceptedTicket(feishu('10', '@bot 修一'))
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
+    idle(one.sessionId); await h.runtime.idle()
+    const looks = check.since.length, start = Date.now()
+    check.log.push('first')
+    await at(new Date(start + 3 * 60_000).toISOString())
+    check.log.push('second')
+    await at(new Date(start + 6 * 60_000).toISOString())
+    expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([2, []])
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({ lines: ['first', 'second'] })
+    h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_10' })); await h.runtime.idle()
+    const time = new Date(start + 9 * 60_000).toISOString()
+    await at(time)
+    expect(wakes(one.sessionId)).toEqual([['steer', found(time, 'first', 'second')]])
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
+    h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
+  })
+  it('tells its worker what changed after a handoff whose question or ready report lets an Input reach it', async () => {
+    wakeOn(WAKE, 0)
+    const cases = [
+      { args: { state: 'progress' as const, summary: 'Which one?', human_action: 'A or B?' }, followed: false },
+      { args: { state: 'ready' as const, summary: 'PR ready' }, followed: true },
+    ]
+    for (const [index, item] of cases.entries()) {
+      const one = await h.acceptedTicket(feishu(String(30 + index), '@bot 修一'))
+      if (item.followed) h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+      await h.runTool(one.sessionId, 'orchestrator_report', item.args); await h.runtime.idle()
       idle(one.sessionId); await h.runtime.idle()
-      const looks = check.since.length, start = Date.now()
-      check.log.push(`first ${index}`)
-      await at(new Date(start + 3 * 60_000).toISOString())
-      check.log.push(`second ${index}`)
-      await at(new Date(start + 6 * 60_000).toISOString())
-      expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([2, []])
-      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({
-        lines: [`first ${index}`, `second ${index}`] })
-      h.runtime.receive(feishu(String(20 + index), '用 A', { mentions: [], root_id: `om_${10 + index}` })); await h.runtime.idle()
-      const time = new Date(start + 9 * 60_000).toISOString()
+      check.log.push(`own ${index}`)
+      const time = new Date(Date.now() + 3 * 60_000).toISOString()
       await at(time)
-      expect(wakes(one.sessionId)).toEqual([['steer', found(time, `first ${index}`, `second ${index}`)]])
+      expect(wakes(one.sessionId)).toEqual([['queue', found(time, `own ${index}`)]])
+      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
       h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
     }
   })
@@ -1010,7 +1027,7 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     gate.resolve()
     await h.runtime.idle()
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', 'slow')]])
-    // Its worker asks a person while the check runs: its line waits in the held lines, and the cursor moves past it.
+    // Its worker asks a person while the check runs: its line goes to the worker at that look, and the cursor moves past it.
     const later = deferred()
     check.gate = later.promise; check.log.push('late')
     vi.setSystemTime(Date.parse('2026-12-17T15:40:00Z'))
@@ -1019,8 +1036,9 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Which one?', human_action: 'A or B?' })
     later.resolve()
     await h.runtime.idle()
-    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, '2'])
-    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({ lines: ['late'] })
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([2, '2'])
+    expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['slow'], ['late']])
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
   })
   it('arms no wake while neither the check nor the timer is set, one set since at the next waiting report, and drops it with its ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
