@@ -422,16 +422,27 @@ export class WorkerSlots {
     const wakes = [...this.starting].flatMap(([ticketId, by]) => by !== 'launch' ? [ticketId] : [])
     return this.max() - new Set([...this.running(), ...wakes, ...this.waking()]).size
   }
+  /** Whether `ticketId` holds a normal starting slot: a launch or a wake, never a person's extra slot. */
+  reservedNormal(ticketId: string): boolean {
+    const by = this.starting.get(ticketId)
+    return by === 'launch' || by === 'wake'
+  }
   /**
-   * Reserves a startup slot for `ticketId`; idempotent if `ticketId` already holds a starting slot.
-   * A wake for a person's message (`by === 'person'`) may use one extra slot beyond `max()`.
-   * Call `free(ticketId)` once the worker turn is running or the launch/wake attempt ends.
+   * Reserves a startup slot for `ticketId`, returning whether this call took it. Idempotent while it holds a starting slot.
+   * A wake for a person's message (`by === 'person'`) may use one extra slot beyond `max()`, but a launch or wake needs a
+   * normal slot and cannot reuse a person's extra reservation. Only the caller that took the reservation calls `free(ticketId)`
+   * once the worker turn is running or the launch/wake attempt ends.
    * @throws Later when no slot is free.
    */
-  reserve(ticketId: string, by: 'launch' | 'wake' | 'person'): void {
-    if (this.starting.has(ticketId)) return
+  reserve(ticketId: string, by: 'launch' | 'wake' | 'person'): boolean {
+    const held = this.starting.get(ticketId)
+    if (held !== undefined) {
+      if (held === 'person' && by !== 'person') throw new Later('No worker slot is free')
+      return false
+    }
     if (this.used() >= this.max() + (by === 'person' ? 1 : 0)) throw new Later('No worker slot is free')
     this.starting.set(ticketId, by)
+    return true
   }
   /** Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended. */
   free(ticketId: string): void { this.starting.delete(ticketId) }
@@ -549,7 +560,7 @@ export class DshExecutor implements Executor {
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
     // A held route would fail the launch's first call anyway: the launch waits, and the hold's end starts it.
     if (this.host.limits.executorWaiting()) throw new Later('The model route is held after a failing call')
-    this.slots.reserve(ticketId, 'launch')
+    const reserved = this.slots.reserve(ticketId, 'launch')
     try {
       await this.launch(ticket, assignment)
       this.transient.delete(`launch:${assignmentId}`); this.transient.delete(`prepare:${assignmentId}`)
@@ -561,7 +572,7 @@ export class DshExecutor implements Executor {
       if (this.host.closing() || error instanceof Later) throw error
       if (error instanceof PrepareFailed ? error.cleared && this.preparesAgain(assignmentId) : this.retries(`launch:${assignmentId}`, error)) throw error
       this.launchFailed(ticketId, assignmentId, error)
-    } finally { this.slots.free(ticketId) }
+    } finally { if (reserved) this.slots.free(ticketId) }
   }
   /**
    * Delivers queued inputs to a running assignment one by one, re-reading ticket state before each delivery so delivery
@@ -587,8 +598,7 @@ export class DshExecutor implements Executor {
         if (!woken && !this.running(ticket)) {
           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
-          this.slots.reserve(ticketId, person ? 'person' : 'wake')
-          woken = true
+          woken = this.slots.reserve(ticketId, person ? 'person' : 'wake')
         }
         const input = ticket.inputs.find(item => item.id === inputId)
         try {
@@ -1228,14 +1238,14 @@ export class DshExecutor implements Executor {
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
       // The turn DSH failed may have ended long before its backoff, so waking its worker is no hand-off to a person, whose
       // extra slot a person's own message keeps.
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let reserved = false
+      try { if (!this.running(ticket)) reserved = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       this.cooling.delete(assignmentId)
       const sent = this.host.sessions.prompt(workerSessionId(ticketId), requestId, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId) }))
+      void this.background(sent.finally(() => { if (reserved) this.slots.free(ticketId) }))
     }
     this.after(backoff, go)
   }
@@ -1251,13 +1261,13 @@ export class DshExecutor implements Executor {
       // Wait while processing is paused or no wake slot is free.
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
       const sessionId = workerSessionId(ticketId)
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let reserved = false
+      try { if (!this.running(ticket)) reserved = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
+      void this.background(sent.finally(() => { if (reserved) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => {
           const agent = this.host.context.agents.get(sessionId as SessionId)
           this.failed(ticketId, String(failure), agent ? this.failure(agent, failure, TRANSIENT_TRIES + 1, TRANSIENT_TRIES + 1) : undefined)
@@ -1314,13 +1324,13 @@ export class DshExecutor implements Executor {
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let reserved = false
+      try { if (!this.running(ticket)) reserved = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       const sent = this.host.sessions.prompt(workerSessionId(ticketId), requestId, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId) }))
+      void this.background(sent.finally(() => { if (reserved) this.slots.free(ticketId) }))
     }
     // The killed jobs' ends are collected first, so none of them wakes the worker as well.
     void this.background(killing.catch(() => {}).then(go))
@@ -1439,9 +1449,10 @@ export class DshExecutor implements Executor {
    * It does not look while the worker handed off to a person: the cursor stays as it was, and the first look after the person's
    * message routes everything since, writers' lines included. It looks while an Input is on its way, or the worker's turn waits
    * for the model provider or a transient backoff: a sender line goes to its writer then, and only the worker's own lines wait
-   * in `wakeHeld` while it cannot hear an Input, in one message. Held lines keep the newest that fit with the footer in
-   * `WAKE_CHARS` and say how many older ones were left out. A command that fails is told to the worker once it failed for
-   * `WAKE_FAILED_MS`.
+   * in `wakeHeld` while it cannot hear an Input, in one message. A sender line whose ticket holds no normal worker slot while
+   * its worker is idle waits for one: the look reserves a normal slot and holds it while the writer works, or defers the whole
+   * look until one is free. Held lines keep the newest that fit with the footer in `WAKE_CHARS` and say how many older ones
+   * were left out. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
    */
   private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
     const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
@@ -1461,43 +1472,73 @@ export class DshExecutor implements Executor {
     const waiting = wakeMinutes && !first.blocked ? await this.waitingSince(first.ticket) : undefined
     const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
       ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
-    const { blocked } = hearing()
-    const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
-    const failure = read && 'error' in read ? read.error : undefined
-    const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
-    if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
-    const pending = this.host.store.get(heldKey)
-    const held = [...(pending?.lines ?? [])]
-    let footer = pending?.footer
-    if (read && 'changes' in read && read.changes) {
-      const told = await this.tellChanges(ticketId, read.changes, at)
-      if (told.lines.length) {
-        held.push(...told.lines)
-        footer = told.footer ?? footer
+    const { ticket, blocked } = hearing()
+    const changes = read && 'changes' in read ? read.changes : undefined
+    const senderLines = !!changes && changes.split('\n').some(line => WAKE_SENDER.test(line))
+    let reserved = false
+    try {
+      // A writer route needs the ticket's own normal slot; when it has none, admit this look through the normal wake queue
+      // or throw Later before any state changes so the durable effect retries the same look once a normal slot is free.
+      if (senderLines && !this.running(ticket) && !this.slots.reservedNormal(ticket.id)) {
+        reserved = this.slots.reserve(ticket.id, 'wake')
       }
+      const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
+      const failure = read && 'error' in read ? read.error : undefined
+      const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
+      if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
+      const pending = this.host.store.get(heldKey)
+      const held = [...(pending?.lines ?? [])]
+      let footer = pending?.footer
+      if (changes) {
+        const told = await this.tellChanges(ticketId, changes, at)
+        if (told.lines.length) {
+          held.push(...told.lines)
+          footer = told.footer ?? footer
+        }
+      }
+      const fit = wakeFit(held, footer, pending?.older ?? 0)
+      const hasHeld = fit.lines.length > 0 || fit.older > 0
+      const deliver = !blocked && hasHeld
+      let text: string | undefined
+      if (deliver) {
+        text = wakeText(at, fit)
+      } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
+        fails.told = true
+        text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
+      } else if (!blocked && waiting && past(waiting, wakeMinutes * 60_000)) {
+        text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
+      }
+      this.host.store.atomic(() => {
+        if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
+        if (!deliver && hasHeld) this.host.store.set(heldKey, { lines: fit.lines, ...(fit.older ? { older: fit.older } : {}),
+          ...(fit.footer ? { footer: fit.footer } : {}) })
+        else this.host.store.delete(heldKey)
+        if (text) this.host.engine.note(ticketId, text, 'wake')
+        if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
+      })
+      if (senderLines && !this.running(ticket)) this.holdBackground(ticketId)
+      // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
+      if (fails) throw new Error(failure)
+    } finally {
+      if (reserved) this.slots.free(ticketId)
     }
-    const fit = wakeFit(held, footer, pending?.older ?? 0)
-    const hasHeld = fit.lines.length > 0 || fit.older > 0
-    const deliver = !blocked && hasHeld
-    let text: string | undefined
-    if (deliver) {
-      text = wakeText(at, fit)
-    } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
-      fails.told = true
-      text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
-    } else if (!blocked && waiting && past(waiting, wakeMinutes * 60_000)) {
-      text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
-    }
-    this.host.store.atomic(() => {
-      if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
-      if (!deliver && hasHeld) this.host.store.set(heldKey, { lines: fit.lines, ...(fit.older ? { older: fit.older } : {}),
-        ...(fit.footer ? { footer: fit.footer } : {}) })
-      else this.host.store.delete(heldKey)
-      if (text) this.host.engine.note(ticketId, text, 'wake')
-      if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
-    })
-    // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
-    if (fails) throw new Error(failure)
+  }
+  /**
+   * Holds `ticketId`'s normal worker slot while subagents or shell jobs a wake resumed run for its idle worker, until that
+   * work ends, the worker runs again, or its Assignment ends, as a post-turn look does (at most `BACKGROUND_LIMIT_MS`).
+   */
+  private holdBackground(ticketId: string): void {
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    if (!agent) return
+    this.settling.get(ticketId)?.abort()
+    const look = new AbortController()
+    this.settling.set(ticketId, look)
+    const timer = setTimeout(() => { look.abort() }, BACKGROUND_LIMIT_MS)
+    timer.unref?.()
+    void this.background((async () => {
+      try { await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal])) }
+      finally { clearTimeout(timer); if (this.settling.get(ticketId) === look) this.settling.delete(ticketId) }
+    })())
   }
   /**
    * Sends each agent named on a change line its own lines through DSH's subagents, resuming one left cold with its history,
