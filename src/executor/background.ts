@@ -196,6 +196,8 @@ export async function tellSubagent(ctx: Context, agent: Agent | undefined, targe
   const subagents = subagentsOf(ctx)
   if (!subagents || !agent || targetId === agent.id) return false
   try {
+    const descendants = await subagents.listDescendants(agent.id as SessionId)
+    if (!descendants.some(row => row.id === targetId)) return false
     await subagents.sendMessage(agent, targetId as SessionId, [{ type: 'text', text }], { signal })
     return true
   } catch { return false }

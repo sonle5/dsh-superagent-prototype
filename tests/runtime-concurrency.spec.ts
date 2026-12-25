@@ -901,7 +901,9 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
       await at(new Date(start + 3 * 60_000).toISOString())
       check.log.push(`second ${index}`)
       await at(new Date(start + 6 * 60_000).toISOString())
-      expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([0, []])
+      expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([2, []])
+      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({
+        lines: [`first ${index}`, `second ${index}`] })
       h.runtime.receive(feishu(String(20 + index), '用 A', { mentions: [], root_id: `om_${10 + index}` })); await h.runtime.idle()
       const time = new Date(start + 9 * 60_000).toISOString()
       await at(time)
@@ -1008,7 +1010,7 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     gate.resolve()
     await h.runtime.idle()
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', 'slow')]])
-    // Its worker asks a person while the check runs: nothing is told, and what it found waits with the cursor.
+    // Its worker asks a person while the check runs: its line waits in the held lines, and the cursor moves past it.
     const later = deferred()
     check.gate = later.promise; check.log.push('late')
     vi.setSystemTime(Date.parse('2026-12-17T15:40:00Z'))
@@ -1017,7 +1019,8 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Which one?', human_action: 'A or B?' })
     later.resolve()
     await h.runtime.idle()
-    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, '1'])
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, '2'])
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toEqual({ lines: ['late'] })
   })
   it('arms no wake while neither the check nor the timer is set, one set since at the next waiting report, and drops it with its ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1119,6 +1122,81 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: present, text: found('2026-12-17T15:34:00Z', presentLine, footer) }])
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:34:00Z', plainLine, goneLine, footer)]])
     expect(h.subagents.live(gone)).toBe(false)
+  })
+  it('sends a writer its result while the worker waits for a person, and holds the worker\'s own lines until it can hear', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
+    idle(one.sessionId); await h.runtime.idle()
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer)
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const leadLine = '- work: turn 7: page changed'
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, leadLine, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:34:00Z', line, footer) }])
+    expect(wakes(one.sessionId)).toEqual([])
+    h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await at('2026-12-17T15:37:00Z')
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+  })
+  it('sends a writer its result while an input for the worker waits, and holds the worker\'s own lines until it can hear', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:31:00Z')
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    check.log.push('a')
+    await at('2026-12-17T15:35:00Z')
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered.length).toBeGreaterThan(0)
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer, false)
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const leadLine = '- work: turn 7: page changed'
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, leadLine, footer)
+    await at('2026-12-17T15:38:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:38:00Z', line, footer) }])
+    expect(wakes(one.sessionId)).toEqual([])
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    await at('2026-12-17T15:50:00Z'); await at('2026-12-17T15:53:00Z')
+    expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['a'], [leadLine, footer]])
+  })
+  it('sends a writer its result while the worker waits for its model provider, and holds the worker\'s own lines until it can hear', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const timers: (() => void)[] = []
+    const executor = h.runtime.executor as unknown as { after: (ms: number, then: () => void) => void }
+    const original = executor.after
+    executor.after = function (this: unknown, ms: number, then: () => void) {
+      if (ms === 15_000) timers.push(then)
+      else original.call(this, ms, then)
+    }
+    try {
+      const refusal = () => Object.assign(new Error('All credentials for model claude-opus-5-5 are cooling down'),
+        { name: 'LlmError', code: 'model_cooldown', status: 429, provider: 'claude-sonle161290' })
+      const refusedAt = Date.parse('2026-12-17T15:33:00Z')
+      h.ctx.emit('session/event', h.session(one.sessionId) as never, { type: 'llm/retry', time: refusedAt, seq: 1,
+        data: { turn: 1, step: 1, retry: 1, provider: 'claude-sonle161290', failure: refusal() } } as never)
+      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: refusal() } as never)
+      await h.runtime.idle()
+      const writer = h.subagents.spawn(one.sessionId, 'writer')
+      h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+      h.subagents.settle(writer)
+      const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+      const leadLine = '- work: turn 7: page changed'
+      const footer = 'The page as it is now: `compiler-bench view`'
+      check.log.push(line, leadLine, footer)
+      await at('2026-12-17T15:34:00Z')
+      expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:34:00Z', line, footer) }])
+      expect(wakes(one.sessionId)).toEqual([])
+      for (const then of timers.splice(0)) then()
+      await h.runtime.idle()
+      await at('2026-12-17T15:37:00Z')
+      expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+    } finally { executor.after = original }
   })
 })
 describe('what a worker read', () => {

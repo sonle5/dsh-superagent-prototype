@@ -65,6 +65,7 @@ it('gives every agent of a Ticket the goal page from its source file, which name
   expect(goal).toContain('a line wakes its agent if idle, so no agent need poll')
   expect(goal).toContain('A line naming its sender (`[sender=<id>]`) goes to that agent, resuming it with its history')
   expect(goal).toContain('a line without one, or whose sender cannot be reached, goes to the ticket\'s worker')
+  expect(goal).toContain('Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses it and the line goes to the ticket\'s worker')
 })
 
 it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
@@ -453,6 +454,8 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('nexus_compiler compiler-bench test --help')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('How many subagents run at once is set by DSH\'s `maxActiveSubagents` (default 8), per subagent tree; the lead consumes no slot.')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('a line ending with ` [sender=<id>]` goes instead to that subagent, resuming it with its history')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses the resume and the line goes to the lead')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('The check looks also while an Input waits for the lead, after a handoff to a person, or while the lead\'s turn waits for its model provider')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {
@@ -1266,6 +1269,7 @@ it('the skill states a submit names its sender and wakes it, gated on the compil
     'With feature `submit_sender` (sonle5/nexus-compiler#874), `cb submit` returns once its detached run starts, so a subagent can write the next file or end its turn while its candidate is measured; the result wakes that subagent (below)',
     'With feature `submit_sender` (sonle5/nexus-compiler#874), `cb submit` passes the compiler the calling agent\'s DSH session id and returns as soon as its detached run starts, printing the attempt; the agent can write the next file or end its turn while it runs, and the wake line names `[sender=<id>]` at its end so the deployment sends the result to that agent (below)',
     'With feature `submit_sender` (sonle5/nexus-compiler#874), a line from a submit ends with `[sender=<id>]`, and the deployment sends that line to the agent it names instead of you, resuming it with its history if its turn ended; a line without a sender, or whose sender cannot be reached, goes to you',
+    'Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses the resume and the line goes to you',
   ]) expect(skill).toContain(fact)
   expect(skill).toContain('NEXUS_COMPILER_SENDER=$S')
   expect(skill).toContain('"${DSH_SESSION_ID:-}"')

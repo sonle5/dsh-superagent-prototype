@@ -1412,48 +1412,64 @@ export class DshExecutor implements Executor {
   }
   /**
    * One look of an open ticket's wake, which looks again every `WAKE_CHECK_MS` until the ticket ends: it runs the `executor.wake`
-   * command and delivers what the command says changed since the last look that delivered it (`readWake`). A line ending with
+   * command and routes what the command says changed since the last look that routed it (`readWake`). A line ending with
    * ` [sender=<id>]` whose sender it can reach goes to that subagent through DSH, resuming it with its history; the rest is an
    * Input of the worker, which reaches a worker at work at its next step and opens a turn for an idle one, also while its
    * subagents and shell jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting
    * report with nothing of the worker's running, the Input says that instead.
    *
-   * It does not look while the worker could not hear of a change or need not yet: an Input is on its way, the worker handed off
-   * to a person, or its turn waits for the model provider. What changed meanwhile comes in one message after that, since only
-   * a message moves the cursor on. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
+   * It looks while an Input is on its way, the worker handed off to a person, or its turn waits for the model provider or a
+   * transient backoff: a sender line still goes to its writer then, and only the worker's own lines wait in `wakeHeld` until it
+   * can hear them, in one message. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
    */
   private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
-    const cursor = KV.executor.wakeCursor(ticketId), { wake: command, wakeMinutes } = this.host.store.settings().executor
+    const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
+    const { wake: command, wakeMinutes } = this.host.store.settings().executor
     const open = this.host.store.tickets.get(ticketId)
     if (!open || !liveTicket(open) || (!command.trim() && !wakeMinutes)) {
-      this.host.store.delete(cursor); this.wakeFails.delete(ticketId)
+      this.host.store.delete(cursor); this.host.store.delete(heldKey); this.wakeFails.delete(ticketId)
       return
     }
-    const hears = (): Ticket => {
+    const hearing = (): { ticket: Ticket; blocked: boolean } => {
       const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
-      if (!ticket || !assignment || ticket.undelivered.length || handedOff(ticket) || this.resuming.has(assignment.id)
-        || this.cooling.has(assignment.id) || this.host.closing()) throw new Later('The worker hears of no change now')
-      return ticket
+      if (!ticket || !assignment || this.host.closing()) throw new Later('The worker hears of no change now')
+      const blocked = !!ticket.undelivered.length || handedOff(ticket) || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
+      return { ticket, blocked }
     }
-    const waiting = wakeMinutes ? await this.waitingSince(hears()) : undefined
-    const read = command.trim() ? await this.readWake(hears(), command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
+    const first = hearing()
+    const waiting = wakeMinutes && !first.blocked ? await this.waitingSince(first.ticket) : undefined
+    const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
       ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
-    hears()
+    const { blocked } = hearing()
     const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
     const failure = read && 'error' in read ? read.error : undefined
     const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
     if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
-    let text: string | undefined
+    const pending = this.host.store.get(heldKey)
+    const held = [...(pending?.lines ?? [])]
+    let footer = pending?.footer
     if (read && 'changes' in read && read.changes) {
-      text = await this.tellChanges(ticketId, read.changes, at)
-    } else if (fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
+      const told = await this.tellChanges(ticketId, read.changes, at)
+      if (told.lines.length) {
+        held.push(...told.lines)
+        footer = told.footer ?? footer
+      }
+    }
+    let text: string | undefined
+    let keep = held
+    if (!blocked && held.length) {
+      text = wakeText(at, held, footer)
+      keep = []
+    } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
       fails.told = true
       text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
-    } else if (waiting && past(waiting, wakeMinutes * 60_000)) {
+    } else if (!blocked && waiting && past(waiting, wakeMinutes * 60_000)) {
       text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
     }
     this.host.store.atomic(() => {
       if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
+      if (keep.length) this.host.store.set(heldKey, { lines: keep, ...(footer ? { footer } : {}) })
+      else this.host.store.delete(heldKey)
       if (text) this.host.engine.note(ticketId, text, 'wake')
       if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
     })
@@ -1462,10 +1478,10 @@ export class DshExecutor implements Executor {
   }
   /**
    * Sends each agent named on a change line its own lines through DSH's subagents, resuming one left cold with its history,
-   * and returns the message the worker still needs: the lines without a sender and those whose sender it could not reach, as
-   * the wake check gave them.
+   * and returns the lines the worker still needs: those without a sender and those whose sender it could not reach, with the
+   * page footer the wake check gave them.
    */
-  private async tellChanges(ticketId: string, changes: string, at: string): Promise<string | undefined> {
+  private async tellChanges(ticketId: string, changes: string, at: string): Promise<{ lines: string[]; footer?: string }> {
     const lines = changes.split('\n')
     const footer = lines.length > 1 && lines.at(-1) === WAKE_PAGE ? lines.pop() : undefined
     const groups = new Map<string, string[]>()
@@ -1481,7 +1497,7 @@ export class DshExecutor implements Executor {
       const sender = WAKE_SENDER.exec(line)?.[1]
       return !sender || unreached.has(sender)
     })
-    return lead.length ? wakeText(at, lead, footer) : undefined
+    return { lines: lead, ...(footer ? { footer } : {}) }
   }
   /** When a ticket's worker was reported waiting, while that report stands and neither its turn, a subagent nor a shell job of it runs. */
   private async waitingSince(ticket: Ticket): Promise<string | undefined> {
