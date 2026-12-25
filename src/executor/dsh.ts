@@ -1412,10 +1412,11 @@ export class DshExecutor implements Executor {
   }
   /**
    * One look of an open ticket's wake, which looks again every `WAKE_CHECK_MS` until the ticket ends: it runs the `executor.wake`
-   * command and tells the worker what the command says changed since the last look that told it (`readWake`). Its message is an
-   * Input, which reaches a worker at work at its next step and opens a turn for an idle one, also while its subagents and shell
-   * jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting report with nothing
-   * of the worker's running, the Input says that instead.
+   * command and delivers what the command says changed since the last look that delivered it (`readWake`). A line ending with
+   * ` [sender=<id>]` whose sender it can reach goes to that subagent through DSH, resuming it with its history; the rest is an
+   * Input of the worker, which reaches a worker at work at its next step and opens a turn for an idle one, also while its
+   * subagents and shell jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting
+   * report with nothing of the worker's running, the Input says that instead.
    *
    * It does not look while the worker could not hear of a change or need not yet: an Input is on its way, the worker handed off
    * to a person, or its turn waits for the model provider. What changed meanwhile comes in one message after that, since only
@@ -1492,7 +1493,7 @@ export class DshExecutor implements Executor {
   }
   /**
    * One run of the wake command for `ticket`, as the finish command runs, for at most `WAKE_TIMEOUT_MS`, with `since`, the cursor
-   * its last look that told the worker printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
+   * its last look that delivered its lines printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
    * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. A metered ticket's spend so far, which the
    * gateway reads while the key stays, is in `DSH_SUPERAGENT_TOKEN_SPEND`, as the finish command gets the ticket's whole spend; one
    * the gateway cannot read within `WAKE_SPEND_MS` is left unset, as what changed matters without it.

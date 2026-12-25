@@ -62,6 +62,9 @@ it('gives every agent of a Ticket the goal page from its source file, which name
   expect(goal).toBe(readFileSync(join(dir, 'goal.md'), 'utf8').trimEnd())
   const allowed = PolicyConfigSchema.parse(json('policy.json')).sources.github!.allowed as { id: string }[]
   expect(goal).toContain(`${allowed.map(person => person.id).join(' and ')} steers this session`)
+  expect(goal).toContain('a line wakes its agent if idle, so no agent need poll')
+  expect(goal).toContain('A line naming its sender (`[sender=<id>]`) goes to that agent, resuming it with its history')
+  expect(goal).toContain('a line without one, or whose sender cannot be reached, goes to the ticket\'s worker')
 })
 
 it('fits prompts.json in the promptMaxChars the supercompiler deployment sets', () => {
@@ -449,6 +452,7 @@ it('the skill keeps every turn type with the agent and names compiler-bench buil
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('compiler-bench zero|build|submit|final')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('nexus_compiler compiler-bench test --help')
   expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('How many subagents run at once is set by DSH\'s `maxActiveSubagents` (default 8), per subagent tree; the lead consumes no slot.')
+  expect(readFileSync(join(dir, 'README.md'), 'utf8')).toContain('a line ending with ` [sender=<id>]` goes instead to that subagent, resuming it with its history')
 })
 
 it('the README documents every issue-form heading prepare reads', () => {

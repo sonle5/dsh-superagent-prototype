@@ -51,7 +51,7 @@ A comment that names the path counts as the record posted, whoever wrote it. A f
 
 ## Waking the agent
 
-`wake.sh` is the executor's wake check (`executor.wake`, sonle5/nexus-compiler#869). From the Ticket's launch to its handoff the executor runs it every 2 minutes, also while the lead, its subagents and its shell jobs work. What it prints reaches a working lead at its next step, and opens a turn for an idle one ([003 Execution](../../docs/003-execution.md)).
+`wake.sh` is the executor's wake check (`executor.wake`, sonle5/nexus-compiler#869). From the Ticket's launch to its handoff the executor runs it every 2 minutes, also while the lead, its subagents and its shell jobs work. What it prints reaches a working lead at its next step, and opens a turn for an idle one; a line ending with ` [sender=<id>]` goes instead to that subagent, resuming it with its history, and a line without a sender or whose sender cannot be reached goes to the lead ([003 Execution](../../docs/003-execution.md)).
 
 - **What changed:** it runs `compiler-bench changes`, which books nothing, on every connected cluster at once, each for at most a minute, and gives each line it prints with the cluster's name in front. What counts as a change is the compiler's to say. A last line names `compiler-bench view`, the page as it is now.
 - **What none of the compilers can tell:** a mark of the budget (50, 75, 90 or 100%) that several clusters passed together, since each counts only its own spend; a cluster connected since the last look; and a cluster that has not answered for 10 minutes, once, and once more when it does.
