@@ -1112,6 +1112,22 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect([job, wakes(one.sessionId)]).toEqual([expect.any(String), [['queue', `60 minutes (executor.wakeMinutes) have passed since your last turn ended, `
       + `by ${reportAt}; no subagent or shell job of yours runs now.`]]])
   })
+  for (const send of [false, true]) it(`takes an elapsed timer from the writer state left by the same look: ${send}`, async () => {
+    wakeOn(WAKE, 60, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    if (send) check.log.push(result(writer))
+    await at(minute(62))
+    expect([h.subagents.live(writer), h.subagents.messages.length]).toEqual([send, Number(send)])
+    expect([heard(one.sessionId, 'no subagent or shell job of yours runs now'), h.agents.get(one.sessionId)!.status])
+      .toEqual(send ? [0, 'idle'] : [1, 'running'])
+    if (send) {
+      h.subagents.settle(writer, false); await waitUntil(() => h.runtime.executor.activeCount() === 0)
+      await at(minute(65))
+      expect(heard(one.sessionId, 'no subagent or shell job of yours runs now')).toBe(1)
+    }
+  })
   it('runs one look of a ticket\'s wake at a time, so a look whose check is slow sends what it found once', async () => {
     wakeOn(WAKE, 0)
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1835,6 +1851,62 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect([h.subagents.live(writer), h.agents.get(other.sessionId)!.status, h.runtime.executor.activeCount()]).toEqual([true, 'idle', 1])
     h.subagents.settle(writer, false); await at(minute(8)); await at(minute(11))
     expect(heard(other.sessionId, 'other ticket CI')).toBe(1)
+  })
+  for (const ends of [false, true]) it(`rechecks a writer lookup's slot when a direct turn ends during it: ${ends}`, async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    wakeOn('', 0, { maxWorkers: 1 })
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const agent = h.agents.get(one.sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+    expect(h.runtime.executor.activeCount()).toBe(2)
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const list = service.listDescendants.getMockImplementation()!
+    service.listDescendants.mockImplementationOnce(async id => { const rows = await list(id); entered.resolve(); await gate.promise; return rows })
+    check.log.push(result(writer)); vi.setSystemTime(Date.parse(minute(3))); h.runtime.effects.kick(); await entered.promise
+    try {
+      if (ends) { idle(one.sessionId); await waitUntil(() => h.runtime.executor.activeCount() === 1 && agent.status === 'idle') }
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.agents.get(two.sessionId)?.status, h.subagents.live(writer), h.runtime.executor.activeCount()]).toEqual(['running', !ends, ends ? 1 : 2])
+    h.runtime.engine.stopTicket(two.ticket.id); await at(minute(7)); await at(minute(10))
+    expect(h.subagents.messages.map(v => v.target)).toEqual([writer])
+  })
+  it('defers a writer whose direct turn ends while DSH delays cold admission', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    wakeOn('', 0, { maxWorkers: 1 })
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const agent = h.agents.get(one.sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const send = service.sendMessage.getMockImplementation()!
+    service.sendMessage.mockImplementationOnce(async (...args) => {
+      const signal = (args as unknown as [unknown, unknown, unknown, { signal: AbortSignal }])[3].signal
+      entered.resolve(); await gate.promise; signal.throwIfAborted()
+      return send(...args)
+    })
+    const cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`)
+    check.log.push(result(writer)); vi.setSystemTime(Date.parse(minute(3))); h.runtime.effects.kick(); await entered.promise
+    try {
+      idle(one.sessionId)
+      await waitUntil(() => h.runtime.executor.activeCount() === 1 && agent.status === 'idle')
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.agents.get(two.sessionId)?.status, h.subagents.live(writer), h.subagents.messages.length,
+      h.runtime.store.get(`wake-cursor:${one.ticket.id}`), wakes(one.sessionId)]).toEqual(['running', false, 0, cursor, []])
+    h.runtime.engine.stopTicket(two.ticket.id); await at(minute(7)); await at(minute(10))
+    expect([h.subagents.messages.map(v => v.target), h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([[writer], '1'])
   })
 })
 describe('what a worker read', () => {

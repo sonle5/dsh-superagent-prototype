@@ -190,16 +190,24 @@ export async function resumeSubagents(ctx: Context, agent: Agent, stopped: Stopp
 
 /**
  * Send one subagent of the worker a message from the worker, as `resumeSubagents` does, resuming one that is not loaded with
- * its history (DSH's cold resume). False when no subagents or worker agent is at hand, or DSH refuses it.
+ * its history (DSH's cold resume). `admit` runs after the lookup and before sending; its throw stops the send instead of
+ * reading the subagent as unreachable. False when no subagents or worker agent is at hand, or DSH refuses it.
  */
-export async function tellSubagent(ctx: Context, agent: Agent | undefined, targetId: string, text: string, signal: AbortSignal): Promise<boolean> {
+export async function tellSubagent(ctx: Context, agent: Agent | undefined, targetId: string, text: string, signal: AbortSignal, admit?: () => void): Promise<boolean> {
   const subagents = subagentsOf(ctx)
   if (!subagents || !agent || targetId === agent.id) return false
+  let descendants
   try {
     signal.throwIfAborted()
-    const descendants = await subagents.listDescendants(agent.id as SessionId)
+    descendants = await subagents.listDescendants(agent.id as SessionId)
     signal.throwIfAborted()
-    if (!descendants.some(row => row.id === targetId)) return false
+  } catch (error) {
+    if (signal.aborted) throw error
+    return false
+  }
+  if (!descendants.some(row => row.id === targetId)) return false
+  admit?.()
+  try {
     await subagents.sendMessage(agent, targetId as SessionId, [{ type: 'text', text }], { signal })
     return true
   } catch (error) {
