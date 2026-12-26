@@ -604,6 +604,8 @@ export class DshExecutor implements Executor {
   private readonly settling = new Map<string, AbortController>()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
+  /** In-flight wake sender work tied to its live Assignment, by ticket, invalidated by a stop, retry, handoff or restart. */
+  private readonly senderStops = new Map<string, Set<{ assignmentId: string; controller: AbortController }>>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
@@ -738,6 +740,11 @@ export class DshExecutor implements Executor {
           lease = this.slots.share(ticketId, person ? 'person' : 'wake')
             ?? (this.running(ticket) ? undefined : this.slots.reserve(ticketId, person ? 'person' : 'wake'))
         }
+        const authorize = () => {
+          if (lease?.active) return
+          const agent = this.host.context.agents.get(sessionId as SessionId)
+          if (agent && agent.status !== 'running') lease = this.slots.reserve(ticketId, person ? 'person' : 'wake')
+        }
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
@@ -750,7 +757,7 @@ export class DshExecutor implements Executor {
             // A loaded worker whose workspace is gone between turns gets it prepared again where its Session runs.
             await this.prepareDirectory(ticket)
           }
-          if (input && await this.deliverInput(ticket, assignment, input)) this.ensureTurn(ticketId)
+          if (input && await this.deliverInput(ticket, assignment, input, authorize)) this.ensureTurn(ticketId)
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
@@ -762,13 +769,14 @@ export class DshExecutor implements Executor {
       }
     } finally { if (lease) this.slots.release(lease) }
   }
-  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<boolean> {
+  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput, authorize: () => void): Promise<boolean> {
     // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.
     const live = () => {
       const current = this.host.store.tickets.get(ticket.id)
       if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
       // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
+      authorize()
     }
     live()
     const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
@@ -805,7 +813,33 @@ export class DshExecutor implements Executor {
   /** Forgets the told lines of `ticketId` once its cursor was stored, its wake ended, or its ticket ended. */
   private clearTold(ticketId: string): void {
     this.wakeTold.delete(ticketId)
-    this.host.store.delete(KV.executor.wakeTold(ticketId))
+    try { this.host.store.delete(KV.executor.wakeTold(ticketId)) }
+    catch { /* A failed receipt deletion must not block teardown or wake cleanup. */ }
+  }
+  /** Registers in-flight sender work for a live Assignment; `done` removes it and `cancelSenders` aborts it. */
+  private startSender(ticketId: string, assignmentId: string): { signal: AbortSignal; done: () => void } {
+    const controller = new AbortController(), entry = { assignmentId, controller }
+    const entries = this.senderStops.get(ticketId) ?? new Set()
+    entries.add(entry)
+    this.senderStops.set(ticketId, entries)
+    return {
+      signal: AbortSignal.any([this.host.lifetime, controller.signal]),
+      done: () => {
+        entries.delete(entry)
+        if (!entries.size && this.senderStops.get(ticketId) === entries) this.senderStops.delete(ticketId)
+      },
+    }
+  }
+  /** Invalidates in-flight sender work for `ticketId`, or only that bound to `assignmentId`, when its route stops. */
+  private cancelSenders(ticketId: string, assignmentId?: string): void {
+    const entries = this.senderStops.get(ticketId)
+    if (!entries) return
+    for (const entry of [...entries]) {
+      if (assignmentId !== undefined && entry.assignmentId !== assignmentId) continue
+      entries.delete(entry)
+      entry.controller.abort()
+    }
+    if (!entries.size) this.senderStops.delete(ticketId)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -833,6 +867,7 @@ export class DshExecutor implements Executor {
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
       this.idleChecks.delete(ticket.id)
+      this.cancelSenders(ticket.id, assignment.id)
       this.slots.releaseTicket(ticket.id)
       this.wakeWaiting.delete(ticket.id)
       this.clearTold(ticket.id)
@@ -1370,6 +1405,7 @@ export class DshExecutor implements Executor {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
+    for (const ticketId of [...this.senderStops.keys()]) this.cancelSenders(ticketId)
     this.slots.releaseAll()
     this.wakeWaiting.clear()
     this.idleChecks.clear()
@@ -1381,7 +1417,8 @@ export class DshExecutor implements Executor {
    * while failed launches (`waitsForPerson`) wait for a person's message or a retry.
    */
   resume(): void {
-    // A restart in this process ends every person's extra-slot turn it interrupts.
+    // A restart in this process invalidates in-flight sender work and every person's extra-slot turn it interrupts.
+    for (const ticketId of [...this.senderStops.keys()]) this.cancelSenders(ticketId)
     this.slots.releaseExtra()
     // What the stop ended of a ticket that no longer runs an Assignment has no one to tell (#249).
     for (const name of this.host.store.keys(KV.executor.stopped)) {
@@ -1564,6 +1601,7 @@ export class DshExecutor implements Executor {
   private handOff(ticketId: string, agent: Agent): void {
     this.settling.get(ticketId)?.abort()
     this.idleChecks.delete(ticketId)
+    this.cancelSenders(ticketId)
     this.slots.releaseTicket(ticketId)
     this.wakeWaiting.delete(ticketId)
     this.track(ticketId, stopSubagents(this.host.context, agent, true))
@@ -1698,29 +1736,38 @@ export class DshExecutor implements Executor {
       this.wakeWaiting.delete(ticketId); this.clearTold(ticketId)
       return
     }
-    const hearing = (): { ticket: Ticket; blocked: boolean } => {
+    const hearing = (): { ticket: Ticket; assignment: Assignment; blocked: boolean } => {
       const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
       if (!ticket || !assignment || this.host.closing() || handedOff(ticket)) throw new Later('The worker hears of no change now')
       const blocked = !!ticket.undelivered.length || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
-      return { ticket, blocked }
+      return { ticket, assignment, blocked }
     }
     const first = hearing()
     const waiting = wakeMinutes && !first.blocked ? await this.waitingSince(first.ticket) : undefined
     const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
       ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
-    const { ticket, blocked } = hearing()
+    const { ticket, assignment, blocked } = hearing()
     const changes = read && 'changes' in read ? read.changes : undefined
     const senderLines = !!changes && changes.split('\n').some(line => WAKE_SENDER.test(line))
     let lease: SlotLease | undefined
-    let told: string[] = []
+    let sender: { signal: AbortSignal; done: () => void } | undefined
+    const told: string[] = []
     try {
-      // A writer route needs the ticket's own normal slot; when it has none, admit this look through the normal wake queue
-      // or throw Later before any state changes so the durable effect retries the same look once a normal slot is free.
+      // A writer route needs the ticket's own normal slot; share the slot its running worker holds so a turn that ends
+      // during the lookup keeps that slot, or admit this look through the normal wake queue when it has none.
       if (senderLines) {
         this.wakeWaiting.add(ticketId)
         if (this.slots.extraOnly(ticket.id)) throw new Later('No worker slot is free')
-        if (!this.running(ticket)) lease = this.slots.reserve(ticket.id, 'wake')
+        lease = this.running(ticket) ? this.slots.share(ticket.id, 'wake') : this.slots.reserve(ticket.id, 'wake')
+        sender = this.startSender(ticketId, assignment.id)
       } else this.wakeWaiting.delete(ticketId)
+      const alive = () => {
+        if ((sender?.signal.aborted ?? this.host.lifetime.aborted) || this.host.closing()) throw new Later('The worker hears of no change now')
+        const current = this.host.store.tickets.get(ticketId)
+        if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id || handedOff(current)) {
+          throw new Later('The worker hears of no change now')
+        }
+      }
       const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
       const failure = read && 'error' in read ? read.error : undefined
       const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
@@ -1729,13 +1776,15 @@ export class DshExecutor implements Executor {
       const held = [...(pending?.lines ?? [])]
       let footer = pending?.footer
       if (changes) {
-        const routed = await this.tellChanges(ticketId, changes, at, this.rememberedTold(ticketId))
-        told = routed.told
+        const routed = await this.tellChanges(ticketId, changes, at, this.rememberedTold(ticketId), sender?.signal ?? this.host.lifetime, told, alive)
         if (routed.lines.length) {
           held.push(...routed.lines)
           footer = routed.footer ?? footer
         }
       }
+      alive()
+      // Once a sender route is admitted, hold the worker's slot for the resumed background work even if storing the cursor fails.
+      if (senderLines && !this.running(ticket)) this.holdBackground(ticketId)
       const fit = wakeFit(held, footer, pending?.older ?? 0)
       const hasHeld = fit.lines.length > 0 || fit.older > 0
       const deliver = !blocked && hasHeld
@@ -1749,22 +1798,27 @@ export class DshExecutor implements Executor {
         text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
       }
       this.host.store.atomic(() => {
-        if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
+        if (read && 'cursor' in read) {
+          this.host.store.set(cursor, read.cursor)
+          this.host.store.delete(KV.executor.wakeTold(ticketId))
+        }
         if (!deliver && hasHeld) this.host.store.set(heldKey, { lines: fit.lines, ...(fit.older ? { older: fit.older } : {}),
           ...(fit.footer ? { footer: fit.footer } : {}) })
         else this.host.store.delete(heldKey)
         if (text) this.host.engine.note(ticketId, text, 'wake')
         if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
       })
-      if (read && 'cursor' in read) this.clearTold(ticketId)
-      if (senderLines && !this.running(ticket)) this.holdBackground(ticketId)
+      if (read && 'cursor' in read) this.wakeTold.delete(ticketId)
       this.wakeWaiting.delete(ticketId)
       // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
       if (fails) throw new Error(failure)
     } catch (error) {
       if (told.length) this.keepTold(ticketId, told)
+      if (sender?.signal.aborted) this.wakeWaiting.delete(ticketId)
+      if (sender?.signal.aborted && !(error instanceof Later)) throw new Later('The worker hears of no change now')
       throw error
     } finally {
+      sender?.done()
       if (lease) this.slots.release(lease)
     }
   }
@@ -1798,8 +1852,8 @@ export class DshExecutor implements Executor {
    * those without a sender and those whose sender it could not reach, with the page footer the wake check gave them, and the
    * lines the subagents accepted.
    */
-  private async tellChanges(ticketId: string, changes: string, at: string, already: ReadonlyMap<string, number> = new Map()):
-    Promise<{ lines: string[]; footer?: string; told: string[] }> {
+  private async tellChanges(ticketId: string, changes: string, at: string, already: ReadonlyMap<string, number>, signal: AbortSignal,
+    told: string[], alive: () => void): Promise<{ lines: string[]; footer?: string }> {
     const lines = changes.split('\n')
     const footer = lines.length > 1 && lines.at(-1) === WAKE_PAGE ? lines.pop() : undefined
     const used = new Map<string, number>(), kept: { line: string; sender?: string }[] = [], groups = new Map<string, string[]>()
@@ -1810,13 +1864,20 @@ export class DshExecutor implements Executor {
       kept.push({ line, ...(sender ? { sender } : {}) })
       if (sender) groups.set(sender, [...groups.get(sender) ?? [], line])
     }
-    const worker = this.host.context.agents.get(workerSessionId(ticketId) as SessionId), unreached = new Set<string>(), told: string[] = []
+    const worker = this.host.context.agents.get(workerSessionId(ticketId) as SessionId), unreached = new Set<string>()
     for (const [sender, said] of groups) {
-      if (await tellSubagent(this.host.context, worker, sender, wakeText(at, wakeFit(said, footer)), this.host.lifetime)) told.push(...said)
-      else unreached.add(sender)
+      alive()
+      try {
+        if (await tellSubagent(this.host.context, worker, sender, wakeText(at, wakeFit(said, footer)), signal)) told.push(...said)
+        else unreached.add(sender)
+      } catch (error) {
+        if (signal.aborted) alive()
+        throw error
+      }
+      alive()
     }
     const lead = kept.filter(({ sender }) => !sender || unreached.has(sender)).map(({ line }) => line)
-    return { lines: lead, ...(footer ? { footer } : {}), told }
+    return { lines: lead, ...(footer ? { footer } : {}) }
   }
   /** When a ticket's worker was reported waiting, while that report stands and neither its turn, a subagent nor a shell job of it runs. */
   private async waitingSince(ticket: Ticket): Promise<string | undefined> {

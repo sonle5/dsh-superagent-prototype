@@ -101,10 +101,10 @@ function jobsEnd(ctx: Context, sessionId: string, signal: AbortSignal, except?: 
 export async function untilQuiet(ctx: Context, agent: Agent, signal: AbortSignal, except?: ReadonlySet<string>): Promise<boolean> {
   for (;;) {
     const subagents = subagentsOf(ctx)
-    const children = subagents ? await until(childrenEnd(subagents, agent), signal) : false
+    if (subagents) await until(childrenEnd(subagents, agent), signal)
     const jobs = await jobsEnd(ctx, agent.id, signal, except)
     if (signal.aborted || agent.status !== 'idle') return false
-    if (!children && !jobs) return true
+    if (!jobs) return true
   }
 }
 
@@ -196,11 +196,16 @@ export async function tellSubagent(ctx: Context, agent: Agent | undefined, targe
   const subagents = subagentsOf(ctx)
   if (!subagents || !agent || targetId === agent.id) return false
   try {
+    signal.throwIfAborted()
     const descendants = await subagents.listDescendants(agent.id as SessionId)
+    signal.throwIfAborted()
     if (!descendants.some(row => row.id === targetId)) return false
     await subagents.sendMessage(agent, targetId as SessionId, [{ type: 'text', text }], { signal })
     return true
-  } catch { return false }
+  } catch (error) {
+    if (signal.aborted) throw error
+    return false
+  }
 }
 
 /** Whether a subagent of the worker, at any depth, works now; false for a profile without subagents. */
