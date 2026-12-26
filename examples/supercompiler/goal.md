@@ -20,7 +20,7 @@ The compiler measures and judges. How a turn, one submitted candidate, image or 
 
 ### What you have
 
-- **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, the kernel profiles, and what runs and what waits. When something on it changes, the ticket's worker is sent a line for each change since the last time, which also wakes it when it is idle, so it need not poll. A subagent is sent none: it reads the page, or hears from the worker.
+- **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, the kernel profiles, and what runs and what waits. When something on it changes, a line is sent for each change since the last time, and a line wakes its agent if idle, so no agent need poll. A line naming its sender (`[sender=<id>]`) goes to that agent, resuming it with its history; a line without one, or whose sender cannot be reached, goes to the ticket's worker. Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses it and the line goes to the ticket's worker.
 - **The reference**, `compiler-bench doc <topic>`: facts and costs by topic.
 - **Earlier sessions.** `compiler-bench view --root /data/sc-run/supercompiler/NAME` prints the page of the one whose branch is `agent/NAME`, with every candidate it submitted and both tiers' gains. Other reads take the same `--root`.
 - **Each other.** Several agents can work at the same time, each on its own candidates. Engines, fast-tier jobs and slow-tier jobs run side by side.

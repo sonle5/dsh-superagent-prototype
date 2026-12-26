@@ -34,7 +34,7 @@ The main Session uses `dsh-superagent-router`, with the same 5-second shell and 
 
 ### Background work and worker slots
 
-When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
+When a turn ends with shell jobs or subagents still running, the Ticket stays working and keeps its worker slot if it has one. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same turn and slot. Once a turn ends with no background work, the Executor reports waiting normally.
 
 After each turn, background work has at most 60 minutes to finish. At that limit, shell jobs are killed and subagents are allowed to continue. The first time jobs are killed, the Executor is woken once with the list of killed jobs, so it can check what they were doing, such as a CI run its watcher was following, and continue. If jobs are killed again before one of its turns ends with no background work, or only subagents remain at the limit, the Ticket is reported waiting instead. The report includes the Executor's last words and which jobs were killed or subagents remain active, and the Executor reads killed-job results on its next turn.
 
@@ -42,18 +42,18 @@ A handoff to a person frees the slot immediately and leaves the Report in effect
 
 At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 60-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
-A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
+A person can also start a turn by writing directly in the Executor Session. It is counted as running even when every normal slot is taken, and then runs without a slot. Its background work follows the same rules.
 
 ### Telling a worker what changed
 
 Two settings, both off by default, tell the Executor of an open Ticket what changed around its work. When either is set, each launch and each waiting Report arms a wake for the Ticket. It is kept in the effect queue, so a restart keeps it, and it looks every two minutes until the Ticket ends.
 
-- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The first line of its output is `cursor: <text>`, the point it read up to, and each line after it is a change. `DSH_SUPERAGENT_WAKE_SINCE` gives it the cursor of its last look that reached the Executor, empty at the first, so it prints what changed since. With no change it prints its cursor alone, and nothing is sent.
+- **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The first line of its output is `cursor: <text>`, the point it read up to, and each line after it is a change. `DSH_SUPERAGENT_WAKE_SINCE` gives it the cursor of its last look that routed its lines, empty at the first, so it prints what changed since. With no change it prints its cursor alone, and nothing is sent.
 - **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since a waiting Report, with no turn, subagent or shell job of the Executor's running.
 
-What a look finds is an Input of the Ticket (`wake`). An Executor at work reads it at its next step. An idle one is woken by it, also while its subagents or shell jobs still run, in the slot they hold. The message states what changed, never what to do.
+What a look finds is an Input of the Ticket (`wake`): a line ending with ` [sender=<id>]` whose sender is a subagent of the Ticket's worker goes to that subagent instead, through DSH, resuming it with its history; every other line is the worker's Input. Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses the resume and the line is the worker's Input instead. A worker at work reads its Input at its next step. An idle one is woken by it, also while its subagents or shell jobs still run, in the slot they hold. The message states what changed, never what to do.
 
-The wake does not look while an Input is on its way, after a handoff to a person, or while the Executor's turn waits for its model provider. The cursor moves only with a message, so what changed meanwhile comes in one message afterwards. A check that fails shows in the `wake` health entry, and the Executor is told once it failed for ten minutes.
+The wake does not look at a handoff to a person: after a `ready` Report, a question, or a `blocked` or `failed` Report waiting for a person, the cursor stays as it was, and the first look after the person's message sends everything since, writers' lines included. It looks while an Input is on its way, or while the Executor's turn waits for its model provider or a transient backoff: sender lines still go to their agents then, and only the worker's own lines and footer wait in durable `wakeHeld`. They come in one message once it can hear an Input; held lines keep the newest that fit with the footer in 8,000 characters, say how many older lines were left out, and `wakeHeld` holds only those. The cursor moves with every look that routed its lines, including ones it held; when storing it fails after a writer was told, the retry does not tell that writer the same lines again. A sender line needs the Ticket's normal worker slot: when its worker is idle and the Ticket holds none, the look reserves one and holds it while the resumed subagent works, or defers the whole look without changing state until a normal slot is free, taking that slot before a new launch; it never uses the extra slot of a person's message, and waits while the Ticket runs only in that extra slot. A check that fails shows in the `wake` health entry, and the Executor is told once it failed for ten minutes.
 
 The end of a turn that only wakes opened relays nothing to the main Session: what the Executor last said stays as the Ticket's latest Report. To tell people something, the Executor reports it.
 
@@ -81,11 +81,11 @@ While the Ticket runs, each look of its wake check (`executor.wake`, above) has 
 
 ### Concurrency
 
-A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
+A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. A running turn is always counted against the limit, and holds its slot while it has one; a turn a person starts directly in its Session may run without a slot when every normal slot is taken. The limits decide only what may start.
 
 The configured concurrency limit applies to these slots, with one extra slot for a person's message or a status request. Such a wake can use the extra slot when normal slots are full, and takes the next free slot before a new launch. New work therefore cannot prevent a person from continuing an existing Ticket.
 
-Other Inputs, such as CI results, wait for a normal slot. A launch waits in `working / queued` until a slot is free. Launches run concurrently, so a slow prepare command delays only its own Ticket.
+Other Inputs, such as CI results, wait for a normal slot and never use the extra slot kept for a person. A launch waits in `working / queued` until a slot is free. Launches run concurrently, so a slow prepare command delays only its own Ticket.
 
 ### Execution variables
 

@@ -20,8 +20,8 @@ import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { briefFailure, resultRelay, unpushedWorkNotice, workspaceRemovedNotice } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningWork, stopBackground, stopSubagents, subagentsWork, until,
-  untilQuiet } from './background.ts'
+import { cancelled, collectJob, killJobs, resumeSubagents, runningJobs, runningWork, stopBackground, stopSubagents, subagentsWork,
+  tellSubagent, until, untilQuiet } from './background.ts'
 import { costsCredits, hardRoute, limited, type LimitHolds } from '../app/limit-holds.ts'
 import { readBudget, ticketProviderId, type TicketMeters, type TicketUsage } from '../app/ticket-meter.ts'
 import type { LivePages } from '../app/live-page.ts'
@@ -59,6 +59,34 @@ const WAKE_SPEND_MS = 20_000
 const WAKE_CURSOR = 'cursor:'
 /** Character limit for the changes one look of the wake command tells a worker. */
 const WAKE_CHARS = 8000
+/** The page footer the wake command prints after the changes it lists. */
+const WAKE_PAGE = 'The page as it is now: `compiler-bench view`'
+/** The marker the compiler ends a change line with, naming the agent that sent it. */
+const WAKE_SENDER = / \[sender=([A-Za-z0-9_.:@-]+)\]$/
+/** The newest lines one look tells the worker within `WAKE_CHARS`, the footer, and how many older lines it left out. */
+type WakeFit = { lines: string[]; older: number; footer?: string }
+/** Says how many older change lines a wake left out, as the compiler's `changes` command does. */
+const wakeLeftOut = (older: number): string => `- ${older} older changes are left out; the page has the state now`
+/**
+ * Keeps the newest lines and the page footer that fit with any count line within `WAKE_CHARS`, counting the `older` lines
+ * already left out. The footer stays even when no line fits.
+ */
+function wakeFit(lines: string[], footer?: string, older = 0): WakeFit {
+  const joined = (shown: string[], left: number): string =>
+    [...(left ? [wakeLeftOut(left)] : []), ...shown, ...(footer ? [footer] : [])].join('\n')
+  let kept: string[] = []
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const shown = [lines[index]!, ...kept]
+    if (joined(shown, older + lines.length - shown.length).length > WAKE_CHARS) break
+    kept = shown
+  }
+  return { lines: kept, older: older + lines.length - kept.length, ...(footer ? { footer } : {}) }
+}
+/** One wake check's message: what it found, any older lines left out, the newest lines, and the footer. */
+function wakeText(at: string, fit: WakeFit): string {
+  return `The deployment's wake check (executor.wake) found, at ${at}:\n`
+    + [...(fit.older ? [wakeLeftOut(fit.older)] : []), ...fit.lines, ...(fit.footer ? [fit.footer] : [])].join('\n')
+}
 /** How long the wake command fails without a break before its worker, which then hears of no change, is told so. */
 const WAKE_FAILED_MS = 10 * 60_000
 /** Maximum runtime for the check for unpushed work, whose `git ls-remote` calls reach the network. */
@@ -372,41 +400,172 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
   return input.kind === 'text' || input.kind === 'wake' ? input.text : undefined
 }
+/** One operation's or turn's claim on a ticket's worker slot, released only by the operation or turn that took it. */
+export interface SlotLease {
+  readonly ticketId: string
+  readonly by: 'launch' | 'wake' | 'person' | 'turn'
+  active: boolean
+}
+/** The slot a ticket holds now and the claims that keep it held. */
+interface SlotHold { slot: 'normal' | 'extra'; leases: Set<SlotLease> }
 /**
- * Tracks active and starting worker sessions against the configured concurrency limit: a ticket holds a slot while its
- * worker's turn runs, while its shell jobs or subagents run after that turn ended, and while a launch or wake starts that worker.
- * DshExecutor reserves slots synchronously before awaiting launch or wake work so two starts cannot take the last slot,
- * and allows one extra slot beyond the limit for human follow-ups (`by === 'person'`) so they never wait behind new launches.
+ * Owns which tickets run turns or background looks and which worker slot each holds. Every running turn or look is recorded
+ * in `turns` whatever the limits, while a ticket holds an entry in `holds` only when it occupies a slot. Operations and turns
+ * on one ticket share its hold, each releasing only its own lease; a person's message (`by === 'person'`) may take one extra
+ * slot beyond the limit so it never waits behind new launches, and no turn or non-person operation may take that extra slot.
+ * An extra hold moves to a normal slot as soon as one is free, so non-person work on it can proceed. The limits decide what
+ * may start and who receives a free normal slot; a turn that started without one stays recorded and is still counted as running.
  */
 export class WorkerSlots {
-  /** Tickets currently holding a startup slot, mapped to whether the start is a launch, a wake, or a wake for a person's message. */
-  private readonly starting = new Map<string, 'launch' | 'wake' | 'person'>()
+  private readonly holds = new Map<string, SlotHold>()
+  /** Every ticket whose worker runs a turn or background look, including one holding no slot because the limit was full. */
+  private readonly turns = new Set<string>()
+  private refreshing = false
   /**
-   * @param running - Returns the ticket IDs whose worker holds a slot (see `DshExecutor.running`).
    * @param max - Returns the configured maximum number of concurrent worker slots.
-   * @param waking - Returns the ticket IDs whose idle worker waits for a slot to be woken for queued Inputs.
+   * @param waking - Returns the ticket IDs whose idle worker waits for a slot to be woken for queued Inputs or a sender line.
+   * @param prune - Drops holds whose worker or Assignment no longer exists, before slot queries and reservations.
    */
-  constructor(private readonly running: () => string[], private readonly max: () => number, private readonly waking: () => string[]) {}
-  /** Number of slots currently in use across running workers and starting reservations. */
-  used(): number { return new Set([...this.running(), ...this.starting.keys()]).size }
-  /** How many launches may run concurrently: the slots not held by a running worker, a wake reservation, or a worker waiting to be woken. */
-  launches(): number {
-    const wakes = [...this.starting].flatMap(([ticketId, by]) => by !== 'launch' ? [ticketId] : [])
-    return this.max() - new Set([...this.running(), ...wakes, ...this.waking()]).size
+  constructor(private readonly max: () => number, private readonly waking: () => string[] = () => [], private readonly prune: () => void = () => {}) {}
+  private refresh(): void {
+    if (!this.refreshing) {
+      this.refreshing = true
+      try { this.prune() } finally { this.refreshing = false }
+    }
+    this.promote()
   }
+  /** Number of holds currently in normal slots. */
+  private normalCount(): number {
+    let count = 0
+    for (const hold of this.holds.values()) if (hold.slot === 'normal') count++
+    return count
+  }
+  /** Moves an extra-slot hold to a normal slot once one is free. */
+  private promote(): void {
+    if (this.normalCount() >= this.max()) return
+    for (const hold of this.holds.values()) if (hold.slot === 'extra') { hold.slot = 'normal'; return }
+  }
+  /** Number of slots currently held across workers, background looks and starting reservations. */
+  used(): number { this.refresh(); return this.holds.size }
+  /** How many launches may run concurrently: the slots not held by a worker, a wake reservation, or a worker waiting to be woken. */
+  launches(): number {
+    this.refresh()
+    const occupied = new Set(this.turns)
+    for (const [ticketId, hold] of this.holds) {
+      if ([...hold.leases].some(lease => lease.by !== 'launch')) occupied.add(ticketId)
+    }
+    return this.max() - new Set([...occupied, ...this.waking()]).size
+  }
+  /** Which slot `ticketId` holds now, or undefined when it holds none. */
+  slotOf(ticketId: string): 'normal' | 'extra' | undefined { this.refresh(); return this.holds.get(ticketId)?.slot }
+  /** Whether `ticketId` holds a normal slot now. */
+  reservedNormal(ticketId: string): boolean { return this.slotOf(ticketId) === 'normal' }
+  /** Whether `ticketId` currently holds only the extra slot reserved for a person. */
+  extraOnly(ticketId: string): boolean { return this.slotOf(ticketId) === 'extra' }
+  /** Whether `ticketId`'s active turn or background look runs now, whether or not it holds a slot. */
+  turn(ticketId: string): boolean {
+    this.refresh()
+    return this.turns.has(ticketId)
+  }
+  /** The tickets that hold a slot now. */
+  tickets(): string[] { this.refresh(); return [...this.holds.keys()] }
+  /** The tickets whose turn or background look runs now, including those holding no slot. */
+  turnTickets(): string[] { this.refresh(); return [...this.turns] }
   /**
-   * Reserves a startup slot for `ticketId`; idempotent if `ticketId` already holds a starting slot.
-   * A wake for a person's message (`by === 'person'`) may use one extra slot beyond `max()`.
-   * Call `free(ticketId)` once the worker turn is running or the launch/wake attempt ends.
+   * Reserves a slot for `ticketId` and returns this call's lease. Operations on one ticket share its hold, except that a wake
+   * or launch cannot share a person's extra slot. A person's message (`by === 'person'`) may take one extra slot beyond
+   * `max()`. The caller releases its lease once the worker turn is running or the launch/wake/delivery attempt ends.
    * @throws Later when no slot is free.
    */
-  reserve(ticketId: string, by: 'launch' | 'wake' | 'person'): void {
-    if (this.starting.has(ticketId)) return
-    if (this.used() >= this.max() + (by === 'person' ? 1 : 0)) throw new Later('No worker slot is free')
-    this.starting.set(ticketId, by)
+  reserve(ticketId: string, by: Exclude<SlotLease['by'], 'turn'>): SlotLease {
+    this.refresh()
+    const held = this.holds.get(ticketId)
+    if (held) {
+      if (held.slot === 'extra' && by !== 'person') throw new Later('No worker slot is free')
+      return this.addLease(ticketId, held, by)
+    }
+    const occupied = new Set([...this.holds.keys(), ...this.turns]).size
+    if (occupied >= this.max() + (by === 'person' ? 1 : 0)) throw new Later('No worker slot is free')
+    const slot = by === 'person' && occupied >= this.max() ? 'extra' : 'normal'
+    return this.create(ticketId, slot, by)
   }
-  /** Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended. */
-  free(ticketId: string): void { this.starting.delete(ticketId) }
+  /**
+   * Adds this operation's lease to the slot `ticketId` already holds, or returns undefined when it holds none. Only a person's
+   * message may share a person's extra slot; other operations wait for a normal slot instead.
+   * @throws Later when the ticket holds only the extra slot and `by` is not `'person'`.
+   */
+  share(ticketId: string, by: Exclude<SlotLease['by'], 'turn'>): SlotLease | undefined {
+    this.refresh()
+    const held = this.holds.get(ticketId)
+    if (!held) return undefined
+    if (held.slot === 'extra' && by !== 'person') throw new Later('No worker slot is free')
+    return this.addLease(ticketId, held, by)
+  }
+  /**
+   * Records that `ticketId` runs a turn or background look, adding a turn lease to its existing hold or taking a free normal
+   * slot. A turn that starts directly in its Session while every normal slot is taken stays recorded without a slot, and never
+   * takes the extra slot reserved for a person; undefined is returned when no normal slot was free for it.
+   */
+  holdTurn(ticketId: string): SlotLease | undefined {
+    this.refresh()
+    this.turns.add(ticketId)
+    const held = this.holds.get(ticketId)
+    if (held) {
+      const existing = [...held.leases].find(lease => lease.by === 'turn')
+      return existing ?? this.addLease(ticketId, held, 'turn')
+    }
+    if (this.normalCount() >= this.max()) return undefined
+    return this.create(ticketId, 'normal', 'turn')
+  }
+  /** Releases only the slot claim this lease took, leaving any other operation's or turn's share of the ticket's slot intact. */
+  release(lease: SlotLease): void {
+    if (!lease.active) return
+    lease.active = false
+    const hold = this.holds.get(lease.ticketId)
+    if (!hold || !hold.leases.delete(lease)) return
+    if (!hold.leases.size) this.holds.delete(lease.ticketId)
+    this.promote()
+  }
+  /** Stops recording `ticketId` as running and releases its turn leases, freeing its hold if no operation shares it. */
+  releaseTurn(ticketId: string): void {
+    this.turns.delete(ticketId)
+    const hold = this.holds.get(ticketId)
+    if (!hold) return
+    for (const lease of [...hold.leases]) {
+      if (lease.by !== 'turn') continue
+      lease.active = false
+      hold.leases.delete(lease)
+    }
+    if (!hold.leases.size) this.holds.delete(ticketId)
+    this.promote()
+  }
+  /** Releases every lease and hold of `ticketId` and stops recording it as running, as a stop, hand-off or unload does. */
+  releaseTicket(ticketId: string): void {
+    this.turns.delete(ticketId)
+    const hold = this.holds.get(ticketId)
+    if (!hold) return
+    for (const lease of hold.leases) lease.active = false
+    this.holds.delete(ticketId)
+    this.promote()
+  }
+  /** Releases every extra-slot hold, as an in-process restart ends the person's turns it interrupts. */
+  releaseExtra(): void { for (const ticketId of [...this.holds.keys()]) if (this.holds.get(ticketId)?.slot === 'extra') this.releaseTicket(ticketId) }
+  /** Releases every hold and running-turn record, as the Executor disposes. */
+  releaseAll(): void {
+    for (const hold of this.holds.values()) for (const lease of hold.leases) lease.active = false
+    this.holds.clear()
+    this.turns.clear()
+  }
+  private addLease(ticketId: string, hold: SlotHold, by: SlotLease['by']): SlotLease {
+    const lease: SlotLease = { ticketId, by, active: true }
+    hold.leases.add(lease)
+    return lease
+  }
+  private create(ticketId: string, slot: 'normal' | 'extra', by: SlotLease['by']): SlotLease {
+    const hold: SlotHold = { slot, leases: new Set() }
+    this.holds.set(ticketId, hold)
+    return this.addLease(ticketId, hold, by)
+  }
 }
 
 /**
@@ -418,6 +577,14 @@ export class WorkerSlots {
 export class DshExecutor implements Executor {
   private readonly disposers: (() => void)[] = []
   private readonly slots: WorkerSlots
+  /** Open tickets whose sender-line wake waits for a normal worker slot, so launches leave the next free slot to it. */
+  private readonly wakeWaiting = new Set<string>()
+  /** Sender lines a look already told whose cursor was not stored, by text and occurrence count, so its retry tells only new occurrences. */
+  private readonly wakeTold = new Map<string, Map<string, number>>()
+  /** Whether a slot query is reconciling holds with the tickets and loaded workers, to avoid re-entering it. */
+  private reconciling = false
+  /** Tickets whose idle event is being handled before its background look takes over, so a slot query keeps their turn meanwhile. */
+  private readonly idleChecks = new Set<string>()
   /**
    * Failure counts tried so far: transient ones keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for
    * launches, and failed prepare commands keyed by `prepare:<assignment.id>`.
@@ -437,6 +604,8 @@ export class DshExecutor implements Executor {
   private readonly settling = new Map<string, AbortController>()
   /** The stops of tickets' background work that run, by ticket, which a launch or a delivery of the ticket waits for. */
   private readonly stopping = new Map<string, Promise<void>>()
+  /** In-flight wake sender work tied to its live Assignment, by ticket, invalidated by a stop, retry, handoff or restart. */
+  private readonly senderStops = new Map<string, Set<{ assignmentId: string; controller: AbortController; admit: () => void }>>()
   /** The jobs workers left to a person when they handed off, by ticket, and the collecting of their ends. */
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
@@ -460,11 +629,12 @@ export class DshExecutor implements Executor {
   private readonly cooling = new Map<string, string>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
-    // An idle worker with a queued delivery counts as waking unless that delivery failed, so a freed slot goes to it before a new launch.
-    this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
+    // An idle worker with a queued delivery counts as waking unless that delivery failed; a failed or handed-off ticket's deferred sender line no longer waits for a slot, so a freed slot goes to it before a new launch.
+    this.slots = new WorkerSlots(
       () => host.store.settings().executor.maxWorkers,
-      () => host.store.tickets.open().filter(ticket => !ticket.delivery && host.effects.pending('delivery', ticket.id) && !this.running(ticket))
-        .map(ticket => ticket.id))
+      () => host.store.tickets.open().filter(ticket => (this.wakeWaiting.has(ticket.id) && !handedOff(ticket))
+        || (!ticket.delivery && host.effects.pending('delivery', ticket.id) && !this.running(ticket))).map(ticket => ticket.id),
+      () => this.reconcileSlots())
     // Each launch reserves a worker slot so launches run concurrently while slots are free.
     host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => host.paused() ? 0 : this.slots.launches(),
       retry: [5000, 300_000] })
@@ -521,9 +691,10 @@ export class DshExecutor implements Executor {
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
     // A held route would fail the launch's first call anyway: the launch waits, and the hold's end starts it.
     if (this.host.limits.executorWaiting()) throw new Later('The model route is held after a failing call')
-    this.slots.reserve(ticketId, 'launch')
+    const lease = this.slots.reserve(ticketId, 'launch')
     try {
       await this.launch(ticket, assignment)
+      this.ensureTurn(ticketId)
       this.transient.delete(`launch:${assignmentId}`); this.transient.delete(`prepare:${assignmentId}`)
     } catch (error) {
       // Shutdown or pause re-queues the launch for resume, and transient network/provider errors retry with backoff.
@@ -533,7 +704,7 @@ export class DshExecutor implements Executor {
       if (this.host.closing() || error instanceof Later) throw error
       if (error instanceof PrepareFailed ? error.cleared && this.preparesAgain(assignmentId) : this.retries(`launch:${assignmentId}`, error)) throw error
       this.launchFailed(ticketId, assignmentId, error)
-    } finally { this.slots.free(ticketId) }
+    } finally { this.slots.release(lease) }
   }
   /**
    * Delivers queued inputs to a running assignment one by one, re-reading ticket state before each delivery so delivery
@@ -547,22 +718,33 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
-    let woken = false
+    let lease: SlotLease | undefined
     try {
       for (;;) {
         const ticket = this.host.store.tickets.get(ticketId)
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
-        const inputId = ticket?.undelivered[0]
-        if (!ticket || !assignment || inputId === undefined) return
-        // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
+        const undeliveredId = ticket?.undelivered[0]
+        if (!ticket || !assignment || undeliveredId === undefined) return
+        // A person's message never waits behind another Input, such as a CI note queued before it.
+        const input = ticket.undelivered.map(id => ticket.inputs.find(item => item.id === id)).find(item => fromPerson(item))
+          ?? ticket.inputs.find(item => item.id === undeliveredId)
+        const inputId = input?.id ?? undeliveredId
+        const person = fromPerson(input)
+        // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups); steering a worker
+        // whose turn already runs needs no new slot. Other Inputs never use a person's extra slot.
         const sessionId = workerSessionId(ticketId)
-        if (!woken && !this.running(ticket)) {
-          // A person's message wakes its worker ahead of new launches, in the slot kept for it.
-          const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
-          this.slots.reserve(ticketId, person ? 'person' : 'wake')
-          woken = true
+        if (this.slots.extraOnly(ticketId) && !person) throw new Later('No worker slot is free')
+        // Every delivery holds its own claim on the slot until its queued Inputs are delivered, so a look that ends meanwhile
+        // cannot free the slot while the delivery still runs.
+        if (!lease?.active) {
+          lease = this.slots.share(ticketId, person ? 'person' : 'wake')
+            ?? (this.running(ticket) ? undefined : this.slots.reserve(ticketId, person ? 'person' : 'wake'))
         }
-        const input = ticket.inputs.find(item => item.id === inputId)
+        const authorize = () => {
+          if (lease?.active) return
+          const agent = this.host.context.agents.get(sessionId as SessionId)
+          if (agent && agent.status !== 'running') lease = this.slots.reserve(ticketId, person ? 'person' : 'wake')
+        }
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
@@ -575,7 +757,7 @@ export class DshExecutor implements Executor {
             // A loaded worker whose workspace is gone between turns gets it prepared again where its Session runs.
             await this.prepareDirectory(ticket)
           }
-          if (input) await this.deliverInput(ticket, assignment, input)
+          if (input && await this.deliverInput(ticket, assignment, input, authorize)) this.ensureTurn(ticketId)
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
@@ -585,22 +767,92 @@ export class DshExecutor implements Executor {
         }
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
       }
-    } finally { if (woken) this.slots.free(ticketId) }
+    } finally { if (lease) this.slots.release(lease) }
   }
-  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<void> {
+  private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput, authorize: () => void): Promise<boolean> {
     // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.
     const live = () => {
       const current = this.host.store.tickets.get(ticket.id)
       if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
       // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
+      authorize()
     }
     live()
     const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
     const message = inputMessage(input, trigger)
-    if (message === undefined) return
+    if (message === undefined) return false
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    return true
+  }
+  /** Gives a running worker's ticket its turn lease, sharing the hold its launch or delivery already took. */
+  private ensureTurn(ticketId: string): void {
+    if (this.host.context.agents.get(workerSessionId(ticketId) as SessionId)?.status === 'running') this.slots.holdTurn(ticketId)
+  }
+  /** Releases a worker's turn lease when it is idle and no background look still holds it; a turn running again keeps its hold. */
+  private releaseIdleTurn(ticketId: string, agent: Agent): void {
+    if (agent.status === 'running' || this.settling.has(ticketId)) return
+    this.idleChecks.delete(ticketId)
+    this.slots.releaseTurn(ticketId)
+    this.checkSenders(ticketId)
+  }
+  /** Rechecks in-flight sender admissions after a turn releases its slot, aborting one whose route can no longer take a normal slot. */
+  private checkSenders(ticketId: string): void {
+    const entries = this.senderStops.get(ticketId)
+    if (!entries || this.host.lifetime.aborted) return
+    for (const entry of [...entries]) {
+      if (entry.controller.signal.aborted) continue
+      try { entry.admit() } catch (error) {
+        if (!(error instanceof Later)) throw error
+        entry.controller.abort(error)
+      }
+    }
+  }
+  /** Sender lines told for `ticketId` while its cursor could not be stored, from this process or the stored record. */
+  private rememberedTold(ticketId: string): Map<string, number> {
+    const cached = this.wakeTold.get(ticketId)
+    if (cached) return new Map(cached)
+    return new Map(this.host.store.get(KV.executor.wakeTold(ticketId)) ?? [])
+  }
+  /** Remembers lines a look told before its cursor was stored so a retry, also after a restart, tells only new occurrences. */
+  private keepTold(ticketId: string, lines: string[]): void {
+    const kept = this.rememberedTold(ticketId)
+    for (const line of lines) kept.set(line, (kept.get(line) ?? 0) + 1)
+    this.wakeTold.set(ticketId, kept)
+    try { this.host.store.set(KV.executor.wakeTold(ticketId), [...kept]) }
+    catch { /* The in-process record still prevents telling the same lines again until a restart. */ }
+  }
+  /** Forgets the told lines of `ticketId` once its cursor was stored, its wake ended, or its ticket ended. */
+  private clearTold(ticketId: string): void {
+    this.wakeTold.delete(ticketId)
+    try { this.host.store.delete(KV.executor.wakeTold(ticketId)) }
+    catch { /* A failed receipt deletion must not block teardown or wake cleanup. */ }
+  }
+  /** Registers in-flight sender work for a live Assignment; `done` removes it and `cancelSenders` aborts it. */
+  private startSender(ticketId: string, assignmentId: string, admit: () => void): { signal: AbortSignal; done: () => void } {
+    const controller = new AbortController(), entry = { assignmentId, controller, admit }
+    const entries = this.senderStops.get(ticketId) ?? new Set()
+    entries.add(entry)
+    this.senderStops.set(ticketId, entries)
+    return {
+      signal: AbortSignal.any([this.host.lifetime, controller.signal]),
+      done: () => {
+        entries.delete(entry)
+        if (!entries.size && this.senderStops.get(ticketId) === entries) this.senderStops.delete(ticketId)
+      },
+    }
+  }
+  /** Invalidates in-flight sender work for `ticketId`, or only that bound to `assignmentId`, when its route stops. */
+  private cancelSenders(ticketId: string, assignmentId?: string): void {
+    const entries = this.senderStops.get(ticketId)
+    if (!entries) return
+    for (const entry of [...entries]) {
+      if (assignmentId !== undefined && entry.assignmentId !== assignmentId) continue
+      entries.delete(entry)
+      entry.controller.abort()
+    }
+    if (!entries.size) this.senderStops.delete(ticketId)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -627,6 +879,11 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
+      this.idleChecks.delete(ticket.id)
+      this.cancelSenders(ticket.id, assignment.id)
+      this.slots.releaseTicket(ticket.id)
+      this.wakeWaiting.delete(ticket.id)
+      this.clearTold(ticket.id)
       if (cooling) this.host.context.agents.get(sessionId as SessionId)?.inbox.remove(MessageId(cooling))
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
@@ -863,12 +1120,26 @@ export class DshExecutor implements Executor {
     }
     await until(stop(), undefined, SHUTDOWN_STOP_MS)
   }
-  /** Number of open tickets whose worker holds a worker slot: its turn runs, or its shell jobs or subagents still run after its turn ended. */
+  /** Number of open tickets whose worker runs a turn or holds a slot for its background work. */
   activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.running(ticket)).length }
-  /** Whether a ticket's worker holds a worker slot: its turn runs, or its shell jobs or subagents do after its turn ended. */
+  /** Whether a ticket's worker runs a turn or holds a slot for its background work after its turn ended. */
   private running(ticket: Ticket): boolean {
-    if (!runningAssignment(ticket)) return false
-    return this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.status === 'running' || this.settling.has(ticket.id)
+    return runningAssignment(ticket) !== undefined && this.slots.turn(ticket.id)
+  }
+  /** Drops turn holds of ended tickets and unloaded workers, and records a running loaded worker's turn if its event was missed. */
+  private reconcileSlots(): void {
+    if (this.reconciling) return
+    this.reconciling = true
+    try {
+      for (const ticketId of new Set([...this.slots.tickets(), ...this.slots.turnTickets()])) {
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (!ticket || !liveTicket(ticket)) { this.slots.releaseTicket(ticketId); continue }
+        const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+        if (!latestAssignment(ticket) || !agent) { this.slots.releaseTurn(ticketId); continue }
+        if (agent.status === 'running') this.slots.holdTurn(ticketId)
+        else if (!this.settling.has(ticketId) && !this.idleChecks.has(ticketId)) this.slots.releaseTurn(ticketId)
+      }
+    } finally { this.reconciling = false }
   }
   /** Marks a ticket failed after its launch fails; the ticket waits until new human input or an explicit retry arrives. */
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
@@ -1048,13 +1319,43 @@ export class DshExecutor implements Executor {
   install(): void {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
-      // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
-      if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
+      const ticketId = ticketOfSession(agent.id)
+      // A turn that starts ends the look at its worker's background work and holds its worker's slot until that turn ends;
+      // the turn's own idle looks afresh.
+      if (status === 'running') {
+        if (ticketId !== undefined) {
+          this.idleChecks.delete(ticketId)
+          this.settling.get(ticketId)?.abort()
+          const ticket = this.host.store.tickets.get(ticketId)
+          if (ticket && liveTicket(ticket) && latestAssignment(ticket)) this.slots.holdTurn(ticketId)
+        }
+        return
+      }
+      if (status !== 'idle') {
+        if (ticketId !== undefined) this.releaseIdleTurn(ticketId, agent)
+        return
+      }
       // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
-      if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
+      if (cancelled.delete(agent) || this.host.closing()) {
+        if (ticketId !== undefined) this.releaseIdleTurn(ticketId, agent)
+        return
+      }
+      if (ticketId === undefined) return
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
-      if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
+      if (ticket && assignment && liveTicket(ticket)) {
+        // Keep the turn recorded while its background look starts, so a slot query in between cannot free its slot.
+        this.idleChecks.add(ticketId)
+        void this.background(this.workerIdle(ticket, assignment, agent))
+      } else this.releaseIdleTurn(ticketId, agent)
+    }))
+    // An unloaded worker holds no slot: its next Input or launch recreates it.
+    this.disposers.push(ctx.on('agent/disposed', ({ agent }) => {
+      const ticketId = ticketOfSession(agent.id)
+      if (ticketId === undefined) return
+      this.idleChecks.delete(ticketId)
+      this.settling.get(ticketId)?.abort()
+      this.slots.releaseTurn(ticketId)
     }))
     // A person's message typed into a worker's Session, which reaches no Thread: the ticket records only that it was steered.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
@@ -1117,6 +1418,11 @@ export class DshExecutor implements Executor {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
+    for (const ticketId of [...this.senderStops.keys()]) this.cancelSenders(ticketId)
+    this.slots.releaseAll()
+    this.wakeWaiting.clear()
+    this.idleChecks.clear()
+    this.wakeTold.clear()
   }
   /**
    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
@@ -1124,6 +1430,9 @@ export class DshExecutor implements Executor {
    * while failed launches (`waitsForPerson`) wait for a person's message or a retry.
    */
   resume(): void {
+    // A restart in this process invalidates in-flight sender work and every person's extra-slot turn it interrupts.
+    for (const ticketId of [...this.senderStops.keys()]) this.cancelSenders(ticketId)
+    this.slots.releaseExtra()
     // What the stop ended of a ticket that no longer runs an Assignment has no one to tell (#249).
     for (const name of this.host.store.keys(KV.executor.stopped)) {
       const ticket = this.host.store.tickets.get(name.slice(KV.executor.stopped.prefix.length))
@@ -1200,14 +1509,14 @@ export class DshExecutor implements Executor {
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
       // The turn DSH failed may have ended long before its backoff, so waking its worker is no hand-off to a person, whose
       // extra slot a person's own message keeps.
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let lease: SlotLease | undefined
+      try { if (!this.running(ticket)) lease = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       this.cooling.delete(assignmentId)
       const sent = this.host.sessions.prompt(workerSessionId(ticketId), requestId, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId) }))
+      void this.background(sent.then(() => { this.ensureTurn(ticketId) }).finally(() => { if (lease) this.slots.release(lease) }))
     }
     this.after(backoff, go)
   }
@@ -1223,13 +1532,13 @@ export class DshExecutor implements Executor {
       // Wait while processing is paused or no wake slot is free.
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
       const sessionId = workerSessionId(ticketId)
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let lease: SlotLease | undefined
+      try { if (!this.running(ticket)) lease = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
+      void this.background(sent.then(() => { this.ensureTurn(ticketId) }).finally(() => { if (lease) this.slots.release(lease); this.resuming.delete(assignmentId) })
         .catch(failure => {
           const agent = this.host.context.agents.get(sessionId as SessionId)
           this.failed(ticketId, String(failure), agent ? this.failure(agent, failure, TRANSIENT_TRIES + 1, TRANSIENT_TRIES + 1) : undefined)
@@ -1286,13 +1595,13 @@ export class DshExecutor implements Executor {
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
+      let lease: SlotLease | undefined
+      try { if (!this.running(ticket)) lease = this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       const sent = this.host.sessions.prompt(workerSessionId(ticketId), requestId, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId) }))
+      void this.background(sent.then(() => { this.ensureTurn(ticketId) }).finally(() => { if (lease) this.slots.release(lease) }))
     }
     // The killed jobs' ends are collected first, so none of them wakes the worker as well.
     void this.background(killing.catch(() => {}).then(go))
@@ -1303,6 +1612,11 @@ export class DshExecutor implements Executor {
    * collected, so none wakes the worker outside a slot, and the worker reads of each at its next turn.
    */
   private handOff(ticketId: string, agent: Agent): void {
+    this.settling.get(ticketId)?.abort()
+    this.idleChecks.delete(ticketId)
+    this.cancelSenders(ticketId)
+    this.slots.releaseTicket(ticketId)
+    this.wakeWaiting.delete(ticketId)
     this.track(ticketId, stopSubagents(this.host.context, agent, true))
     const left = this.left.get(ticketId) ?? { jobs: new Set<string>(), collect: new AbortController() }
     this.left.set(ticketId, left)
@@ -1319,7 +1633,11 @@ export class DshExecutor implements Executor {
     await agent.whenIdle()
     // A turn that failed for a passing reason goes on after its backoff, and a turn a hold cut off goes on when the hold ends:
     // neither is an end of the turn.
-    if (this.resuming.has(idle.id) || this.held.has(ticket.id) || agent.status !== 'idle') return
+    if (this.resuming.has(idle.id) || this.held.has(ticket.id) || agent.status !== 'idle') {
+      this.idleChecks.delete(ticket.id)
+      if (agent.status !== 'running') this.releaseIdleTurn(ticket.id, agent)
+      return
+    }
     // A turn that ended as turns do starts the count of passing failures again.
     this.transient.delete(idle.id)
     // The ticket while the Assignment that went idle runs it.
@@ -1328,7 +1646,7 @@ export class DshExecutor implements Executor {
       return stored && liveTicket(stored) && runningAssignment(stored)?.id === idle.id ? stored : undefined
     }
     const before = live()
-    if (!before || this.host.closing()) return
+    if (!before || this.host.closing()) { this.releaseIdleTurn(ticket.id, agent); return }
     // A turn a person started in the Session is the person's work, which goes on in the background as any turn's does.
     const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
@@ -1339,58 +1657,62 @@ export class DshExecutor implements Executor {
     }
     // Its turn ends once nothing runs for it in the background, which holds its slot meanwhile: at most for the limit from
     // this idle, and until the worker runs again or the Assignment ends.
+    this.slots.holdTurn(ticket.id)
     this.settling.get(ticket.id)?.abort()
     const look = new AbortController(), limit = new AbortController()
     this.settling.set(ticket.id, look)
+    this.idleChecks.delete(ticket.id)
     const timer = setTimeout(() => { limit.abort() }, BACKGROUND_LIMIT_MS)
     timer.unref?.()
     let quiet: boolean
     const left = this.left.get(ticket.id)?.jobs
     try { quiet = await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal, limit.signal]), left) }
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
-    const current = live()
-    if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
-    if (quiet) { this.host.engine.turnEnded(ticket.id, idle.id); this.wokeAfterKill.delete(idle.id) }
-    let stopped = ''
-    if (!quiet) {
-      // Its shell jobs that ran past the limit are killed; its subagents, whose stop would wake it, go on.
-      const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 60_000
-      const jobs = runningJobs(this.host.context, sessionId, left).map(job => job.name)
-      if (jobs.length) {
-        const killing = killJobs(this.host.context, sessionId, 'The job ran past its limit', left)
-        void this.background(killing)
-        const note = `Your background jobs ran ${minutes} minutes after your turn ended and were killed: ${jobs.join(', ')}.`
-        const requestId = `killed:${idle.id}:${jobs.join(',')}`
-        // The worker is woken once to act on the killed jobs, such as checking a watched CI run itself; when that turn's jobs
-        // are killed too, it is told at its next turn and reported waiting.
-        if (!this.wokeAfterKill.has(idle.id) && !handedOff(current)) {
-          this.wokeAfterKill.add(idle.id)
-          this.wakeAfterKill(ticket.id, idle.id, requestId, `${note} Check what they were doing and continue the assignment.`, killing)
-          return
+    try {
+      const current = live()
+      if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
+      if (quiet) { this.host.engine.turnEnded(ticket.id, idle.id); this.wokeAfterKill.delete(idle.id) }
+      let stopped = ''
+      if (!quiet) {
+        // Its shell jobs that ran past the limit are killed; its subagents, whose stop would wake it, go on.
+        const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 60_000
+        const jobs = runningJobs(this.host.context, sessionId, left).map(job => job.name)
+        if (jobs.length) {
+          const killing = killJobs(this.host.context, sessionId, 'The job ran past its limit', left)
+          void this.background(killing)
+          const note = `Your background jobs ran ${minutes} minutes after your turn ended and were killed: ${jobs.join(', ')}.`
+          const requestId = `killed:${idle.id}:${jobs.join(',')}`
+          // The worker is woken once to act on the killed jobs, such as checking a watched CI run itself; when that turn's jobs
+          // are killed too, it is told at its next turn and reported waiting.
+          if (!this.wokeAfterKill.has(idle.id) && !handedOff(current)) {
+            this.wokeAfterKill.add(idle.id)
+            this.wakeAfterKill(ticket.id, idle.id, requestId, `${note} Check what they were doing and continue the assignment.`, killing)
+            return
+          }
+          void this.background(this.host.sessions.prompt(sessionId, requestId, note, { inject: 'Background jobs killed' }))
         }
-        void this.background(this.host.sessions.prompt(sessionId, requestId, note, { inject: 'Background jobs killed' }))
+        stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(', ')}.`
+          : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
       }
-      stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(', ')}.`
-        : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
-    }
-    // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
-    if (handedOff(current)) return
-    const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
-    const text = last?.type === 'assistant/message'
-      ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
-    const said = [text, stopped].filter(Boolean).join('\n\n')
-    this.host.store.atomic(() => {
-      const before = latestReport(current)?.summary ?? ''
-      const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
-      this.armWake(ticket.id)
-      // What it says of a wake alone stays as the ticket's latest report.
-      if (!stopped && onlyWoken(current, this.personal.get(ticket.id))) return
-      // A quiet final after orchestrator_report is not a new status or an empty handoff.
-      if (said) this.relay(resultRelay(updated, 'waiting', said))
-      else if (!before.trim()) {
-        this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
-      }
-    })
+      // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
+      if (handedOff(current)) return
+      const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
+      const text = last?.type === 'assistant/message'
+        ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
+      const said = [text, stopped].filter(Boolean).join('\n\n')
+      this.host.store.atomic(() => {
+        const before = latestReport(current)?.summary ?? ''
+        const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })
+        this.armWake(ticket.id)
+        // What it says of a wake alone stays as the ticket's latest report.
+        if (!stopped && onlyWoken(current, this.personal.get(ticket.id))) return
+        // A quiet final after orchestrator_report is not a new status or an empty handoff.
+        if (said) this.relay(resultRelay(updated, 'waiting', said))
+        else if (!before.trim()) {
+          this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
+        }
+      })
+    } finally { this.releaseIdleTurn(ticket.id, agent) }
   }
   /**
    * Arms the wake of a ticket (see `wakeQueued`) when `executor.wake` or `executor.wakeMinutes` is set: at each launch, and at
@@ -1402,53 +1724,189 @@ export class DshExecutor implements Executor {
   }
   /**
    * One look of an open ticket's wake, which looks again every `WAKE_CHECK_MS` until the ticket ends: it runs the `executor.wake`
-   * command and tells the worker what the command says changed since the last look that told it (`readWake`). Its message is an
-   * Input, which reaches a worker at work at its next step and opens a turn for an idle one, also while its subagents and shell
-   * jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting report with nothing
-   * of the worker's running, the Input says that instead.
+   * command and routes what the command says changed since the last look that routed it (`readWake`). A line ending with
+   * ` [sender=<id>]` whose sender it can reach goes to that subagent through DSH, resuming it with its history; the rest is an
+   * Input of the worker, which reaches a worker at work at its next step and opens a turn for an idle one, also while its
+   * subagents and shell jobs work; it states what changed, never what to do. Once `executor.wakeMinutes` passed since a waiting
+   * report with nothing of the worker's running, the Input says that instead.
    *
-   * It does not look while the worker could not hear of a change or need not yet: an Input is on its way, the worker handed off
-   * to a person, or its turn waits for the model provider. What changed meanwhile comes in one message after that, since only
-   * a message moves the cursor on. A command that fails is told to the worker once it failed for `WAKE_FAILED_MS`.
+   * It does not look while the worker handed off to a person: the cursor stays as it was, and the first look after the person's
+   * message routes everything since, writers' lines included. It looks while an Input is on its way, or the worker's turn waits
+   * for the model provider or a transient backoff: a sender line goes to its writer then, and only the worker's own lines wait
+   * in `wakeHeld` while it cannot hear an Input, in one message. A sender line whose ticket holds no normal worker slot while
+   * its worker is idle waits for one: the look reserves a normal slot and holds it while the writer works, or defers the whole
+   * look until one is free, including while the ticket runs only in a person's extra slot. Held lines keep the newest that fit
+   * with the footer in `WAKE_CHARS` and say how many older ones were left out. A command that fails is told to the worker once
+   * it failed for `WAKE_FAILED_MS`. A look whose cursor cannot be stored after telling a writer remembers those lines, so its
+   * retry does not tell them again.
    */
   private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
-    const cursor = KV.executor.wakeCursor(ticketId), { wake: command, wakeMinutes } = this.host.store.settings().executor
+    const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
+    const { wake: command, wakeMinutes } = this.host.store.settings().executor
     const open = this.host.store.tickets.get(ticketId)
     if (!open || !liveTicket(open) || (!command.trim() && !wakeMinutes)) {
-      this.host.store.delete(cursor); this.wakeFails.delete(ticketId)
+      this.host.store.delete(cursor); this.host.store.delete(heldKey); this.wakeFails.delete(ticketId)
+      this.wakeWaiting.delete(ticketId); this.clearTold(ticketId)
       return
     }
-    const hears = (): Ticket => {
+    const hearing = (): { ticket: Ticket; assignment: Assignment; blocked: boolean } => {
       const ticket = this.host.store.tickets.get(ticketId), assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
-      if (!ticket || !assignment || ticket.undelivered.length || handedOff(ticket) || this.resuming.has(assignment.id)
-        || this.cooling.has(assignment.id) || this.host.closing()) throw new Later('The worker hears of no change now')
-      return ticket
+      if (!ticket || !assignment || this.host.closing() || handedOff(ticket)) throw new Later('The worker hears of no change now')
+      const blocked = !!ticket.undelivered.length || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
+      return { ticket, assignment, blocked }
     }
-    const waiting = wakeMinutes ? await this.waitingSince(hears()) : undefined
-    const read = command.trim() ? await this.readWake(hears(), command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
+    const first = hearing()
+    const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
       ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
-    hears()
-    const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
-    const failure = read && 'error' in read ? read.error : undefined
-    const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
-    if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
-    let text: string | undefined
-    if (read && 'changes' in read && read.changes) {
-      text = `The deployment's wake check (executor.wake) found, at ${at}:\n`
-        + (read.changes.length <= WAKE_CHARS ? read.changes : `${read.changes.slice(0, WAKE_CHARS)}…`)
-    } else if (fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
-      fails.told = true
-      text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
-    } else if (waiting && past(waiting, wakeMinutes * 60_000)) {
-      text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
+    const { ticket, assignment, blocked } = hearing()
+    const changes = read && 'changes' in read ? read.changes : undefined
+    const senderLines = !!changes && changes.split('\n').some(line => WAKE_SENDER.test(line))
+    let lease: SlotLease | undefined
+    let sender: { signal: AbortSignal; done: () => void } | undefined
+    const told: string[] = []
+    try {
+      const live = (): Ticket => {
+        const current = this.host.store.tickets.get(ticketId)
+        if (this.host.closing() || !current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id || handedOff(current)) {
+          throw new Later('The worker hears of no change now')
+        }
+        return current
+      }
+      // A writer route needs the ticket's own normal slot; share the slot its running worker holds, or admit this look
+      // through the normal wake queue when it has none. A slotless direct turn may end while a lookup or cold admission
+      // awaits, so recheck admission before sending and defer when no normal slot is free.
+      const admit = () => {
+        const current = live()
+        if (this.slots.extraOnly(ticketId)) throw new Later('No worker slot is free')
+        if (lease?.active) return
+        lease = this.running(current) ? this.slots.share(ticketId, 'wake') : this.slots.reserve(ticketId, 'wake')
+      }
+      if (senderLines) {
+        this.wakeWaiting.add(ticketId)
+        admit()
+        sender = this.startSender(ticketId, assignment.id, admit)
+      } else this.wakeWaiting.delete(ticketId)
+      const alive = () => {
+        if ((sender?.signal.aborted ?? this.host.lifetime.aborted) || this.host.closing()) throw new Later('The worker hears of no change now')
+        live()
+      }
+      const at = now(), past = (since: string, ms: number) => Date.parse(at) - Date.parse(since) >= ms
+      const failure = read && 'error' in read ? read.error : undefined
+      const fails = failure === undefined ? undefined : this.wakeFails.get(ticketId) ?? { since: at }
+      if (fails) this.wakeFails.set(ticketId, fails); else this.wakeFails.delete(ticketId)
+      const pending = this.host.store.get(heldKey)
+      const held = [...(pending?.lines ?? [])]
+      let footer = pending?.footer
+      if (changes) {
+        const routed = await this.tellChanges(ticketId, changes, at, this.rememberedTold(ticketId), sender?.signal ?? this.host.lifetime, told, alive, admit)
+        if (routed.lines.length) {
+          held.push(...routed.lines)
+          footer = routed.footer ?? footer
+        }
+      }
+      alive()
+      // Once a sender route is admitted, hold the worker's slot for the resumed background work even if storing the cursor fails.
+      if (senderLines && !this.running(ticket)) this.holdBackground(ticketId)
+      const fit = wakeFit(held, footer, pending?.older ?? 0)
+      const hasHeld = fit.lines.length > 0 || fit.older > 0
+      const deliver = !blocked && hasHeld
+      let text: string | undefined
+      if (deliver) {
+        text = wakeText(at, fit)
+      } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
+        fails.told = true
+        text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
+      } else if (!blocked && wakeMinutes) {
+        const current = this.host.store.tickets.get(ticketId)
+        const waiting = current ? await this.waitingSince(current) : undefined
+        alive()
+        if (waiting && past(waiting, wakeMinutes * 60_000)) {
+          text = `${wakeMinutes} minutes (executor.wakeMinutes) have passed since your last turn ended, by ${waiting}; no subagent or shell job of yours runs now.`
+        }
+      }
+      this.host.store.atomic(() => {
+        if (read && 'cursor' in read) {
+          this.host.store.set(cursor, read.cursor)
+          this.host.store.delete(KV.executor.wakeTold(ticketId))
+        }
+        if (!deliver && hasHeld) this.host.store.set(heldKey, { lines: fit.lines, ...(fit.older ? { older: fit.older } : {}),
+          ...(fit.footer ? { footer: fit.footer } : {}) })
+        else this.host.store.delete(heldKey)
+        if (text) this.host.engine.note(ticketId, text, 'wake')
+        if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
+      })
+      if (read && 'cursor' in read) this.wakeTold.delete(ticketId)
+      this.wakeWaiting.delete(ticketId)
+      // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
+      if (fails) throw new Error(failure)
+    } catch (error) {
+      const deferred = sender?.signal.aborted ? sender.signal.reason : undefined
+      const later = deferred instanceof Later ? deferred : undefined
+      if (told.length) this.keepTold(ticketId, told)
+      if (sender?.signal.aborted && !later) this.wakeWaiting.delete(ticketId)
+      if (sender?.signal.aborted && !(error instanceof Later)) throw later ?? new Later('The worker hears of no change now')
+      throw error
+    } finally {
+      sender?.done()
+      if (lease) this.slots.release(lease)
     }
-    this.host.store.atomic(() => {
-      if (read && 'cursor' in read) this.host.store.set(cursor, read.cursor)
-      if (text) this.host.engine.note(ticketId, text, 'wake')
-      if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
-    })
-    // The effect retries after `WAKE_CHECK_MS` too, and its health shows people why the check fails.
-    if (fails) throw new Error(failure)
+  }
+  /**
+   * Holds `ticketId`'s normal worker slot while subagents or shell jobs a wake resumed run for its idle worker, until that
+   * work ends, the worker runs again, or its Assignment ends, as a post-turn look does (at most `BACKGROUND_LIMIT_MS`).
+   * Jobs the worker left to a person hold no slot, so they do not extend this look.
+   */
+  private holdBackground(ticketId: string): void {
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    if (!agent) return
+    this.slots.holdTurn(ticketId)
+    this.settling.get(ticketId)?.abort()
+    const look = new AbortController()
+    this.settling.set(ticketId, look)
+    const timer = setTimeout(() => { look.abort() }, BACKGROUND_LIMIT_MS)
+    timer.unref?.()
+    const left = this.left.get(ticketId)?.jobs
+    void this.background((async () => {
+      try { await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal]), left) }
+      finally {
+        clearTimeout(timer)
+        if (this.settling.get(ticketId) === look) this.settling.delete(ticketId)
+        this.releaseIdleTurn(ticketId, agent)
+      }
+    })())
+  }
+  /**
+   * Sends each agent named on a change line its own lines through DSH's subagents, resuming one left cold with its history,
+   * skips occurrences already told by a look whose cursor could not be stored, and returns the lines the worker still needs:
+   * those without a sender and those whose sender it could not reach, with the page footer the wake check gave them, and the
+   * lines the subagents accepted.
+   */
+  private async tellChanges(ticketId: string, changes: string, at: string, already: ReadonlyMap<string, number>, signal: AbortSignal,
+    told: string[], alive: () => void, admit: () => void): Promise<{ lines: string[]; footer?: string }> {
+    const lines = changes.split('\n')
+    const footer = lines.length > 1 && lines.at(-1) === WAKE_PAGE ? lines.pop() : undefined
+    const used = new Map<string, number>(), kept: { line: string; sender?: string }[] = [], groups = new Map<string, string[]>()
+    for (const line of lines) {
+      const seen = used.get(line) ?? 0
+      if (seen < (already.get(line) ?? 0)) { used.set(line, seen + 1); continue }
+      const sender = WAKE_SENDER.exec(line)?.[1]
+      kept.push({ line, ...(sender ? { sender } : {}) })
+      if (sender) groups.set(sender, [...groups.get(sender) ?? [], line])
+    }
+    const worker = this.host.context.agents.get(workerSessionId(ticketId) as SessionId), unreached = new Set<string>()
+    for (const [sender, said] of groups) {
+      alive()
+      try {
+        if (await tellSubagent(this.host.context, worker, sender, wakeText(at, wakeFit(said, footer)), signal, admit)) told.push(...said)
+        else unreached.add(sender)
+      } catch (error) {
+        if (signal.aborted) alive()
+        throw error
+      }
+      alive()
+    }
+    const lead = kept.filter(({ sender }) => !sender || unreached.has(sender)).map(({ line }) => line)
+    return { lines: lead, ...(footer ? { footer } : {}) }
   }
   /** When a ticket's worker was reported waiting, while that report stands and neither its turn, a subagent nor a shell job of it runs. */
   private async waitingSince(ticket: Ticket): Promise<string | undefined> {
@@ -1460,7 +1918,7 @@ export class DshExecutor implements Executor {
   }
   /**
    * One run of the wake command for `ticket`, as the finish command runs, for at most `WAKE_TIMEOUT_MS`, with `since`, the cursor
-   * its last look that told the worker printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
+   * its last look that delivered its lines printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
    * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. A metered ticket's spend so far, which the
    * gateway reads while the key stays, is in `DSH_SUPERAGENT_TOKEN_SPEND`, as the finish command gets the ticket's whole spend; one
    * the gateway cannot read within `WAKE_SPEND_MS` is left unset, as what changed matters without it.

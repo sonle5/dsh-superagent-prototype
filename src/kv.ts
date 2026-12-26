@@ -46,9 +46,13 @@ export const KV = {
   livePages: { last: family<LivePage, [ticket: string]>('live-page:') },
   /**
    * Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents;
-   * and the cursor of each open ticket's wake command, up to which its worker was told what changed.
+   * the cursor of each open ticket's wake command, up to which its lines were routed or kept; the newest lines for the worker
+   * a look kept while the worker could not hear them yet, with how many older lines were left out and the page footer; and
+   * the sender lines a look already told while its cursor could not be stored, by text and occurrence count.
    */
-  executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:'), wakeCursor: family<string, [ticket: string]>('wake-cursor:') },
+  executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:'), wakeCursor: family<string, [ticket: string]>('wake-cursor:'),
+    wakeHeld: family<{ lines: string[]; older?: number; footer?: string }, [ticket: string]>('wake-held:'),
+    wakeTold: family<[string, number][], [ticket: string]>('wake-told:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
