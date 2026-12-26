@@ -1621,6 +1621,24 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     for (const n of [8, 12, 16, 20]) await at(minute(n))
     expect(h.subagents.messages).toHaveLength(1)
   })
+  it('clears a sender-line waiting mark when its worker hands off to a person', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    const waiting = (h.runtime.executor as unknown as { wakeWaiting: Set<string> }).wakeWaiting
+    expect(waiting.has(one.ticket.id)).toBe(true)
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+    idle(one.sessionId); await h.runtime.idle()
+    await vi.waitFor(() => expect(waiting.has(one.ticket.id)).toBe(false))
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
+  })
 })
 describe('what a worker read', () => {
   const later = () => new Promise(resolve => setTimeout(resolve, 5))
@@ -1853,6 +1871,105 @@ it('ends a worker\'s turn only when the stop that ended its Assignment commits',
   expect(worker.cancel).toHaveBeenCalledOnce()
 })
 
+describe('worker slots at the limits (#869)', () => {
+  const configure = () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, wake: '', wakeMinutes: 0, maxWorkers: 1 } })
+  }
+  const table = () => (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+  const person = (id: string, root: string, text = '进展?') => {
+    h.runtime.receive(feishu(id, text, { mentions: [], root_id: root }))
+  }
+  const turnEnds = async (sessionId: string, ticketId: string) => {
+    idle(sessionId)
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(ticketId)!)?.report?.state).toBe('waiting'))
+    await h.runtime.idle()
+  }
+  const typed = (sessionId: string) => {
+    const agent = h.agents.get(sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+  }
+  const pause = (ms = 25) => new Promise(resolve => setTimeout(resolve, ms))
+  const deliveries = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
+
+  it('delivers a person\'s message ahead of a CI note queued before it', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id)
+    await h.runtime.settings.pause(true, 'panel')
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    person('20', 'om_1', '进展?')
+    h.deliveries.mockClear()
+    await h.runtime.settings.pause(false, 'panel')
+    await h.runtime.idle()
+    await vi.waitFor(() => expect(deliveries(one.sessionId)).toHaveLength(2))
+    expect(deliveries(one.sessionId).map(call => call.text)).toEqual([
+      expect.stringContaining('进展?'),
+      expect.stringContaining('CI passed on the pull request.'),
+    ])
+  })
+  it('drops an unloaded worker\'s turn when slots are next reconciled', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const slots = table()
+    expect(slots.turn(one.ticket.id)).toBe(true)
+    h.agents.delete(one.sessionId)
+    expect(slots.turn(one.ticket.id)).toBe(false)
+    expect(slots.launches()).toBeGreaterThan(0)
+    expect(h.agents.get(two.sessionId)).toBeUndefined()
+  })
+  it('releases a worker\'s slot as soon as DSH disposes its Session', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const slots = table() as unknown as { holds: Map<string, unknown>; turns: Set<string> }
+    expect(slots.turns.has(one.ticket.id)).toBe(true)
+    const agent = h.agents.get(one.sessionId)!
+    h.agents.delete(one.sessionId)
+    h.ctx.emit('agent/disposed', { agent } as never)
+    expect([slots.holds.has(one.ticket.id), slots.turns.has(one.ticket.id)]).toEqual([false, false])
+  })
+  it('records a turn a person types into a full Session without giving it a slot', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三')); await turnEnds(three.sessionId, three.ticket.id)
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    person('20', 'om_1'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    expect([table().slotOf(one.ticket.id), table().slotOf(two.ticket.id)]).toEqual(['extra', 'normal'])
+    typed(three.sessionId)
+    expect([table().turn(three.ticket.id), table().slotOf(three.ticket.id), h.runtime.executor.activeCount()]).toEqual([true, undefined, 3])
+  })
+  it('keeps a CI note queued beside a person\'s message out of the person\'s extra slot', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    await h.runtime.settings.pause(true, 'panel')
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    person('20', 'om_1', '进展?')
+    h.deliveries.mockClear()
+    await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    await pause(40)
+    expect(table().extraOnly(one.ticket.id)).toBe(true)
+    expect(deliveries(one.sessionId).filter(call => call.text.includes('CI passed'))).toHaveLength(0)
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
+  })
+  it('releases a person\'s extra slot when a host restart interrupts its turn', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    person('20', 'om_1'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    expect(table().extraOnly(one.ticket.id)).toBe(true)
+    h.runtime.executor.resume()
+    const internal = table() as unknown as { holds: Map<string, { slot: string }>; turns: Set<string> }
+    expect([internal.holds.get(one.ticket.id)?.slot ?? null, internal.turns.has(one.ticket.id)]).toEqual([null, false])
+    expect(table().extraOnly(one.ticket.id)).toBe(false)
+  })
+})
 describe('the Executor\'s parts', () => {
   it('holds one worker slot per ticket that runs or starts, and lets launches take the slots no worker or wake holds', () => {
     const slots = new WorkerSlots(() => 3)
@@ -1914,8 +2031,20 @@ describe('the Executor\'s parts', () => {
     expect(slots.extraOnly('t2')).toBe(true)
     expect(() => slots.reserve('t2', 'wake')).toThrow(Later)
     expect(() => slots.reserve('t2', 'launch')).toThrow(Later)
+    expect(() => slots.share('t2', 'wake')).toThrow(Later)
+    expect(() => slots.share('t2', 'launch')).toThrow(Later)
     slots.release(extra)
     expect(slots.used()).toBe(1)
+  })
+  it('records a turn that starts without a normal slot, without giving it one', () => {
+    const slots = new WorkerSlots(() => 1)
+    expect(slots.holdTurn('t1')).toBeDefined()
+    expect(slots.holdTurn('t2')).toBeUndefined()
+    expect([slots.turn('t1'), slots.turn('t2'), slots.slotOf('t2'), slots.used()]).toEqual([true, true, undefined, 1])
+    slots.releaseTurn('t1')
+    expect([slots.turn('t1'), slots.turn('t2'), slots.slotOf('t2')]).toEqual([false, true, undefined])
+    slots.releaseTurn('t2')
+    expect(slots.turn('t2')).toBe(false)
   })
   it('moves an extra hold to a normal slot as soon as one is free', () => {
     const slots = new WorkerSlots(() => 1)
