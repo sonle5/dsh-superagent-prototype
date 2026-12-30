@@ -5,7 +5,7 @@ export const LIMITS = {
   evalTimeoutSeconds: { min: 30, max: 600 },
   maxWorkers: { min: 1, max: 16 },
   prepareCommand: 6000,
-  finishCommand: 4000,
+  finishCommand: 6000,
   wakeCommand: 4000,
   pageCommand: 4000,
   agentCommand: 6000,

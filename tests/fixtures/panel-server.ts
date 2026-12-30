@@ -658,6 +658,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const { html, data, ...rest } = page
     return { ...view, page: { ...rest, ...query.drawing === page.drawing ? {} : { html }, ...query.at === page.at ? {} : { data } } }
   } },
+  'PUT tickets/:id/null-check-cadence': { body: true, answer: ({ body: { cluster, session, revision, fast, slow } }) =>
+    ({ cluster, session, revision: revision + 1, fast, slow }) },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
     if (!ticket) return refuse(404, 'Ticket not found')

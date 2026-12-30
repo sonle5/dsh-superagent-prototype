@@ -170,6 +170,24 @@ it('admits the panel session or the deployment native capability', async () => {
     .toMatchObject({ status: 200 })
 })
 
+it('accepts a cadence relay only via the deployment native capability and never as an unsigned panel edit', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-cadence-'))
+  cleanup.push(() => { rmSync(state, { recursive: true, force: true }) })
+  const id = 'a'.repeat(32), path = `tickets/${id}/null-check-cadence`
+  const edit = { cluster: 'west', session: 'c'.repeat(32), revision: 2, fast: 2, slow: 1 }
+  const envelope = { payload: Buffer.from('{}').toString('base64'), signature: '0'.repeat(128) }
+  const seen: unknown[] = []
+  const call = serve({ machine: { stateDir: state }, store: { tickets: { get: () => ({ id }) } },
+    livePages: { changeCadence: (ticket: string, body: unknown) => { seen.push([ticket, body]); return edit } } })
+  const headers = { 'x-dsh-superagent-native': nativeToken(state)! }
+  expect(await call('PUT', path, envelope)).toMatchObject({ status: 404 })
+  for (const invalid of [edit, { ...envelope, root: 'other' }, { ...envelope, signature: 'bad' }]) {
+    expect(await call('PUT', path, invalid, headers)).toMatchObject({ status: 400 })
+  }
+  expect(await call('PUT', path, envelope, headers)).toEqual({ status: 200, body: edit })
+  expect(seen).toEqual([[id, envelope]])
+})
+
 it('answers a prompt save that lost a race with 409, and a settings body over 128 KiB with 400', async () => {
   const saves: unknown[] = []
   const call = serve({
@@ -197,6 +215,10 @@ it('forwards management routes only to deployments registered in the local fleet
     seen.push({ method: request.method, path, orchestrator: request.headers['x-orchestrator-request'] as string | undefined,
       native: request.headers['x-dsh-superagent-native'] as string | undefined,
       body: Buffer.concat(chunks).toString('utf8') })
+    if (path?.endsWith('/live-page')) {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ live: true, canEditCadence: true }))
+      return
+    }
     if (path === '/orchestrator/api/settings/executor' && request.method === 'PUT') {
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ revision: 2, restarting: false }))
       return
@@ -249,10 +271,52 @@ it('forwards management routes only to deployments registered in the local fleet
     body: { error: 'Unknown operation' } })
   expect(await call('GET', 'deployment/sglang/nothing/here')).toEqual({ status: 404,
     body: { error: 'Unknown operation' } })
+  const ticket = 'a'.repeat(32)
+  expect(await call('PUT', `deployment/sglang/tickets/${ticket}/null-check-cadence`, {
+    session: 'b'.repeat(32), cluster: 'west', revision: 0, fast: 4, slow: 2, confirm: { ticket, fast: 9, slow: 1 },
+  })).toMatchObject({ status: 404 })
   expect(seen).toHaveLength(2)
+  const page = await call('GET', `deployment/sglang/tickets/${'a'.repeat(32)}/live-page`)
+  expect(page.body.canEditCadence).not.toBe(true)
   expect(await call('POST', 'deployments/sglang/select')).toEqual({ status: 200, body: { selected: 'sglang' } })
   expect(await call('POST', 'deployments/missing/select')).toEqual({ status: 404,
     body: { error: 'Deployment not found: missing' } })
+})
+
+it('relays only a confirmed edit from the signed-in controller panel to the remote gateway', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-panel-cadence-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const ticket = 'a'.repeat(32), path = `deployment/demo/tickets/${ticket}/null-check-cadence`
+  const edit = { session: 'b'.repeat(32), cluster: 'west', revision: 0, fast: 4, slow: 2 }
+  const confirmed = { ...edit, confirm: { ticket, fast: 9, slow: 1 } }
+  const writes: unknown[] = []
+  const gateway = createServer(async (req, res) => {
+    if (req.headers['x-dsh-superagent-native'] !== 'gateway-session' || req.headers.cookie) {
+      res.writeHead(401).end('{}'); return
+    }
+    if (req.url === '/gateway/api/fleet') {
+      res.writeHead(200).end(JSON.stringify({ organization: 'example', login: 'member', deployments: [
+        { id: 'demo', profile: 'demo', repository: 'example/demo' }] })); return
+    }
+    if (req.method !== 'PUT' || req.url !== `/gateway/api/${path}`) { res.writeHead(404).end('{}'); return }
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(Buffer.from(chunk))
+    writes.push(JSON.parse(Buffer.concat(chunks).toString()))
+    res.writeHead(200).end(JSON.stringify({ ...edit, revision: 1 }))
+  })
+  await new Promise<void>(resolve => gateway.listen(0, '127.0.0.1', resolve))
+  cleanup.push(() => { gateway.close() })
+  writeFileSync(join(state, 'gateway.json'), JSON.stringify({ version: 1,
+    url: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`, token: 'gateway-session' }), { mode: 0o600 })
+  const panel = serveControl(state)
+  expect((await serveControl(state, '127.0.0.1', () => 401)('PUT', path, confirmed)).status).toBe(401)
+  expect((await panel('PUT', path, confirmed, { origin: 'https://example.invalid' })).status).toBe(403)
+  expect((await panel('PUT', path, confirmed, { 'x-dsh-superagent-native': nativeToken(state)! })).status).toBe(404)
+  expect((await panel('PUT', path, edit)).status).toBe(400)
+  expect((await panel('PUT', path, { ...confirmed, confirm: { ...confirmed.confirm, ticket: 'c'.repeat(32) } })).status).toBe(409)
+  expect(writes).toHaveLength(0)
+  expect(await panel('PUT', path, confirmed, { origin: 'http://127.0.0.1:3082' })).toEqual({ status: 200, body: { ...edit, revision: 1 } })
+  expect(writes).toEqual([confirmed])
 })
 
 it('keeps the controller loopback-only and serves its registry without a local runtime', async () => {

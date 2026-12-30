@@ -8,7 +8,7 @@ import { apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import { nativeSessionId, workerTicket } from '../src/client/native-id.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
-import { all, at, click, find, mount, settle, text, translator, usePanel } from './fixtures/panel.tsx'
+import { all, at, click, field, find, mount, settle, text, translator, type as enter, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -64,6 +64,82 @@ it('draws a page in frames without an origin or an address, tells it its data an
   // Another window's message is no message of the page.
   await say({ id: 4, method: 'ui/initialize' }, window)
   expect(sent).toHaveBeenCalledTimes(2)
+})
+
+const session = 'a'.repeat(32)
+const edit = { method: 'ui/notifications/open-null-check-cadence', params: { cluster: 'west' } }
+const changes = () => server.requests.filter(r => r.method === 'PUT' && r.path.endsWith('/null-check-cadence'))
+const compiler = (revision = 0, state = 'connected'): LivePage => ({ ...PAGE, at: String(revision), data: { clusters: [
+  { name: 'west', state, error: null, facts: { null_cadence: { editable: true, revision, session, fast: 9, slow: 1,
+    choices: { fast: [1, 2, 4, 9], slow: [1, 2, 4] } } } },
+] } })
+
+it('lets the frame ask for the editor, never choose values or apply them', async () => {
+  await open('edit', { live: true, page: compiler(), canEditCadence: true })
+  const sent = vi.spyOn(frame()!.contentWindow!, 'postMessage')
+  await say({ method: 'ui/notifications/initialized' })
+  await say(edit, window)
+  await say({ ...edit, params: { cluster: 'east' } })
+  expect(all('[role=dialog]')).toHaveLength(0)
+  await say({ ...edit, params: { cluster: 'west', fast: 1, slow: 4, revision: 3, apply: true } })
+  expect(changes()).toHaveLength(0)
+  expect(field<HTMLSelectElement>(zh.cadenceFast).value).toBe('9')
+  expect(field<HTMLSelectElement>(zh.cadenceSlow).value).toBe('1')
+  expect(find(zh.cadenceApply).hasAttribute('disabled')).toBe(true)
+  await enter(field(zh.cadenceFast), '2')
+  await click(zh.cadenceApply)
+  expect(changes()).toHaveLength(0)
+  await click(zh.cancel)
+  expect(changes()).toHaveLength(0)
+  await say(edit)
+  await enter(field(zh.cadenceSlow), '4')
+  await click(zh.cadenceApply)
+  expect(changes()).toHaveLength(0)
+  expect(text()).toContain('west')
+  expect(text()).toContain(zh.cadenceSteering)
+  expect(text()).toContain(zh.cadencePrevious.replace('{value}', zh.cadenceEvery))
+  expect(field<HTMLSelectElement>(zh.cadenceSlow).disabled).toBe(true)
+  await click(zh.confirm)
+  expect(changes()).toMatchObject([{ body: { cluster: 'west', session, revision: 0, fast: 9, slow: 4,
+    confirm: { ticket: 'edit', fast: 9, slow: 1 } } }])
+  expect(sent.mock.lastCall![0]).toMatchObject({ params: { structuredContent: { clusters: [{ facts: {
+    null_cadence: { fast: 9, slow: 4, revision: 1 } } }] } } })
+  expect(all('[role=dialog]')).toHaveLength(0)
+  await poll()
+  await say(edit)
+  expect(field<HTMLSelectElement>(zh.cadenceSlow).value).toBe('4')
+  await enter(field(zh.cadenceSlow), '2')
+  await click(zh.cadenceApply)
+  server.livePages.edit!.page = compiler(2)
+  await poll()
+  expect(find(zh.confirm).hasAttribute('disabled')).toBe(true)
+  expect(changes()).toHaveLength(1)
+  expect(text()).toContain(zh.cadenceStale)
+})
+
+it('refuses to open on a stale, finished, or read-only page and keeps failed edits out of the reading', async () => {
+  await open('locked', { live: true, page: compiler() })
+  await say({ method: 'ui/notifications/initialized' })
+  for (const state of [{}, { canEditCadence: true, error: 'offline' }, { canEditCadence: true, live: false },
+    { canEditCadence: true, page: compiler(2, 'unavailable') }]) {
+    server.livePages.locked = { live: true, page: compiler(), ...state }
+    await poll()
+    await say(edit)
+    expect(all('[role=dialog]')).toHaveLength(0)
+  }
+  server.livePages.locked = { live: true, page: compiler(3), canEditCadence: true }
+  await poll()
+  await say(edit)
+  await enter(field(zh.cadenceSlow), '2')
+  await click(zh.cadenceApply)
+  expect(changes()).toHaveLength(0)
+  server.down = true
+  await click(zh.confirm)
+  server.down = false
+  expect(all('[role=dialog] [role=alert]')).toHaveLength(1)
+  await click(zh.cancel)
+  await say(edit)
+  expect(field<HTMLSelectElement>(zh.cadenceSlow).value).toBe('1')
 })
 
 it('gives new data to the page on screen, draws a new page in a new frame, and asks only for what it lacks', async () => {
