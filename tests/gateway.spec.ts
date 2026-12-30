@@ -1,4 +1,5 @@
 import { createServer, type Server } from 'node:http'
+import { generateKeyPairSync, verify } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -299,6 +300,82 @@ it('signs in a GitHub organization member and forwards one deployment management
   expect(await gateway.call('GET', '/gateway/api/fleet', undefined, { cookie: cookie!, origin: 'https://evil.example' }))
     .toMatchObject({ status: 403, body: { error: 'Same-origin gateway request required' } })
   expect(fetcher).toHaveBeenCalledTimes(4)
+})
+
+it('signs only an owner’s current, explicit cadence edit for the native controller', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-gateway-cadence-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const ticket = 'a'.repeat(32), path = `/gateway/api/deployment/sglang/tickets/${ticket}`
+  const token = nativeToken(join(state, 'sglang-state'))!
+  const policy = { session: 'b'.repeat(32), revision: 1, fast: 9, slow: 1, editable: true,
+    choices: { fast: [1, 2, 4, 9], slow: [1, 2, 4] } }
+  const edit = { cluster: 'west', session: policy.session, revision: 1, fast: 4, slow: 2 }
+  const requests: { payload: string; signature: string }[] = []
+  let live = true, wrong = false, finalRunning = false, age = 0
+  const target = await listen(async (req, res) => {
+    if (req.headers['x-dsh-superagent-native'] !== token) { res.writeHead(401).end(); return }
+    if (req.url === `/orchestrator/api/tickets/${ticket}/live-page` && req.method === 'GET') {
+      res.writeHead(200).end(JSON.stringify({ live, canEditCadence: true, page: { at: new Date(Date.now() - age).toISOString(), data: {
+        clusters: [{ name: 'west', state: 'connected', error: null, facts: { null_cadence: policy, final_running: finalRunning } }] } } }))
+      return
+    }
+    if (req.url === `/orchestrator/api/tickets/${ticket}/null-check-cadence` && req.method === 'PUT') {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      requests.push(JSON.parse(Buffer.concat(chunks).toString()))
+      res.writeHead(200).end(JSON.stringify({ ...edit, revision: wrong ? 3 : 2 }))
+      return
+    }
+    res.writeHead(404).end('{}')
+  })
+  registry(state, target.url)
+  const gateway = await serveGateway(state, gatewayFetch())
+  const session = await gateway.call('POST', '/gateway/api/session', { device_code: 'device-code' })
+  const native = { 'x-dsh-superagent-native': session.body.nativeToken as string }
+  const browser = { cookie: session.setCookie!.split(';')[0]! }
+  const get = async (headers: Record<string, string>) => (await gateway.call('GET', `${path}/live-page`, undefined, headers)).body
+  const save = (body: object) => gateway.call('PUT', `${path}/null-check-cadence`, body, native)
+  expect((await get(native)).canEditCadence).not.toBe(true)
+  expect((await save(edit)).status).toBe(403)
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  const keyDir = join(state, 'null-cadence', 'member')
+  mkdirSync(keyDir, { recursive: true, mode: 0o700 })
+  const keyFile = join(keyDir, 'sglang.pem')
+  writeFileSync(keyFile, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 })
+  const other = await serveGateway(state, gatewayFetch(true, 'someone-else'))
+  const visitor = await other.call('POST', '/gateway/api/session', { device_code: 'other' })
+  expect((await other.call('PUT', `${path}/null-check-cadence`, edit,
+    { 'x-dsh-superagent-native': visitor.body.nativeToken as string })).status).toBe(404)
+  expect((await get(browser)).canEditCadence).not.toBe(true)
+  expect((await get(native)).canEditCadence).toBe(true)
+  expect((await gateway.call('PUT', `${path}/null-check-cadence`, edit, browser)).status).toBe(403)
+  expect((await gateway.call('PUT', `${path.replace('sglang', 'missing')}/null-check-cadence`, edit, native)).status).toBe(404)
+  for (const change of [{ actor: 'member' }, { fast: true }, { slow: 9 }, { revision: -1 }, { cluster: 'a;b' },
+    { session: 'other' }, { root: 'another' }, { signature: 'mine' }]) expect((await save({ ...edit, ...change })).status).toBe(400)
+  for (const change of [{ cluster: 'east' }, { revision: 0 }, { fast: 9, slow: 1 }, { session: 'd'.repeat(32) }]) {
+    expect((await save({ ...edit, ...change })).status).toBe(409)
+  }
+  age = 121_000
+  expect((await get(native)).canEditCadence).not.toBe(true)
+  expect((await save(edit)).status).toBe(409)
+  age = 0
+  finalRunning = true
+  expect((await save(edit)).status).toBe(409)
+  finalRunning = false
+  live = false
+  expect((await get(native)).canEditCadence).not.toBe(true)
+  expect((await save(edit)).status).toBe(409)
+  expect(requests).toHaveLength(0)
+  live = true
+  const saved = await save(edit)
+  expect(saved.body).toEqual({ ...edit, revision: 2 })
+  expect(requests).toHaveLength(1)
+  const { payload, signature } = requests[0]!
+  const raw = Buffer.from(payload, 'base64')
+  expect(verify(null, raw, publicKey, Buffer.from(signature, 'hex'))).toBe(true)
+  expect(JSON.parse(raw.toString())).toEqual({ purpose: 'null-check-cadence/v1', actor: 'member', ticket, ...edit, issued: expect.any(Number) })
+  wrong = true
+  expect((await save(edit)).status).toBe(502)
 })
 
 it('forwards native API and WebSocket traffic through one deployment route', async () => {

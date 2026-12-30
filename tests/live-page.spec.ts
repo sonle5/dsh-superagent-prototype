@@ -45,6 +45,98 @@ beforeEach(async () => {
 })
 afterEach(async () => { vi.useRealTimers(); await h.stop() })
 
+const cadence = { cluster: 'west', session: 'd'.repeat(32), revision: 2, fast: 4, slow: 2 }
+const policy = { session: cadence.session, revision: 2, fast: 9, slow: 1, editable: true, choices: { fast: [1, 2, 4, 9], slow: [1, 2, 4] } }
+const printed = (state = 'connected', current = policy) => ({ title: 'Compiler', html: '<p>tiers</p>', data: {
+  clusters: [{ name: 'west', state, error: null, facts: { null_cadence: current } }] } })
+const signed = (ticket: string, change: object = {}) => ({
+  payload: Buffer.from(JSON.stringify({ purpose: 'null-check-cadence/v1', actor: 'member', ...cadence, ticket,
+    issued: Math.floor(Date.now() / 1000), ...change })).toString('base64'), signature: '0'.repeat(128),
+})
+
+it('relays the signed cadence only at the current Ticket and refreshes the live page after a confirmed edit', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下标题'))
+  await view(ticket.id)
+  await runs[0]!.print(printed())
+  const envelope = signed(ticket.id)
+  const edit = () => h.runtime.livePages.changeCadence(ticket.id, envelope)
+  const answer = edit()
+  await vi.waitFor(() => expect(runs).toHaveLength(2))
+  expect(runs[1]!.env).toMatchObject({ DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_CADENCE: 'west',
+    CADENCE_PAYLOAD: envelope.payload, CADENCE_PROOF: envelope.signature })
+  await expect(edit()).rejects.toThrow(/refresh/i)
+  after(1)
+  await runs[1]!.print({ ...cadence, revision: 3, actor: 'member', issued: START / 1000, epochs: { fast: 3, slow: 3 }, signature: 'never returned' })
+  expect(await answer).toEqual({ ...cadence, revision: 3 })
+  expect(runs).toHaveLength(3)
+  expect(runs[2]!.env).not.toHaveProperty('CADENCE_PROOF')
+  await runs[2]!.print(printed('connected', { ...policy, revision: 3, fast: 4, slow: 2 }))
+  await expect(edit()).rejects.toThrow(/refresh/i)
+  expect(runs).toHaveLength(3)
+})
+
+it('rejects a stale, unavailable, foreign or unchanged cadence without running the profile', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下标题'))
+  const edit = (change = {}) => h.runtime.livePages.changeCadence(ticket.id, signed(ticket.id, change))
+  await expect(edit()).rejects.toThrow()
+  await view(ticket.id)
+  await runs[0]!.print(printed())
+  for (const change of [{ ticket: 'a'.repeat(32) }, { cluster: 'east' }, { revision: 3 }, { session: 'b'.repeat(32) },
+    { fast: 9, slow: 1 }, { fast: true }, { issued: 1 }, { issued: Math.floor(Date.now() / 1000) + 30 },
+    { root: 'other' }]) await expect(edit(change)).rejects.toThrow()
+  expect(runs).toHaveLength(1)
+  after(60); await view(ticket.id)
+  await runs[1]!.print(printed('unavailable'))
+  await expect(edit()).rejects.toThrow()
+  after(120); await view(ticket.id)
+  await runs[2]!.print(printed('connected', { ...policy, editable: false }))
+  await expect(edit()).rejects.toThrow()
+  after(180); await view(ticket.id)
+  await runs[3]!.print(printed())
+  after(240); await view(ticket.id)
+  await runs[4]!.fail('unavailable')
+  await expect(edit()).rejects.toThrow()
+  expect(runs).toHaveLength(5)
+})
+
+it('does not trust a cached cadence after an empty refresh, a changed profile or an ended Ticket', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下标题'))
+  const edit = () => h.runtime.livePages.changeCadence(ticket.id, signed(ticket.id))
+  await view(ticket.id)
+  await runs[0]!.print(printed())
+  after(60); await view(ticket.id)
+  await runs[1]!.print('')
+  expect((await view(ticket.id)).canEditCadence).toBe(false)
+  const attempt = edit().catch(error => error)
+  expect(runs).toHaveLength(2)
+  expect(await attempt).toMatchObject({ message: expect.stringMatching(/refresh/i) })
+  after(120); await view(ticket.id)
+  await runs[2]!.print(printed())
+  executor({ page: 'different command' })
+  await expect(edit()).rejects.toThrow(/refresh/i)
+  expect(scripts).not.toContain('different command')
+  executor({ page: COMMAND })
+  h.runtime.engine.stopTicket(ticket.id)
+  await vi.waitFor(() => expect(runs).toHaveLength(4))
+  await runs[3]!.print(printed())
+  await expect(edit()).rejects.toThrow(/refresh/i)
+  expect(runs).toHaveLength(4)
+})
+
+it.each(['wrong response', 'command failure'])('never reports a cadence save on %s, and rereads before another attempt', async mode => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下标题'))
+  await view(ticket.id)
+  await runs[0]!.print(printed())
+  const edit = h.runtime.livePages.changeCadence(ticket.id, signed(ticket.id))
+  const rejected = expect(edit).rejects.toThrow(/not confirmed/i)
+  await vi.waitFor(() => expect(runs).toHaveLength(2))
+  if (mode === 'wrong response') await runs[1]!.print({ ...cadence, revision: 5, actor: 'member', issued: START / 1000 })
+  else await runs[1]!.fail('private error must not reach the editor')
+  await rejected
+  expect(runs).toHaveLength(3)
+  await runs[2]!.print(printed())
+})
+
 it('answers every viewer at once from one read, and starts the next one a minute after it ended', async () => {
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下标题'))
   // The first answer waits for no command: it says that a page may come.

@@ -488,6 +488,11 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-field-segmented { max-width: 240px; }
 .dt-live-frame { display: block; flex: none; width: 100%; border: 0; }
 .dt-live-frame[data-old] { opacity: 0.5; }
+.dt-cadence .dt-modal-body, .dt-cadence label { display: grid; gap: 12px; font-size: 14px; line-height: 21px; }
+.dt-cadence label { gap: 4px; }
+.dt-cadence p { margin: 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-secondary); }
+.dt-cadence [role=alert] { color: var(--dsw-alias-state-error-primary); }
+.dt-cadence .dt-modal-footer { flex-wrap: wrap; }
 .dt-live-tab { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 12px; padding: 16px 20px 32px; color: var(--dsw-alias-label-primary); }
 .dt-live-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 14px; background: transparent; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
 .dt-live-open:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }

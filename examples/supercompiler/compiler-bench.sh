@@ -1,9 +1,5 @@
 set -eu
-# compiler-bench for the Ticket's agent and its subagents (executor.commands, sonle5/nexus-compiler#869): one command of
-# compiler-bench in a connected cluster's nexus-compiler pod, at the Ticket's session root, with this call's standard input,
-# output and exit status. A submit gives the pod the calling agent's DSH_SESSION_ID and returns once its detached run starts.
-# Without --cluster it runs on the cluster .compiler-bench.json records, and `view` prints the page of every connected cluster,
-# with the budget pool summed over them on top.
+# A submit returns once its detached run starts. Without --cluster, view reads all clusters.
 fail() { echo "compiler-bench: $*" >&2; exit 2; }
 M=${DSH_SUPERAGENT_DIR:-}/.compiler-bench.json I=${DSH_SUPERAGENT_CLUSTERS:-$HOME/.kube/clusters.json} NAME=
 [ -f "$M" ] || fail "no .compiler-bench.json: this shell is of no Ticket with a session"
@@ -11,7 +7,13 @@ export KUBECONFIG=${DSH_SUPERAGENT_KUBECONFIG:-$HOME/.kube/clusters}
 [ "${1:-}" != --cluster ] || [ $# -lt 3 ] || { NAME=$2; shift 2; }
 case ${1:-} in ''|--cluster) fail "usage: compiler-bench [--cluster NAME] COMMAND [ARGUMENT...]";; esac
 eval "$(jq -r '@sh "ROOT=\(.root) CTX=\(.context//"") NS=\(.namespace//"") ON=\(.cluster//"")"' "$M")"
+[ "$ROOT" = "/data/sc-run/supercompiler/$DSH_SUPERAGENT_NAME" ] || fail 'wrong Ticket root'
 COMMAND=$1; shift
+case $COMMAND in
+  null-check-cadence) fail 'only a person can change Null check cadence on the live page';;
+  view|page|status|snapshot|where-time|follow|lock|changes|test|capacity) ;;
+  *) for arg; do case ${arg%%=*} in --r|--ro|--roo|--root) fail 'use this Ticket for changes';; esac; done;;
+esac
 
 if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
   # Another session's root (--root) has that session's budget.
@@ -37,7 +39,11 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
     if [ -f "$T/$n.page" ]; then
       pages=$((pages + 1))
       cat "$T/$n.page"
-      awk -v name="$name" 'NR == 1 && /no session is here/ { said = "no session" } !said && /^- Budget: / { said = $3 "\t" ($5 + 0) }
+      awk -v name="$name" 'NR==1 && /no session is here/ { said="no session" }
+        !said && /^- Budget: / {
+          said=$3 "\t" ($5+0)
+          if ($10 ~ /^-?[0-9]+[.][0-9]+$/ && $14=="booked;") said=said "\t" $10
+        }
         END { print name "\t" (said ? said : "not found on its page") }' "$T/$n.page" >>"$T/spent"
     else
       # kubectl's last line only repeats the exit status, and an error may hold a machine's address.
@@ -49,14 +55,22 @@ if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then
   # What a cluster not read has spent is unknown, so the rest is the least the pool has.
   awk -F '\t' -v of="$OF" '{ spent += $2; each = each (NR > 1 ? ", " : "") $1 " " $2 } $2 ~ /^not / { unread++ }
     $3 && !seen[$3]++ { budget = budget (budgets++ ? " and " : "") $3 }
+    $2!="no session" { roots++ }
+    NF==4 { free+=$4; known++ }
     END {
       if (unread == NR) printf "Budget pool%s: no spend was read", of
       else printf "Budget pool%s: %s%.1f", of, unread ? "at least " : "", spent
       if (budgets == 1) printf " of %s GPU-hours spent, %s%.1f left", budget, unread ? "at most " : "", budget - spent
       else if (unread < NR) printf " GPU-hours spent, %s", budgets ? "the pages name budgets of " budget : "the budget not recorded"
+      if (known) {
+        free-=(roots-1)*budget
+        if (known!=roots || budgets!=1) printf ", unbooked unknown"
+        else if (free<0) printf ", about %.1f overcommitted", -free
+        else printf ", about %.1f unbooked", free
+      }
       print "; by cluster: " each ". A page\47s own budget line counts its cluster alone."
     }' "$T/spent"
-  if [ -n "$ON" ]; then printf 'A command runs on %s, or' "$ON"; else printf 'No turn 0 was started: a command runs'; fi
+  if [ -n "$ON" ]; then printf 'A command runs on %s, or' "$ON"; else printf 'No default cluster is recorded: a command runs'; fi
   echo ' on the cluster that `compiler-bench --cluster NAME COMMAND` names.'
   cat "$T/pages"
   [ "$pages" -gt 0 ]
@@ -71,7 +85,7 @@ if [ -n "$NAME" ]; then
 elif [ -z "$CTX" ]; then
   # The reference and the help read no session, so any connected cluster answers them.
   case $COMMAND in doc|--help|-h) at '.state == "connected"';; esac
-  [ -n "$CTX" ] || fail "no turn 0 was started, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
+  [ -n "$CTX" ] || fail "no default cluster is recorded, so name a cluster: compiler-bench --cluster NAME $COMMAND, NAME one of $NAMES"
 fi
 case $COMMAND in test|capacity) ;; *) set -- --root "$ROOT" "$@";; esac  # those two take no session root
 SUBMIT='S=$1; shift; if [ -n "$S" ]; then NEXUS_COMPILER_SENDER=$S; export NEXUS_COMPILER_SENDER; fi; NEXUS_COMPILER_NO_FOLLOW=1; export NEXUS_COMPILER_NO_FOLLOW; exec "$@"'

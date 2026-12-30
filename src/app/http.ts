@@ -36,7 +36,7 @@ import { ProviderControlError, addProxyProvider, providerControl, resetProvider,
 import { LIMITS } from '../limits.ts'
 import type { LimitHolds } from './limit-holds.ts'
 import { MeterAnswer, type TicketMeters } from './ticket-meter.ts'
-import type { LivePages } from './live-page.ts'
+import { CadenceConflict, SignedCadence, type LivePages } from './live-page.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -53,7 +53,7 @@ export interface HttpHost {
   /** The Ticket meter keys this deployment's Tickets asked the gateway for. */
   readonly meters: Pick<TicketMeters, 'wants' | 'answer'>
   /** The pages this deployment's page command prints for its Tickets. */
-  readonly livePages: Pick<LivePages, 'view'>
+  readonly livePages: Pick<LivePages, 'view' | 'changeCadence'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -120,7 +120,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
-  if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
+  if (error instanceof SettingsConflict || error instanceof PromptConflict || error instanceof CadenceConflict) return [409, { error: error.message }]
   if (error instanceof ProviderControlError) return [error.status, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
@@ -289,6 +289,8 @@ function routes(runtime: HttpHost, fleet: Fleet): Routes {
     },
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'GET tickets/:id/live-page': ({ params, query }) => runtime.livePages.view(ticket(params.id), LivePageQuery.parse(query)),
+    'PUT tickets/:id/null-check-cadence': async ({ params, body }) =>
+      runtime.livePages.changeCadence(ticket(params.id), SignedCadence.parse(await body(4096))),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST tickets/:id/workspace': ({ params }) => runtime.executor.recoverWorkspace(ticket(params.id)),
@@ -450,6 +452,9 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
   const deploymentPath = /^\/orchestrator\/api\/deployment\/([a-z0-9][a-z0-9-]*)\/(.+)$/
   const forward = async (req: IncomingMessage, url: URL, id: string, suffix: string) => {
     const method = req.method ?? 'GET'
+    const cadence = method === 'PUT' && /^tickets\/[^/]+\/null-check-cadence$/.test(suffix)
+    const panel = !runtime && req.headers[INTERNAL_HEADER] === undefined
+    if (cadence && !panel) throw new RouteError(404, 'Unknown operation')
     // Fleet lifecycle belongs to the control plane. A deployment exposes only its own management API.
     if (!matchesRoute(DEPLOYMENT_ROUTES, method, suffix.split('/'))) throw new RouteError(404, 'Unknown operation')
     let target: FleetNativeTarget
@@ -458,6 +463,7 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
       if (error instanceof FleetControlError) throw new RouteError(error.status, error.message)
       throw error
     }
+    if (cadence && !target.remote) throw new RouteError(404, 'Unknown operation')
     const raw = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0)
       : await readBodyBytes(req, 4 * LIMITS.promptMaxChars.max + 4096)
     const payload = raw.toString('utf8')
@@ -477,8 +483,12 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
       throw new RouteError(502, redactSensitive(`Deployment unavailable: ${error instanceof Error ? error.message : String(error)}`))
     }
     const text = await response.text()
-    try { return { status: response.status, body: JSON.parse(response.ok ? text : redactSensitive(text)) as unknown } }
-    catch { return { status: response.status, body: { error: redactSensitive(text || response.statusText) } } }
+    try {
+      const body: unknown = JSON.parse(response.ok ? text : redactSensitive(text))
+      if ((!target.remote || !panel) && method === 'GET' && /^tickets\/[^/]+\/live-page$/.test(suffix)
+          && body && typeof body === 'object' && 'canEditCadence' in body) delete body.canEditCadence
+      return { status: response.status, body }
+    } catch { return { status: response.status, body: { error: redactSensitive(text || response.statusText) } } }
   }
   const managementRoute: ManagementRoute = {
     kind: 'prefix',
@@ -509,7 +519,8 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         // A signed-in client gets no further than the routes it may use: the gateway's own come with the native capability.
-        if ((INTERNAL_ROUTES as readonly string[]).includes(route.key) && !matchesNativeToken(stateDir, req.headers[INTERNAL_HEADER])) {
+        if (((INTERNAL_ROUTES as readonly string[]).includes(route.key) || route.key === 'PUT tickets/:id/null-check-cadence')
+            && !matchesNativeToken(stateDir, req.headers[INTERNAL_HEADER])) {
           throw new RouteError(404, 'Unknown operation')
         }
         const query = Object.fromEntries(url.searchParams)
