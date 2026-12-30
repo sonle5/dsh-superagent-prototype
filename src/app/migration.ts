@@ -1,5 +1,5 @@
 /**
- * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates supported databases in a single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
@@ -17,7 +17,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -32,8 +32,18 @@ const text = (value: unknown): string | undefined => typeof value === 'string' &
 function step<T>(record: string, work: () => T): T {
   try { return work() } catch (error) { throw new Error(`${record}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }) }
 }
+export function migrateTo12(store: Store, from: number): void {
+  if (from === 10) migrateTo11(store)
+  step('the executor settings', () => {
+    store.db.prepare(`UPDATE kv SET value = json_remove(value, '$.settings.executor.spend')
+      WHERE key GLOB ? AND CASE WHEN json_valid(value) THEN json_type(value, '$.settings.executor.spend') IS NOT NULL END`)
+      .run(`${KV.settings.version.prefix}*`)
+    store.settings()
+  })
+}
+
 /** Rewrite all schema 10 records into their schema 11 shapes in place. */
-export function migrateTo11(store: Store): void {
+function migrateTo11(store: Store): void {
   step('the settings', () => { migrateSettingsRecords(store) })
   step('the prompt versions', () => { migratePrompts(store) })
   const answers = new Map<string, string[]>()

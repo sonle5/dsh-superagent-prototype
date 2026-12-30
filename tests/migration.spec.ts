@@ -45,6 +45,54 @@ it('refuses a database older than schema 10 and asks for a new state directory',
   expect(() => new Store(path)).toThrow(/schema 9 predates schema 10, which this version cannot migrate; start with a new state directory/)
 })
 
+it('removes only executor.spend from schema 11 settings, including empty commands and earlier revisions', () => {
+  const path = join(directory, 'db.sqlite')
+  const old = new Store(path)
+  old.set('schema', 11)
+  old.set('settings-revision', 3)
+  old.set('settings-block-revision:executor', 7)
+  const executor = { tokenBudget: '.budget', model: { provider: 'local', model: 'worker' }, wakeMinutes: 60, blockedCommands: ['restricted'] }
+  const previous = { revision: 1, source: 'panel', settings: { executor: { ...executor, spend: '' } } }
+  const current = { revision: 3, source: 'panel', settings: { executor: { ...executor, spend: 'exit 42' }, paused: true } }
+  const custom = { revision: 2, settings: { executor: { commands: { spend: 'exit 1' }, page: 'exit 2' } } }
+  old.set('settings-version:1', previous)
+  old.set('settings-version:2', custom)
+  old.set('settings-version:3', current)
+  old.set('other', current)
+  old.set('prompt-version-read:keep', true)
+  old.close()
+
+  for (let open = 0; open < 2; open++) {
+    const store = new Store(path)
+    try {
+      expect(store.settings()).toMatchObject({ paused: true, executor: { ...executor, commands: {}, page: '' } })
+      expect(store.settingsHistory()).toEqual([{ ...current, settings: { executor, paused: true } }, custom, { ...previous, settings: { executor } }])
+      expect(store.get('other')).toEqual(current)
+      expect(store.get('prompt-version-read:keep')).toBe(true)
+      expect([store.get(KV.store.schema), store.get(KV.settings.revision), store.blockRevision('executor')]).toEqual([12, 3, 7])
+      expect(() => store.saveSettings(current.settings)).toThrow(/spend/)
+    } finally { store.close() }
+  }
+})
+
+it('rolls back the schema 11 upgrade when the active settings still fail validation', () => {
+  const path = join(directory, 'db.sqlite')
+  const old = new Store(path)
+  old.set('schema', 11)
+  old.set('settings-revision', 2)
+  const saved = { revision: 1, settings: { executor: { spend: 'exit 1' } } }
+  const invalid = { revision: 2, settings: { executor: { spend: '', maxWorkers: 'bad' } } }
+  old.set('settings-version:1', saved)
+  old.set('settings-version:2', invalid)
+  old.close()
+  expect(() => new Store(path)).toThrow(/unchanged at schema 11.*schema 12 failed/)
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    const read = (name: string) => JSON.parse(String(db.prepare('SELECT value FROM kv WHERE key=?').get(name)!.value))
+    expect([read('schema'), read('settings-version:1'), read('settings-version:2')]).toEqual([11, saved, invalid])
+  } finally { db.close() }
+})
+
 it('writes a schema 10 database in its current shape once, so nothing reads an older shape', () => {
   const path = join(directory, 'db.sqlite')
   const ticket = {
@@ -202,7 +250,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -476,7 +524,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
