@@ -91,13 +91,17 @@ export function jobRegistry(owner: (sessionId: string) => FakeAgent | undefined 
  * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while it lives, which a drain of
  * the Session's descendants refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one
  * before a wait for the parent's tree work returns. Interrupting a child settles it; a drain of descendants
- * injects their ends. The catalog lists every child a Session had, with its name. A message to a child that ended resumes it
- * (DSH's cold resume), and `messages` keeps each with its sender.
+ * injects their ends. The catalog lists every child a Session had, with its name; `remember` adds an event to its history,
+ * and `forget` removes one from the catalog, as a Session DSH no longer restores. A message to a child that ended resumes it
+ * (DSH's cold resume) with its history, and `messages` keeps each with its sender.
  */
 export function subagentRuntime(agents: Map<string, FakeAgent>) {
-  const children = new Map<string, { parent: string; name?: string; live: boolean; settled: PromiseWithResolvers<void> }>()
+  type Child = { parent: string; name?: string; live: boolean; settled: PromiseWithResolvers<void>; history: { type: string; data?: unknown }[] }
+  const children = new Map<string, Child>()
   const messages: { sender: string; target: string; text: string }[] = []
   const closed = new Set<string>()
+  const childAgent = (id: string, child: Child) => ({ id, status: 'running', session: { id, header: { id, parentSession: child.parent },
+    snapshotEvents: () => [...child.history], append: vi.fn((event: { type: string; data?: unknown }) => { child.history.push(event); return event }) } }) as never
   const settle = (id: string, wake = true) => {
     const child = children.get(id)
     if (!child?.live) return
@@ -128,18 +132,26 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
       const child = children.get(target)
       if (!child) throw new Error('NOT_FOUND: no such member of the tree')
       messages.push({ sender: sender.id, target, text: content.map(block => block.text).join('') })
-      if (!child.live) { child.live = true; child.settled = Promise.withResolvers<void>(); agents.set(target, { id: target, status: 'running', session: { header: { parentSession: child.parent } } } as never) }
+      child.history.push({ type: 'user/message', data: { role: 'user', content } })
+      if (!child.live) { child.live = true; child.settled = Promise.withResolvers<void>(); agents.set(target, childAgent(target, child)) }
       return `message-${messages.length}`
     }),
   }
   const spawn = (parent: string, name?: string) => {
     if (closed.has(parent)) throw new Error('DRAINING: the Session admits no new subagents')
     const id = `child-${children.size + 1}`
-    children.set(id, { parent, ...(name ? { name } : {}), live: true, settled: Promise.withResolvers<void>() })
-    agents.set(id, { id, status: 'running', session: { header: { parentSession: parent } } } as never)
+    const child: Child = { parent, ...(name ? { name } : {}), live: true, settled: Promise.withResolvers<void>(), history: [] }
+    children.set(id, child)
+    agents.set(id, childAgent(id, child))
     return id
   }
-  return { service, settle, spawn, messages, live: (id: string) => !!children.get(id)?.live }
+  const remember = (id: string, event: { type: string; data?: unknown }) => {
+    const child = children.get(id)
+    if (!child) throw new Error('NOT_FOUND: no such member of the tree')
+    child.history.push(event)
+  }
+  return { service, settle, spawn, remember, forget: (id: string) => { children.delete(id); agents.delete(id) }, messages,
+    history: (id: string) => [...children.get(id)?.history ?? []], live: (id: string) => !!children.get(id)?.live }
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */

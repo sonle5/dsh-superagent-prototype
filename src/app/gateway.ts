@@ -1,8 +1,8 @@
 /** Public, session-authenticated gateway for a server-local Superagent fleet. */
 import type { Context } from '@deepseek-ai/cordis'
 import { spawn } from 'node:child_process'
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHmac, createPrivateKey, randomBytes, sign, timingSafeEqual, type KeyObject } from 'node:crypto'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { isAbsolute, join } from 'node:path'
@@ -16,6 +16,7 @@ import { LIMITS } from '../limits.ts'
 import { SUBSCRIPTION_LOGINS, SubscriptionAccount, redactSensitive, type FleetNativeTarget } from './fleet.ts'
 import { setTicketProvider, syncProxyProviders, unsetTicketProvider, type ProxyFleet } from './providers.ts'
 import { MeterWant, TicketUsage, type MeterAnswer } from './ticket-meter.ts'
+import { CadenceEdit, ConfirmedCadence, currentCadence, freshPage } from './live-page.ts'
 
 const PREFIX = '/gateway/api'
 const COOKIE = 'dsh-superagent-gateway'
@@ -877,15 +878,58 @@ async function syncTicketMeters(registry: RegistryConfig, login: string, deploym
   }
 }
 
+/** Only the management gateway can read an owner's key, provisioned separately for this deployment. */
+function cadenceKey(stateDir: string, actor: string, deployment: DeploymentConfig): KeyObject | undefined {
+  if (deployment.ownerLogin !== undefined && deployment.ownerLogin !== actor) return undefined
+  const path = join(stateDir, 'null-cadence', actor, `${deployment.id}.pem`)
+  try {
+    const file = lstatSync(path)
+    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o077)) return undefined
+    const key = createPrivateKey(readFileSync(path))
+    return key.asymmetricKeyType === 'ed25519' ? key : undefined
+  } catch { return undefined }
+}
+
+async function saveCadence(req: IncomingMessage, deployment: DeploymentConfig, ticket: string, actor: string, key: KeyObject) {
+  if (!/^[a-f0-9]{32}$/.test(ticket)) throw new GatewayError(400, 'Invalid Ticket')
+  const { confirm, ...edit } = ConfirmedCadence.parse(await jsonBody(req))
+  const init = { redirect: 'error', signal: AbortSignal.timeout(12_000) } as const
+  try {
+    const page = await deploymentJson(deployment, `tickets/${ticket}/live-page`, init)
+    if (confirm.ticket !== ticket || !currentCadence(page, edit, confirm)) throw new GatewayError(409, 'Refresh the live page before saving')
+    const { cluster, session, revision, fast, slow } = edit
+    const raw = Buffer.from(JSON.stringify({ purpose: 'null-check-cadence/v1', actor, cluster, session, ticket,
+      revision, fast, slow, issued: Math.floor(Date.now() / 1000) }))
+    const envelope = { payload: raw.toString('base64'), signature: sign(null, raw, key).toString('hex') }
+    const result = CadenceEdit.safeParse(await deploymentJson(deployment, `tickets/${ticket}/null-check-cadence`, {
+      ...init, method: 'PUT', body: JSON.stringify(envelope),
+    }))
+    if (result.success && result.data.cluster === edit.cluster && result.data.session === edit.session
+        && result.data.revision === edit.revision + 1 && result.data.fast === edit.fast && result.data.slow === edit.slow) return result.data
+  } catch (error) {
+    if (error instanceof GatewayError && error.status === 409) throw new GatewayError(409, 'Refresh the live page before saving')
+  }
+  throw new GatewayError(502, 'Change not confirmed. Refresh the live page to check the current settings.')
+}
+
 async function forward(
   req: IncomingMessage,
   res: ServerResponse,
   deployment: RegistryConfig['deployments'][number],
   suffix: string,
+  stateDir: string,
+  nativeLogin?: string,
 ): Promise<void> {
   const method = req.method ?? 'GET'
   if (!matchesRoute(DEPLOYMENT_ROUTES, method, suffix.split('/'))) {
     json(res, 404, { error: 'Unknown operation' })
+    return
+  }
+  const [resource, ticket, operation] = suffix.split('/')
+  if (method === 'PUT' && resource === 'tickets' && operation === 'null-check-cadence') {
+    const key = nativeLogin && cadenceKey(stateDir, nativeLogin, deployment)
+    if (!nativeLogin || !key) throw new GatewayError(403, 'Null check cadence requires a configured owner controller')
+    json(res, 200, await saveCadence(req, deployment, ticket!, nativeLogin, key))
     return
   }
   const token = deploymentToken(deployment)
@@ -907,6 +951,15 @@ async function forward(
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     })
+    if (response.ok && method === 'GET' && resource === 'tickets' && operation === 'live-page') {
+      const view: unknown = await response.json()
+      if (!isRecord(view)) throw new Error('Malformed live page')
+      if (nativeLogin && /^[a-f0-9]{32}$/.test(ticket!) && freshPage(view) && cadenceKey(stateDir, nativeLogin, deployment)) {
+        view.canEditCadence = true
+      } else delete view.canEditCadence
+      json(res, response.status, view)
+      return
+    }
     res.writeHead(response.status, {
       'content-type': response.headers.get('content-type') ?? 'application/json; charset=utf-8',
       'cache-control': 'no-store',
@@ -1561,7 +1614,7 @@ export function registerGateway(
       if (deployment) {
         const target = findDeployment(registry, login, deployment[1]!)
         if (!target) throw new GatewayError(404, `Deployment not found: ${deployment[1]}`)
-        await forward(req, res, target, deployment[2]!)
+        await forward(req, res, target, deployment[2]!, stateDir, nativeLogin)
         return
       }
       throw new GatewayError(404, 'Unknown operation')

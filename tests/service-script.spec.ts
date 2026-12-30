@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+// The script and the processes it starts can exceed the 5s default timeout when the test suite runs in parallel.
+vi.setConfig({ testTimeout: 20_000 })
+
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []

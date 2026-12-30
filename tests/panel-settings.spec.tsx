@@ -52,6 +52,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await type(field<HTMLTextAreaElement>(zh.finishCommand), 'sh finish.sh')
   await type(field<HTMLInputElement>(zh.tokenBudget), 'budget.json')
   await type(field<HTMLTextAreaElement>(zh.wakeCommand), 'sh wake.sh')
+  await type(field<HTMLTextAreaElement>(zh.pageCommand), 'sh live-page.sh')
   await type(field<HTMLInputElement>(zh.wakeMinutes), '60')
   // Each command of the deployment is a field under its name, and a cleared one is removed.
   const command = (name: string) => field<HTMLTextAreaElement>(zh.agentCommand.replace('{name}', name))
@@ -67,7 +68,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' }, prepareRetries: 20, finish: 'sh finish.sh', tokenBudget: 'budget.json',
-    silenceMinutes: 60, wake: 'sh wake.sh', wakeMinutes: 60, commands: { page: 'sh page.sh' } })
+    silenceMinutes: 60, wake: 'sh wake.sh', wakeMinutes: 60, page: 'sh live-page.sh', commands: { page: 'sh page.sh' } })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual([remote('settings/eval'),
     remote('settings/executor')])
 })

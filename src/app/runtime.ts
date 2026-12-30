@@ -50,6 +50,7 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { resultReplyId } from '../core/replies.ts'
 import { LimitHolds, budgetOf, readPaused } from './limit-holds.ts'
 import { TicketMeters } from './ticket-meter.ts'
+import { LivePages } from './live-page.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -78,6 +79,8 @@ export class Runtime extends Service implements SourceHost {
   readonly limits: LimitHolds
   /** The meter keys of tickets with a token budget, which the gateway gives and ends. */
   readonly meters: TicketMeters
+  /** The pages this deployment's page command prints for the people who look at its tickets. */
+  readonly livePages: LivePages
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -152,9 +155,10 @@ export class Runtime extends Service implements SourceHost {
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+      const livePages = this.livePages = new LivePages({ context: ctx, store, machine, lifetime: this.lifetime, environment })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger), limits, meters })
+        repliedTo: trigger => repliedTo({ store, sources }, trigger), limits, meters, livePages })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -325,8 +329,8 @@ export class Runtime extends Service implements SourceHost {
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes,
-      meters } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, meters,
+      meters, livePages } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, meters, livePages,
       get limits() { return runtime.limits },
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },

@@ -31,6 +31,8 @@ A human follow-up still owned by an Executor is marked **Delivered to Ticket**, 
 
 Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
+With a live page command (`executor.page`, see [003 Execution](003-execution.md)), a Ticket's page also shows what that command prints, above **Mandate details**. The same page opens beside the conversation of the Ticket's Executor Session, from the chart button in the conversation's header.
+
 ### Shared limits
 
 While a shared limit holds a model route or the GitHub token, the Execution page shows a banner per held route, such as **Model unavailable since 10:02 (one-nexus / dsv41f)**, with its last error and **Resume now**; a GitHub token down to the reserve kept for queued writes is named there too. The Access settings show each account's credential state and, beside it, whether it can be used: **Available**, **Rate-limited, next check …** in amber, or **Failing** in red with the last error. The agent GitHub account also shows its budget, such as **@onenexus-superagent · 120/5000 left, resets 14:13**. The same holds drive the `limits` health entry, so all three places agree.
@@ -41,7 +43,7 @@ Access → Clusters lists the person's connected Kubernetes clusters, one card e
 
 - **Sources:** one card per Source with its switch, fields and verified account facts. GitHub also offers receive-all switches for new Issues, pull requests, comments and default-branch CI. Polling and read limits are under Advanced.
 - **Eval:** the Policy version and rules, followed by **On each Source** and the Eval settings. Each Source tab contains its allowed list, membership sync, admission table and bot list. Sync runs at startup and on **Sync now**. The admission table distinguishes receiving scope, sender membership and whether the message addresses the agent. Eval settings select the accept mode, timeout and assessment model.
-- **Execution:** worker model, concurrency, silent worker limit, wake timer, directory root, prepare command, prepare retries, finish command, token budget file, wake check command, the deployment's own commands and blocked commands. Clicking an available variable inserts it into the prepare command.
+- **Execution:** worker model, concurrency, silent worker limit, wake timer, directory root, prepare command, prepare retries, finish command, token budget file, wake check command, live page command, the deployment's own commands and blocked commands. Clicking an available variable inserts it into the prepare command.
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.
 
   An upgrade that changes an overridden default marks it **Default updated** (默认内容已更新). The panel compares the old and new defaults above the team's text. If the old default was not recorded, it compares the team's text with the new default instead. Choose **Keep my text** or **Use the new default**. Overrides for removed parts are listed below the tab bar and dropped on the next save.

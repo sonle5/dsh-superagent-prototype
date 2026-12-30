@@ -11,6 +11,7 @@ import type { TicketListView } from './views/tickets.ts'
 import type { ClusterConnectForm, FleetDeploymentList, FleetView } from './fleet.ts'
 import type { ProviderControlView } from './providers.ts'
 import type { MeterAnswer, MeterWant } from './ticket-meter.ts'
+import type { CadenceEdit, ConfirmedCadence, LivePageView } from './live-page.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -214,6 +215,9 @@ export interface Api {
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
+  /** `at` and `drawing` name the read and the HTML the viewer has, which the answer leaves out. */
+  'GET tickets/:id/live-page': { query?: { at?: string; drawing?: string }; response: LivePageView }
+  'PUT tickets/:id/null-check-cadence': { body: ConfirmedCadence; response: CadenceEdit }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST tickets/:id/workspace': { response: WorkspaceRecoveryView }
@@ -281,6 +285,8 @@ export const DEPLOYMENT_ROUTES = [
   'POST decisions/:id/dismiss',
   'GET tickets',
   'GET tickets/:id',
+  'GET tickets/:id/live-page',
+  'PUT tickets/:id/null-check-cadence',
   'POST tickets/:id/retry',
   'POST tickets/:id/stop',
   'POST tickets/:id/workspace',

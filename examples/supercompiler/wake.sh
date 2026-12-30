@@ -1,11 +1,10 @@
 set -eu
-# The Ticket's wake check (executor.wake, sonle5/nexus-compiler#869): what changed on every connected cluster since the last look,
-# by `compiler-bench changes`, which books nothing, and what none of their compilers can tell: the budget pool over all of them,
-# and a cluster that stopped answering. The cursor holds each cluster's own, "<the moment it read up to>-<GPU-hours spent>/<budget>".
-# Each look also writes the Ticket's token spend so far into each session, for its page and its final.
-M=$DSH_SUPERAGENT_DIR/.compiler-bench.json
-[ -f "$M" ] || { echo cursor:; exit 0; }  # prepare started no session
-ROOT=$(jq -r .root "$M") SINCE=${DSH_SUPERAGENT_WAKE_SINCE:-} T=$(mktemp -d "${TMPDIR:-/tmp}/wake.XXXXXX") n=0
+# Each Ticket has one root and one cursor per cluster: time-spent/budget.
+M=$DSH_SUPERAGENT_DIR/.compiler-bench.json SINCE=${DSH_SUPERAGENT_WAKE_SINCE:-}
+[ -f "$M" ] || { printf 'cursor:%s\n' "${SINCE:+ $SINCE}"; exit 0; }
+ROOT=$(jq -r .root "$M")
+[ "$ROOT" = "/data/sc-run/supercompiler/$DSH_SUPERAGENT_NAME" ] || { echo 'wake: wrong Ticket root' >&2; exit 1; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/wake.XXXXXX") n=0
 trap 'rm -rf "$T"' EXIT
 [ -n "$SINCE" ] || SINCE='{}'
 # Each cluster is given up after a minute, so one that hangs keeps back no other's; compiler-bench.sh says why by perl.
@@ -19,9 +18,9 @@ jq -r '.[] | [.name, .state, .context, .namespace] | @tsv' "${DSH_SUPERAGENT_CLU
 while read -r name state context namespace; do
   n=$((n + 1)); : >"$T/$n"
   [ "$state" = connected ] || continue
-  at=$(printf %s "$SINCE" | jq -r --arg name "$name" '.[$name] // empty')
+  at=$(printf %s "$SINCE" | jq -r --arg name "$name" '.[$name] // 0')
   { perl -e "$LIMIT" 60 kubectl exec --context "$context" -n "$namespace" nexus-compiler -- sh -c "$POD" sh "$ROOT" \
-      "${DSH_SUPERAGENT_TOKEN_SPEND:-}" --root "$ROOT" ${at:+--since "$at"} </dev/null >"$T/$n" 2>/dev/null || : >"$T/$n"; } &
+      "${DSH_SUPERAGENT_TOKEN_SPEND:-}" --root "$ROOT" --since "$at" </dev/null >"$T/$n" 2>/dev/null || : >"$T/$n"; } &
 done <"$T/index"
 wait
 n=0
@@ -34,14 +33,15 @@ done <"$T/index" | jq -rs --argjson since "$SINCE" '
   (map(select(.cursor) | {(.name): .cursor}) | add) as $read
   | if $read then . else "wake: no connected cluster could be read; `compiler-bench view` says why\n" | halt_error(1) end
   # A cluster that was not read keeps its last cursor, so its changes come once it answers, and is told once after ten minutes.
-  | (map({(.name): (.cursor // $since[.name])} | select(.[])) | add) as $new
+  | (map({(.name): null}) | add + $since + $read | with_entries(select(.value))) as $new
   | ([$since[] | at] | max) as $before | ([$read[] | at] | max) as $now
   | [(.[] | $since[.name] as $last | "- \(.name): " + (
         if .cursor | not then select($last and ($last | silent > $before and silent <= $now))
           | "not read since \($last | at | strftime("%H:%M")); `compiler-bench view` says why"
         else (if $before and ($last | not) then "connected since the last look"
               elif $last and ($last | silent) <= $before then "read again" else empty end),
-          (.changes[] | ltrimstr("- ")) end)),
+          # On first read recover queued replies, not historical cluster events.
+          (.changes[] | select($last or test(" \\[sender=[A-Za-z0-9_.:@-]+\\]$")) | ltrimstr("- ")) end)),
      # The marks of the budget that several clusters passed together; one alone tells its own.
      (([$new[] | split("/")[1] | select(.) | tonumber] | unique) as $budget | ($new | hours) as $spent
         | select(($budget | length) == 1 and ($spent | map(select(. > 0)) | length) > 1)

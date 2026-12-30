@@ -250,7 +250,7 @@ Protected model credentials were live-validated on 2026-11-13:
 
 ## Profile: agentic compiler runs
 
-[examples/supercompiler](../examples/supercompiler/) holds the settings of a deployment that runs nexus-compiler agentic compiler sessions from issues on a fork: the Executor, Policy, GitHub Source and prompt blocks, the Ticket prepare command, the `compiler-bench` skill, and the steps that apply it on this Droplet, with the steps only a person takes marked.
+[examples/supercompiler](../examples/supercompiler/) holds the settings of a deployment that runs nexus-compiler agentic compiler sessions from issues on a fork: the Executor, Policy, GitHub Source and prompt blocks, the Ticket prepare command, the agents' own `compiler-bench` command, and the steps that apply it on this Droplet, with the steps only a person takes marked.
 
 ## Migration and upgrades
 

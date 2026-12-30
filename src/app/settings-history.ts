@@ -9,7 +9,7 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
   | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
-  | 'prepareRetries' | 'finishCommand' | 'tokenBudget' | 'silenceMinutes' | 'wakeCommand' | 'wakeMinutes' | 'commands'
+  | 'prepareRetries' | 'finishCommand' | 'tokenBudget' | 'silenceMinutes' | 'wakeCommand' | 'wakeMinutes' | 'pageCommand' | 'commands'
   | 'blockedCommands'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
@@ -77,6 +77,7 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (before.executor.silenceMinutes !== after.executor.silenceMinutes) changes.push({ code: 'silenceMinutes', from: before.executor.silenceMinutes, to: after.executor.silenceMinutes })
   if (before.executor.wake !== after.executor.wake) changes.push({ code: 'wakeCommand' })
   if (before.executor.wakeMinutes !== after.executor.wakeMinutes) changes.push({ code: 'wakeMinutes', from: before.executor.wakeMinutes, to: after.executor.wakeMinutes })
+  if (before.executor.page !== after.executor.page) changes.push({ code: 'pageCommand' })
   if (!same(before.executor.commands, after.executor.commands)) changes.push({ code: 'commands' })
   if (!same(before.executor.blockedCommands, after.executor.blockedCommands)) changes.push({ code: 'blockedCommands', from: before.executor.blockedCommands.join(' '), to: after.executor.blockedCommands.join(' ') })
   for (const id of new Set([...Object.keys(before.sources), ...Object.keys(after.sources)])) changes.push(...sourceChanges(id, before.sources[id], after.sources[id], sources))

@@ -846,6 +846,86 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, wake, wakeMinutes, ...rest } })
   }
+  const FOOTER = 'The page as it is now: `compiler-bench view`'
+  const cold = (sessionId: string, text = 'Submitted turn 6.') => {
+    const writer = h.subagents.spawn(sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+    h.subagents.settle(writer, false)
+    return writer
+  }
+  const result = (writer: string, turn = 6) => `- work: turn ${turn}: banked +1.25% [turns.jsonl] [sender=${writer}]`
+  const minute = (n: number) => new Date(Date.parse('2026-12-17T15:31:00Z') + n * 60_000).toISOString()
+  const pause = (ms = 15) => new Promise(resolve => setTimeout(resolve, ms))
+  const heard = (sessionId: string, text: string) => h.deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId && call.text.includes(text)).length
+  /** Fails the first wake cursor write after a writer was told, as a disk error would. */
+  const failCursorOnce = () => {
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    return () => failed
+  }
+  /** Fails the first deletion of `key`, as a durable store error would. */
+  const failDeleteOnce = (key: string) => {
+    const remove = h.runtime.store.delete.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'delete').mockImplementation(((name: string) => {
+      if (!failed && name === key) { failed = true; throw new Error('delete failed') }
+      return remove(name as never)
+    }) as never)
+    return () => failed
+  }
+  /** One idle ticket waits for a slot with `lines`, one runs, and 3 launches wait: which ticket each freed slot goes to. */
+  const freedSlotGoesTo = async (lines: (writer: string) => string[]) => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const others = [await h.acceptedTicket(feishu('50', '@bot 修'))]
+    check.log.push(...lines(writer), FOOTER)
+    await at(minute(4))
+    for (let n = 1; n <= 3; n++) others.push(await h.acceptedTicket(feishu(String(50 + n), '@bot 修')))
+    const order: string[] = []
+    for (const [n, other] of others.entries()) {
+      h.runtime.engine.stopTicket(other.ticket.id); await h.runtime.idle()
+      await at(minute(8 + 4 * n))
+      const reached = h.subagents.messages.length > 0 || wakes(one.sessionId).length > 0
+      order.push(reached ? 'first ticket' : 'a new launch')
+      if (reached) break
+    }
+    return order
+  }
+  /** A ticket whose worker handed off a preview server, and a writer that has since submitted a result. */
+  const previewAndWriter = async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const server = h.jobs.run(one.sessionId, 'pnpm preview')
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Preview up' }); await h.runtime.idle()
+    idle(one.sessionId); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.jobs.service.wait).toHaveBeenCalledWith(server, expect.any(Number), one.sessionId, expect.anything()))
+    await pause()
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(1))
+    check.log.push(result(writer), FOOTER)
+    return { one, writer }
+  }
+  /** A look whose writer lookup and whose ticket's delivery prompt are held apart. */
+  const gatedLook = async (one: { sessionId: string; ticket: { id: string } }, writer: string) => {
+    h.subagents.forget(writer)
+    const listed = deferred(), prompted = deferred()
+    h.subagents.service.listDescendants.mockImplementationOnce(async () => { await listed.promise; return [] })
+    const prompt = h.runtime.sessions.prompt.bind(h.runtime.sessions)
+    vi.spyOn(h.runtime.sessions, 'prompt').mockImplementation((async (...args: Parameters<typeof prompt>) => {
+      if (args[0] === one.sessionId && !/executor\.wake/.test(args[2])) await prompted.promise
+      return prompt(...args)
+    }) as never)
+    return { listed, prompted }
+  }
   beforeEach(() => {
     Object.assign(check, { log: [], since: [], gate: undefined, error: '' })
     const spawn = h.subprocess.spawn.getMockImplementation()!
@@ -890,22 +970,61 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect(wakes(one.sessionId)).toHaveLength(3)
     expect(new Set(check.since)).toEqual(new Set(['', '0', '1', '3', '4']))
   })
-  it('looks for no change while its worker waits for a person, and tells it all of them at once after the person\'s message', async () => {
+  it('does not look while its worker has handed off to a person, and sends what changed after the person\'s message', async () => {
     wakeOn(WAKE, 0)
-    for (const [index, args] of [{ state: 'blocked', summary: 'No credentials' }, { state: 'progress', summary: 'Which one?', human_action: 'A or B?' }].entries()) {
-      const one = await h.acceptedTicket(feishu(String(10 + index), '@bot 修一'))
-      await h.runTool(one.sessionId, 'orchestrator_report', args); await h.runtime.idle()
+    const one = await h.acceptedTicket(feishu('10', '@bot 修一'))
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
+    idle(one.sessionId); await h.runtime.idle()
+    const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`), start = Date.now()
+    check.log.push('first')
+    await at(new Date(start + 3 * 60_000).toISOString())
+    check.log.push('second')
+    await at(new Date(start + 6 * 60_000).toISOString())
+    expect([check.since.length - looks, wakes(one.sessionId), h.runtime.store.get(`wake-cursor:${one.ticket.id}`),
+      h.runtime.store.get(`wake-held:${one.ticket.id}`)]).toEqual([0, [], cursor, undefined])
+    h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_10' })); await h.runtime.idle()
+    const time = new Date(start + 9 * 60_000).toISOString()
+    await at(time)
+    expect(check.since.length - looks).toBe(1)
+    expect(wakes(one.sessionId)).toEqual([['steer', found(time, 'first', 'second')]])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
+    h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
+  })
+  it('does not look after a question or a ready report, and after the person\'s message routes everything, writers\' lines included', async () => {
+    wakeOn(WAKE, 0)
+    const cases = [
+      { args: { state: 'progress' as const, summary: 'Which one?', human_action: 'A or B?' }, followed: false },
+      { args: { state: 'ready' as const, summary: 'PR ready' }, followed: true },
+    ]
+    for (const [index, item] of cases.entries()) {
+      check.log.length = 0
+      const id = String(30 + index), one = await h.acceptedTicket(feishu(id, '@bot 修一'))
+      if (item.followed) h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+      const writer = h.subagents.spawn(one.sessionId, 'writer')
+      h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+      await h.runTool(one.sessionId, 'orchestrator_report', item.args); await h.runtime.idle()
       idle(one.sessionId); await h.runtime.idle()
-      const looks = check.since.length, start = Date.now()
-      check.log.push(`first ${index}`)
+      await vi.waitFor(() => expect(h.subagents.live(writer)).toBe(false))
+      const writerLine = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+      const leadLine = `- work: turn 7: page changed ${index}`
+      const footer = 'The page as it is now: `compiler-bench view`'
+      const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`), start = Date.now()
+      check.log.push(writerLine, leadLine, footer)
       await at(new Date(start + 3 * 60_000).toISOString())
-      check.log.push(`second ${index}`)
-      await at(new Date(start + 6 * 60_000).toISOString())
-      expect([check.since.length - looks, wakes(one.sessionId)]).toEqual([0, []])
-      h.runtime.receive(feishu(String(20 + index), '用 A', { mentions: [], root_id: `om_${10 + index}` })); await h.runtime.idle()
-      const time = new Date(start + 9 * 60_000).toISOString()
+      expect({ looks: check.since.length - looks, wakes: wakes(one.sessionId),
+        writerMessages: h.subagents.messages.filter(each => each.target === writer).length, writerLive: h.subagents.live(writer),
+        cursor: h.runtime.store.get(`wake-cursor:${one.ticket.id}`), held: h.runtime.store.get(`wake-held:${one.ticket.id}`) })
+        .toEqual({ looks: 0, wakes: [], writerMessages: 0, writerLive: false, cursor, held: undefined })
+      h.runtime.receive(feishu(String(40 + index), '用 A', { mentions: [], root_id: `om_${id}` })); await h.runtime.idle()
+      const time = new Date(start + 6 * 60_000).toISOString()
       await at(time)
-      expect(wakes(one.sessionId)).toEqual([['steer', found(time, `first ${index}`, `second ${index}`)]])
+      expect(check.since.length - looks).toBe(1)
+      expect(h.subagents.messages.filter(each => each.target === writer))
+        .toEqual([{ sender: one.sessionId, target: writer, text: found(time, writerLine, footer) }])
+      expect(h.subagents.live(writer)).toBe(true)
+      expect(wakes(one.sessionId)).toEqual([['steer', found(time, leadLine, footer)]])
+      expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('3')
       h.runtime.engine.stopTicket(one.ticket.id); await h.runtime.idle()
     }
   })
@@ -993,6 +1112,22 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     expect([job, wakes(one.sessionId)]).toEqual([expect.any(String), [['queue', `60 minutes (executor.wakeMinutes) have passed since your last turn ended, `
       + `by ${reportAt}; no subagent or shell job of yours runs now.`]]])
   })
+  for (const send of [false, true]) it(`takes an elapsed timer from the writer state left by the same look: ${send}`, async () => {
+    wakeOn(WAKE, 60, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    if (send) check.log.push(result(writer))
+    await at(minute(62))
+    expect([h.subagents.live(writer), h.subagents.messages.length]).toEqual([send, Number(send)])
+    expect([heard(one.sessionId, 'no subagent or shell job of yours runs now'), h.agents.get(one.sessionId)!.status])
+      .toEqual(send ? [0, 'idle'] : [1, 'running'])
+    if (send) {
+      h.subagents.settle(writer, false); await waitUntil(() => h.runtime.executor.activeCount() === 0)
+      await at(minute(65))
+      expect(heard(one.sessionId, 'no subagent or shell job of yours runs now')).toBe(1)
+    }
+  })
   it('runs one look of a ticket\'s wake at a time, so a look whose check is slow sends what it found once', async () => {
     wakeOn(WAKE, 0)
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1008,7 +1143,7 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     gate.resolve()
     await h.runtime.idle()
     expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', 'slow')]])
-    // Its worker asks a person while the check runs: nothing is told, and what it found waits with the cursor.
+    // Its worker asks a person while the check runs: nothing is routed, and the cursor stays for the first look after the person's message.
     const later = deferred()
     check.gate = later.promise; check.log.push('late')
     vi.setSystemTime(Date.parse('2026-12-17T15:40:00Z'))
@@ -1017,7 +1152,13 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Which one?', human_action: 'A or B?' })
     later.resolve()
     await h.runtime.idle()
-    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, '1'])
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`), h.runtime.store.get(`wake-held:${one.ticket.id}`)])
+      .toEqual([1, '1', undefined])
+    h.runtime.receive(feishu('20', 'A', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await at('2026-12-17T15:43:00Z')
+    expect([wakes(one.sessionId).length, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([2, '2'])
+    expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['slow'], ['late']])
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
   })
   it('arms no wake while neither the check nor the timer is set, one set since at the next waiting report, and drops it with its ticket', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -1033,6 +1174,739 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     check.log.push('late')
     await at('2026-12-17T16:00:00Z')
     expect([wakes(one.sessionId), armed(), cursors()]).toEqual([[], false, []])
+  })
+  it('gives a writer its own result after its turn ended, resuming it with its history, and sends no copy to the lead', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer)
+    expect([h.subagents.live(writer), h.agents.has(writer)]).toEqual([false, false])
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, footer)
+    await at('2026-12-17T15:34:00Z')
+    const told = found('2026-12-17T15:34:00Z', line, footer)
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: told }])
+    expect(wakes(one.sessionId)).toEqual([])
+    expect([h.subagents.live(writer), h.agents.has(writer)]).toEqual([true, true])
+    const resumed = h.agents.get(writer) as unknown as { status: string; session: { snapshotEvents: () => unknown[] } }
+    expect(resumed.status).toBe('running')
+    expect(resumed.session.snapshotEvents()).toEqual([
+      expect.objectContaining({ type: 'assistant/message' }),
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: told }] } },
+    ])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
+  })
+  it('gives two writers with crossed results each its own, with neither result sent to the other or the lead', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const first = h.subagents.spawn(one.sessionId, 'first'), second = h.subagents.spawn(one.sessionId, 'second')
+    h.subagents.remember(first, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 1.' }] } } })
+    h.subagents.remember(second, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 2.' }] } } })
+    h.subagents.settle(first); h.subagents.settle(second)
+    const line2 = `- work: turn 2: banked +0.50% [turns.jsonl] [sender=${second}]`
+    const line1 = `- work: turn 1: banked +1.50% [turns.jsonl] [sender=${first}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line2, line1, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect(h.subagents.messages).toEqual([
+      { sender: one.sessionId, target: second, text: found('2026-12-17T15:34:00Z', line2, footer) },
+      { sender: one.sessionId, target: first, text: found('2026-12-17T15:34:00Z', line1, footer) },
+    ])
+    expect(wakes(one.sessionId)).toEqual([])
+    const saidTo = (id: string) => h.subagents.history(id).filter(event => event.type === 'user/message')
+      .map(event => (event.data as { content: { text: string }[] }).content.map(block => block.text).join(''))
+    expect(saidTo(first)).toEqual([found('2026-12-17T15:34:00Z', line1, footer)])
+    expect(saidTo(second)).toEqual([found('2026-12-17T15:34:00Z', line2, footer)])
+  })
+  it('gives a writer its result after a host restart between its submit and the result, resuming it with its history', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 4.' }] } } })
+    h.subagents.settle(writer)
+    // The host restarts in this process, while the writer is cold and its result has not arrived.
+    h.runtime.executor.resume()
+    await h.runtime.pump(); await h.runtime.idle()
+    expect(h.agents.has(writer)).toBe(false)
+    const line = `- work: turn 4: banked +0.75% [turns.jsonl] [sender=${writer}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, footer)
+    await at('2026-12-17T15:36:00Z')
+    const told = found('2026-12-17T15:36:00Z', line, footer)
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: told }])
+    expect(wakes(one.sessionId)).toEqual([])
+    expect(h.subagents.live(writer)).toBe(true)
+    const resumed = h.agents.get(writer) as unknown as { status: string; session: { snapshotEvents: () => unknown[] } }
+    expect(resumed.status).toBe('running')
+    expect(resumed.session.snapshotEvents()).toEqual([
+      expect.objectContaining({ type: 'assistant/message' }),
+      { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: told }] } },
+    ])
+  })
+  it('sends the lead lines without a sender and results whose writer is gone, while another writer still gets its own', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const present = h.subagents.spawn(one.sessionId, 'present'), gone = h.subagents.spawn(one.sessionId, 'gone')
+    h.subagents.settle(present); h.subagents.settle(gone)
+    h.subagents.forget(gone)
+    const presentLine = `- work: turn 8: banked +0.75% [turns.jsonl] [sender=${present}]`
+    const plainLine = '- work: turn 7: the page changed'
+    const goneLine = `- work: turn 7: failed [turns.jsonl] [sender=${gone}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(presentLine, plainLine, goneLine, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: present, text: found('2026-12-17T15:34:00Z', presentLine, footer) }])
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:34:00Z', plainLine, goneLine, footer)]])
+    expect(h.subagents.live(gone)).toBe(false)
+  })
+  it('sends a writer its result only after a person\'s message when its worker has handed off to that person', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'No credentials' }); await h.runtime.idle()
+    idle(one.sessionId); await h.runtime.idle()
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer)
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const leadLine = '- work: turn 7: page changed'
+    const footer = 'The page as it is now: `compiler-bench view`'
+    const looks = check.since.length, cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`)
+    check.log.push(line, leadLine, footer)
+    await at('2026-12-17T15:34:00Z')
+    expect({ looks: check.since.length - looks, wakes: wakes(one.sessionId), writerMessages: h.subagents.messages.length,
+      cursor: h.runtime.store.get(`wake-cursor:${one.ticket.id}`), held: h.runtime.store.get(`wake-held:${one.ticket.id}`) })
+      .toEqual({ looks: 0, wakes: [], writerMessages: 0, cursor, held: undefined })
+    h.runtime.receive(feishu('20', '用 A', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await at('2026-12-17T15:37:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:37:00Z', line, footer) }])
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('3')
+  })
+  it('defers a writer\'s result while an input for the worker waits and the ticket holds no slot, then sends it once', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:31:00Z')
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    check.log.push('a')
+    await at('2026-12-17T15:35:00Z')
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered.length).toBeGreaterThan(0)
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer, false)
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const leadLine = '- work: turn 7: page changed'
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, leadLine, footer)
+    await at('2026-12-17T15:38:00Z')
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    expect(h.agents.get(two.sessionId)?.status).toBe('running')
+    expect(h.subagents.live(writer)).toBe(false)
+    expect(h.subagents.messages).toEqual([])
+    expect(wakes(one.sessionId)).toEqual([])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('1')
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    await at('2026-12-17T15:50:00Z'); await at('2026-12-17T15:53:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:50:00Z', line, footer) }])
+    expect(wakes(one.sessionId).map(([, text]) => text!.split('\n').slice(1))).toEqual([['a'], [leadLine, footer]])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('4')
+  })
+  it('defers a sender-only wake while its ticket holds no slot, then holds the slot while the writer works and sends once', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, '2026-12-17T15:31:00Z')
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+    h.subagents.settle(writer, false)
+    const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+    const footer = 'The page as it is now: `compiler-bench view`'
+    check.log.push(line, footer)
+    await at('2026-12-17T15:35:00Z')
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    expect(h.agents.get(two.sessionId)?.status).toBe('running')
+    expect(h.subagents.live(writer)).toBe(false)
+    expect(h.subagents.messages).toEqual([])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('0')
+    expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    await at('2026-12-17T15:38:00Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:38:00Z', line, footer) }])
+    expect(h.subagents.live(writer)).toBe(true)
+    expect(h.agents.get(one.sessionId)?.status).toBe('idle')
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
+    await at('2026-12-17T15:41:00Z'); await at('2026-12-17T15:44:00Z')
+    expect(h.subagents.messages).toHaveLength(1)
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    h.subagents.settle(writer, false)
+    await vi.waitFor(() => expect(h.runtime.executor.activeCount()).toBe(0))
+    expect(h.subagents.messages).toHaveLength(1)
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('2')
+  })
+  it('sends a writer its result while the worker waits for its model provider, and holds the worker\'s own lines until it can hear', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const timers: (() => void)[] = []
+    const executor = h.runtime.executor as unknown as { after: (ms: number, then: () => void) => void }
+    const original = executor.after
+    executor.after = function (this: unknown, ms: number, then: () => void) {
+      if (ms === 15_000) timers.push(then)
+      else original.call(this, ms, then)
+    }
+    try {
+      const refusal = () => Object.assign(new Error('All credentials for model claude-opus-5-5 are cooling down'),
+        { name: 'LlmError', code: 'model_cooldown', status: 429, provider: 'claude-sonle161290' })
+      const refusedAt = Date.parse('2026-12-17T15:33:00Z')
+      h.ctx.emit('session/event', h.session(one.sessionId) as never, { type: 'llm/retry', time: refusedAt, seq: 1,
+        data: { turn: 1, step: 1, retry: 1, provider: 'claude-sonle161290', failure: refusal() } } as never)
+      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: refusal() } as never)
+      await h.runtime.idle()
+      const writer = h.subagents.spawn(one.sessionId, 'writer')
+      h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+      h.subagents.settle(writer)
+      const line = `- work: turn 6: banked +1.25% [turns.jsonl] [sender=${writer}]`
+      const leadLine = '- work: turn 7: page changed'
+      const footer = 'The page as it is now: `compiler-bench view`'
+      check.log.push(line, leadLine, footer)
+      await at('2026-12-17T15:34:00Z')
+      expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: writer, text: found('2026-12-17T15:34:00Z', line, footer) }])
+      expect(wakes(one.sessionId)).toEqual([])
+      for (const then of timers.splice(0)) then()
+      await h.runtime.idle()
+      await at('2026-12-17T15:37:00Z')
+      expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:37:00Z', leadLine, footer)]])
+    } finally { executor.after = original }
+  })
+  it('keeps the newest held lines and the page footer, says how many older ones were left out, and keeps wakeHeld bounded', async () => {
+    wakeOn(WAKE, 0)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const timers: (() => void)[] = []
+    const executor = h.runtime.executor as unknown as { after: (ms: number, then: () => void) => void }
+    const original = executor.after
+    executor.after = function (this: unknown, ms: number, then: () => void) {
+      if (ms === 15_000) timers.push(then)
+      else original.call(this, ms, then)
+    }
+    try {
+      const refusal = () => Object.assign(new Error('All credentials for model claude-opus-5-5 are cooling down'),
+        { name: 'LlmError', code: 'model_cooldown', status: 429, provider: 'claude-sonle161290' })
+      const refusedAt = Date.parse('2026-12-17T15:33:00Z')
+      h.ctx.emit('session/event', h.session(one.sessionId) as never, { type: 'llm/retry', time: refusedAt, seq: 1,
+        data: { turn: 1, step: 1, retry: 1, provider: 'claude-sonle161290', failure: refusal() } } as never)
+      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: refusal() } as never)
+      await h.runtime.idle()
+      const footer = 'The page as it is now: `compiler-bench view`'
+      const line = (look: number, n: number) => `- work: look ${look} line ${n}: ${'x'.repeat(130)}`
+      const start = Date.parse('2026-12-17T15:34:00Z')
+      for (let look = 0; look < 40; look++) {
+        check.log.push(line(look, 0), line(look, 1), footer)
+        await at(new Date(start + look * 2 * 60_000 + 1000).toISOString())
+      }
+      const held = h.runtime.store.get(`wake-held:${one.ticket.id}`) as { lines: string[]; older?: number; footer?: string } | undefined
+      expect(held).toBeDefined()
+      expect(held!.footer).toBe(footer)
+      expect(held!.lines.at(-1)).toBe(line(39, 1))
+      expect((held!.older ?? 0) + held!.lines.length).toBe(80)
+      expect(held!.older).toBeGreaterThan(0)
+      expect(JSON.stringify(held).length).toBeLessThan(8500)
+      for (const then of timers.splice(0)) then()
+      await h.runtime.idle()
+      const time = new Date(start + 90 * 60_000).toISOString()
+      await at(time)
+      const last = h.runtime.store.tickets.get(one.ticket.id)!.inputs.flatMap(input => input.kind === 'wake' ? [input.text] : []).at(-1)!
+      const [head, ...rest] = last.split('\n')
+      expect(head).toBe(`The deployment's wake check (executor.wake) found, at ${time}:`)
+      expect(rest.at(-1)).toBe(footer)
+      expect(rest[0]).toBe(`- ${held!.older} older changes are left out; the page has the state now`)
+      expect(rest.slice(1, -1)).toEqual(held!.lines)
+      expect(h.runtime.store.get(`wake-held:${one.ticket.id}`)).toBeUndefined()
+    } finally { executor.after = original }
+  })
+  it('does not hold a writer wake\'s slot for a job the worker left to a person', async () => {
+    const { writer } = await previewAndWriter()
+    await at(minute(4)); await at(minute(7))
+    expect(h.subagents.messages).toHaveLength(1)
+    h.subagents.settle(writer, false)
+    await pause(50)
+    expect(h.runtime.executor.activeCount()).toBe(0)
+  })
+  it('frees a writer wake\'s slot when its writer ends and the writer\'s end wakes the lead', async () => {
+    const { one, writer } = await previewAndWriter()
+    await at(minute(4))
+    h.subagents.settle(writer)
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    idle(one.sessionId); await pause(50)
+    expect(h.runtime.executor.activeCount()).toBe(0)
+  })
+  it('takes the next freed slot for a lead line before new launches', async () => {
+    expect(await freedSlotGoesTo(() => ['- work: turn 7: page changed'])).toEqual(['first ticket'])
+  })
+  it('takes the next freed slot for a sender line before new launches', async () => {
+    expect(await freedSlotGoesTo(writer => [result(writer)])).toEqual(['first ticket'])
+  })
+  it('keeps a lead line beside a sender line in the queue for the next freed slot', async () => {
+    expect(await freedSlotGoesTo(writer => [result(writer), '- work: the final paused, answer by 16:00 [final_pause.json]'])).toEqual(['first ticket'])
+  })
+  it('defers a sender line while its ticket runs only in a person\'s extra slot', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    expect([h.agents.get(two.sessionId)?.status, h.runtime.executor.activeCount()]).toEqual(['running', 2])
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    const told = h.subagents.messages.length
+    idle(one.sessionId); await h.runtime.idle(); await pause(30)
+    expect([told, h.runtime.executor.activeCount()]).toEqual([0, 1])
+  })
+  it('tells a writer once when storing the cursor fails after it was told', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer), FOOTER)
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    await at(minute(4)); await at(minute(7)); await at(minute(10))
+    expect([failed, h.subagents.messages.length]).toEqual([true, 1])
+  })
+  it('keeps a writer it already told across a host restart until the cursor is stored', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer), FOOTER)
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    await at(minute(4))
+    h.runtime.executor.resume(); await h.runtime.pump(); await h.runtime.idle()
+    for (const n of [8, 12, 16]) await at(minute(n))
+    expect([failed, h.subagents.messages.length]).toEqual([true, 1])
+  })
+  it('tells a writer a new identical result after the cursor is stored', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer))
+    const set = h.runtime.store.set.bind(h.runtime.store)
+    let failed = false
+    vi.spyOn(h.runtime.store, 'set').mockImplementation(((key: string, value: never) => {
+      if (!failed && String(key).startsWith('wake-cursor:') && h.subagents.messages.length) { failed = true; throw new Error('disk full') }
+      return set(key as never, value)
+    }) as never)
+    await at(minute(4))
+    check.log.push(result(writer))
+    await at(minute(7)); await at(minute(10))
+    const afterRetry = h.subagents.messages.length
+    check.log.push(result(writer))
+    await at(minute(13)); await at(minute(16))
+    expect([failed, afterRetry, h.subagents.messages.length]).toEqual([true, 2, 3])
+  })
+  it('frees a stopped ticket\'s slot and its deferred sender line for a retry', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const gate = deferred()
+    h.subagents.service.sendMessage.mockImplementationOnce(async () => { await gate.promise; return 'message-1' })
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick()
+    await vi.waitFor(() => expect(h.subagents.service.sendMessage).toHaveBeenCalled())
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    expect([slots.used(), slots.launches()]).toEqual([1, 0])
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    try {
+      h.runtime.engine.deliveryFailed(one.ticket.id, latestAssignment(ticket())!.id, 'Session busy')
+      h.runtime.engine.retryTicket(one.ticket.id)
+      await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    } finally { gate.resolve(); await h.runtime.idle() }
+  })
+  it('frees a delivery\'s slot when its message was already taken and starts no turn', async () => {
+    wakeOn('', 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const recorded = h.runtime.engine.inputsDelivered.bind(h.runtime.engine)
+    let failed = false
+    vi.spyOn(h.runtime.engine, 'inputsDelivered').mockImplementation((...args) => {
+      if (args[0] === one.ticket.id && !failed) { failed = true; throw new Error('disk full') }
+      return recorded(...args)
+    })
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await pause(60)
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+    idle(one.sessionId); await pause(30)
+    for (const n of [3, 5, 9]) { await at(minute(n)); await pause(10) }
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    expect([failed, h.agents.get(one.sessionId)!.status, slots.used()]).toEqual([true, 'idle', 1])
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle(); await pause(30)
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三'))
+    await at(minute(12))
+    await vi.waitFor(() => expect(h.agents.get(three.sessionId)?.status).toBe('running'))
+  })
+  it('keeps the look\'s slot while a delivery that came during the look waits to start its worker', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const { listed, prompted } = await gatedLook(one, writer)
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick()
+    await vi.waitFor(() => expect(h.subagents.service.listDescendants).toHaveBeenCalled())
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    await pause(); listed.resolve(); await pause(30)
+    h.runtime.receive(feishu('5', '@bot 修二')); await pause(30)
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    const used = slots.used()
+    prompted.resolve(); await h.runtime.idle()
+    expect(used).toBe(1)
+  })
+  it('lets another person\'s message start after a sender line was deferred from the first person\'s extra slot', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三'))
+    await turnEnds(three.sessionId, three.ticket.id, minute(1))
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    idle(one.sessionId); await h.runtime.idle(); await pause(30)
+    h.runtime.receive(feishu('21', '进展呢?', { mentions: [], root_id: 'om_9' })); await h.runtime.idle(); await pause(30)
+    expect(h.agents.get(three.sessionId)!.status).toBe('running')
+  })
+  it('keeps one worker slot when another ticket\'s input waits during a look and its delivery', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三'))
+    await turnEnds(three.sessionId, three.ticket.id, minute(1))
+    const { listed, prompted } = await gatedLook(one, writer)
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick()
+    await vi.waitFor(() => expect(h.subagents.service.listDescendants).toHaveBeenCalled())
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    await pause(); listed.resolve(); await pause(30)
+    h.runtime.engine.note(three.ticket.id, 'CI failed on the other pull request.'); await pause(40)
+    prompted.resolve(); await h.runtime.idle(); await pause(30)
+    expect(h.runtime.executor.activeCount()).toBe(1)
+  })
+  it('gives a woken writer\'s slot to another ticket once the writer ends', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect(h.subagents.messages).toHaveLength(1)
+    h.subagents.settle(writer, false)
+    await vi.waitFor(() => expect(h.runtime.executor.activeCount()).toBe(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    await at(minute(20))
+    expect(h.agents.get(two.sessionId)?.status).toBe('running')
+  })
+  it('leaves a ticket\'s delivery slot held when a wake look finds it already taken', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    h.subagents.forget(writer)
+    const prompted = deferred()
+    const prompt = h.runtime.sessions.prompt.bind(h.runtime.sessions)
+    vi.spyOn(h.runtime.sessions, 'prompt').mockImplementation((async (...args: Parameters<typeof prompt>) => {
+      if (args[0] === one.sessionId && !/executor\.wake/.test(args[2])) await prompted.promise
+      return prompt(...args)
+    }) as never)
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.'); await pause(30)
+    const slots = (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+    expect(slots.used()).toBe(1)
+    const looks = check.since.length
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick()
+    await vi.waitFor(() => expect(check.since.length).toBeGreaterThan(looks)); await pause(30)
+    const used = slots.used()
+    prompted.resolve(); await h.runtime.idle()
+    expect(used).toBe(1)
+  })
+  it('keeps a deferred sender line across a host restart and tells its writer once', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect(h.subagents.messages).toHaveLength(0)
+    h.runtime.executor.resume(); await h.runtime.pump(); await h.runtime.idle()
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    for (const n of [8, 12, 16, 20]) await at(minute(n))
+    expect(h.subagents.messages).toHaveLength(1)
+  })
+  it('clears a sender-line waiting mark when its worker hands off to a person', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    h.runtime.receive(feishu('20', '进展?', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    const waiting = (h.runtime.executor as unknown as { wakeWaiting: Set<string> }).wakeWaiting
+    expect(waiting.has(one.ticket.id)).toBe(true)
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+    idle(one.sessionId); await h.runtime.idle()
+    await vi.waitFor(() => expect(waiting.has(one.ticket.id)).toBe(false))
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.ended).toBeUndefined()
+  })
+  it('keeps a resumed writer\'s slot after a failed cursor write until the writer ends', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const failed = failCursorOnce()
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect([failed(), h.runtime.store.get(`wake-cursor:${one.ticket.id}`), h.subagents.live(writer), h.agents.get(one.sessionId)!.status,
+      h.runtime.executor.activeCount()]).toEqual([true, '0', true, 'idle', 1])
+    h.subagents.settle(writer, false); await at(minute(8))
+    expect([h.runtime.executor.activeCount(), h.subagents.messages.length]).toEqual([0, 1])
+  })
+  it('gives a resumed writer\'s failed-cursor slot no other ticket until the writer ends', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    wakeOn('', 0, { maxWorkers: 1 })
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    await turnEnds(two.sessionId, two.ticket.id, minute(1))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const failed = failCursorOnce()
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect([failed(), h.subagents.live(writer)]).toEqual([true, true])
+    h.runtime.engine.note(two.ticket.id, 'other ticket CI'); await h.runtime.idle()
+    expect([heard(two.sessionId, 'other ticket CI'), h.agents.get(two.sessionId)!.status]).toEqual([0, 'idle'])
+    h.subagents.settle(writer, false); await at(minute(9)); await at(minute(12))
+    expect(heard(two.sessionId, 'other ticket CI')).toBe(1)
+  })
+  for (const end of ['stop', 'handoff'] as const) it(`cancels a sender lookup before delivery after ${end}`, async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const writer = cold(one.sessionId)
+    await at(minute(1))
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const original = service.listDescendants.getMockImplementation()!
+    service.listDescendants.mockImplementationOnce(async id => { const list = await original(id); entered.resolve(); await gate.promise; return list })
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick(); await entered.promise
+    try {
+      if (end === 'stop') h.runtime.engine.stopTicket(one.ticket.id)
+      else { await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which file?' }); idle(one.sessionId) }
+      await waitUntil(() => h.agents.get(one.sessionId)?.status === 'idle' && h.runtime.executor.activeCount() === 0 && service.listDescendants.mock.calls.length >= 2)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.subagents.messages.length, h.subagents.live(writer)]).toEqual([0, false])
+    if (end === 'handoff') {
+      h.runtime.receive(feishu('30', 'continue please', { mentions: [], root_id: 'om_1' })); await at(minute(6)); await at(minute(9))
+      expect(h.subagents.messages).toHaveLength(1)
+    }
+  })
+  it('keeps cursor and receipt together when deleting a told receipt fails, so the next identical result is told', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const failed = failCursorOnce()
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect([failed(), h.runtime.store.get(`wake-cursor:${one.ticket.id}`), h.subagents.messages.length]).toEqual([true, '0', 1])
+    const deleteFailed = failDeleteOnce(`wake-told:${one.ticket.id}`)
+    await at(minute(7))
+    expect(deleteFailed()).toBe(true)
+    check.log.push(result(writer))
+    await at(minute(11)); await at(minute(15))
+    expect([h.runtime.store.get(`wake-cursor:${one.ticket.id}`), h.subagents.messages.length]).toEqual(['3', 2])
+  })
+  it('still cancels the worker, subagents and jobs on stop when clearing a wake receipt fails', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await at(minute(1))
+    const job = h.jobs.run(one.sessionId, 'unit test')
+    const failed = failCursorOnce()
+    check.log.push(result(writer), FOOTER)
+    await at(minute(4))
+    expect([failed(), h.subagents.live(writer), h.agents.get(one.sessionId)!.status]).toEqual([true, true, 'running'])
+    const deleteFailed = failDeleteOnce(`wake-told:${one.ticket.id}`)
+    h.runtime.engine.stopTicket(one.ticket.id)
+    await vi.waitFor(() => expect(h.jobs.service.list(one.sessionId).find(item => item.id === job)?.status).toBe('killed'))
+    await h.runtime.idle(); await new Promise<void>(resolve => setImmediate(resolve))
+    expect(deleteFailed()).toBe(true)
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.ended?.by).toBe('human')
+    expect([h.agents.get(one.sessionId)!.status, h.subagents.live(writer)]).toEqual(['idle', false])
+  })
+  for (const end of ['stop', 'handoff'] as const) it(`cancels a cold writer before inbox admission after ${end}`, async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const writer = cold(one.sessionId)
+    await at(minute(1))
+    const service = h.subagents.service, gate = deferred(), entered = deferred()
+    const original = service.sendMessage.getMockImplementation()!
+    service.sendMessage.mockImplementationOnce(async (...args) => {
+      const signal = (args as unknown as [unknown, unknown, unknown, { signal: AbortSignal }])[3].signal
+      entered.resolve(); await gate.promise; signal.throwIfAborted()
+      return original(...args)
+    })
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick(); await entered.promise
+    try {
+      if (end === 'stop') h.runtime.engine.stopTicket(one.ticket.id)
+      else { await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which file?' }); idle(one.sessionId) }
+      await waitUntil(() => h.agents.get(one.sessionId)?.status === 'idle' && h.runtime.executor.activeCount() === 0 && service.listDescendants.mock.calls.length >= 2)
+      await new Promise<void>(resolve => setImmediate(resolve))
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.subagents.messages.length, h.subagents.live(writer)]).toEqual([0, false])
+    if (end === 'handoff') {
+      expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('0')
+      h.runtime.receive(feishu('30', 'continue please', { mentions: [], root_id: 'om_1' })); await at(minute(6)); await at(minute(9))
+      expect(h.subagents.messages).toHaveLength(1)
+    }
+  })
+  it('keeps a first writer\'s result already told when a handoff cancels the second, and retries only the rest', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+    const first = h.subagents.spawn(one.sessionId, 'first'), second = h.subagents.spawn(one.sessionId, 'second')
+    for (const writer of [first, second]) {
+      h.subagents.remember(writer, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Submitted turn 6.' }] } } })
+      h.subagents.settle(writer, false)
+    }
+    await at(minute(1))
+    const service = h.subagents.service, gate = deferred(), entered = deferred()
+    const original = service.sendMessage.getMockImplementation()!
+    service.sendMessage.mockImplementationOnce((...args) => original(...args))
+    service.sendMessage.mockImplementationOnce(async (...args) => {
+      const signal = (args as unknown as [unknown, unknown, unknown, { signal: AbortSignal }])[3].signal
+      entered.resolve(); await gate.promise; signal.throwIfAborted()
+      return original(...args)
+    })
+    const firstLine = result(first), secondLine = result(second)
+    check.log.push(firstLine, secondLine, FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick(); await entered.promise
+    try {
+      await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which file?' }); idle(one.sessionId)
+      await waitUntil(() => h.agents.get(one.sessionId)?.status === 'idle' && h.runtime.executor.activeCount() === 0 && !h.subagents.live(first))
+      await new Promise<void>(resolve => setImmediate(resolve))
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.subagents.messages.length, h.subagents.live(second), h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([1, false, '0'])
+    h.runtime.receive(feishu('30', 'continue please', { mentions: [], root_id: 'om_1' })); await at(minute(6)); await at(minute(9))
+    expect(h.subagents.messages.map(({ target, text }) => [target, text.split('\n').slice(1)])).toEqual([
+      [first, [firstLine, FOOTER]],
+      [second, [secondLine, FOOTER]],
+    ])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe('3')
+  })
+  it('keeps a writer lookup\'s normal slot when its lead goes idle before another ticket\'s CI delivery', async () => {
+    wakeOn('', 0, { maxWorkers: 1 })
+    const other = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    await turnEnds(other.sessionId, other.ticket.id, minute(0))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await at(minute(1))
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const original = service.listDescendants.getMockImplementation()!
+    service.listDescendants.mockImplementationOnce(async id => { const list = await original(id); entered.resolve(); await gate.promise; return list })
+    check.log.push(result(writer), FOOTER)
+    vi.setSystemTime(Date.parse(minute(4))); h.runtime.effects.kick(); await entered.promise
+    try {
+      idle(one.sessionId)
+      await waitUntil(() => report(one.ticket.id)?.state === 'waiting')
+      h.runtime.engine.note(other.ticket.id, 'other ticket CI'); await h.runtime.effects.idle('delivery')
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.subagents.live(writer), h.agents.get(other.sessionId)!.status, h.runtime.executor.activeCount()]).toEqual([true, 'idle', 1])
+    h.subagents.settle(writer, false); await at(minute(8)); await at(minute(11))
+    expect(heard(other.sessionId, 'other ticket CI')).toBe(1)
+  })
+  for (const ends of [false, true]) it(`rechecks a writer lookup's slot when a direct turn ends during it: ${ends}`, async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    wakeOn('', 0, { maxWorkers: 1 })
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const agent = h.agents.get(one.sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+    expect(h.runtime.executor.activeCount()).toBe(2)
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const list = service.listDescendants.getMockImplementation()!
+    service.listDescendants.mockImplementationOnce(async id => { const rows = await list(id); entered.resolve(); await gate.promise; return rows })
+    check.log.push(result(writer)); vi.setSystemTime(Date.parse(minute(3))); h.runtime.effects.kick(); await entered.promise
+    try {
+      if (ends) { idle(one.sessionId); await waitUntil(() => h.runtime.executor.activeCount() === 1 && agent.status === 'idle') }
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.agents.get(two.sessionId)?.status, h.subagents.live(writer), h.runtime.executor.activeCount()]).toEqual(['running', !ends, ends ? 1 : 2])
+    h.runtime.engine.stopTicket(two.ticket.id); await at(minute(7)); await at(minute(10))
+    expect(h.subagents.messages.map(v => v.target)).toEqual([writer])
+  })
+  it('defers a writer whose direct turn ends while DSH delays cold admission', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = cold(one.sessionId)
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    wakeOn('', 0, { maxWorkers: 1 })
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    wakeOn(WAKE, 0, { maxWorkers: 1 })
+    const agent = h.agents.get(one.sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+    const gate = deferred(), entered = deferred(), service = h.subagents.service
+    const send = service.sendMessage.getMockImplementation()!
+    service.sendMessage.mockImplementationOnce(async (...args) => {
+      const signal = (args as unknown as [unknown, unknown, unknown, { signal: AbortSignal }])[3].signal
+      entered.resolve(); await gate.promise; signal.throwIfAborted()
+      return send(...args)
+    })
+    const cursor = h.runtime.store.get(`wake-cursor:${one.ticket.id}`)
+    check.log.push(result(writer)); vi.setSystemTime(Date.parse(minute(3))); h.runtime.effects.kick(); await entered.promise
+    try {
+      idle(one.sessionId)
+      await waitUntil(() => h.runtime.executor.activeCount() === 1 && agent.status === 'idle')
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.agents.get(two.sessionId)?.status, h.subagents.live(writer), h.subagents.messages.length,
+      h.runtime.store.get(`wake-cursor:${one.ticket.id}`), wakes(one.sessionId)]).toEqual(['running', false, 0, cursor, []])
+    h.runtime.engine.stopTicket(two.ticket.id); await at(minute(7)); await at(minute(10))
+    expect([h.subagents.messages.map(v => v.target), h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([[writer], '1'])
   })
 })
 describe('what a worker read', () => {
@@ -1266,36 +2140,209 @@ it('ends a worker\'s turn only when the stop that ended its Assignment commits',
   expect(worker.cancel).toHaveBeenCalledOnce()
 })
 
+describe('worker slots at the limits (#869)', () => {
+  const configure = () => {
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, wake: '', wakeMinutes: 0, maxWorkers: 1 } })
+  }
+  const table = () => (h.runtime.executor as unknown as { slots: WorkerSlots }).slots
+  const person = (id: string, root: string, text = '进展?') => {
+    h.runtime.receive(feishu(id, text, { mentions: [], root_id: root }))
+  }
+  const turnEnds = async (sessionId: string, ticketId: string) => {
+    idle(sessionId)
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(ticketId)!)?.report?.state).toBe('waiting'))
+    await h.runtime.idle()
+  }
+  const typed = (sessionId: string) => {
+    const agent = h.agents.get(sessionId)!
+    agent.status = 'running'
+    h.ctx.emit('agent/status', { agent, status: 'running' } as never)
+    h.ctx.emit('agent/inbox/claimed', { agent, message: { id: 'typed', role: 'user', content: [], source: { kind: 'user' } }, turn: 2 } as never)
+  }
+  const pause = (ms = 25) => new Promise(resolve => setTimeout(resolve, ms))
+  const deliveries = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId)
+
+  it('delivers a person\'s message ahead of a CI note queued before it', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await turnEnds(one.sessionId, one.ticket.id)
+    await h.runtime.settings.pause(true, 'panel')
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    person('20', 'om_1', '进展?')
+    h.deliveries.mockClear()
+    await h.runtime.settings.pause(false, 'panel')
+    await h.runtime.idle()
+    await vi.waitFor(() => expect(deliveries(one.sessionId)).toHaveLength(2))
+    expect(deliveries(one.sessionId).map(call => call.text)).toEqual([
+      expect.stringContaining('进展?'),
+      expect.stringContaining('CI passed on the pull request.'),
+    ])
+  })
+  it('drops an unloaded worker\'s turn when slots are next reconciled', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const slots = table()
+    expect(slots.turn(one.ticket.id)).toBe(true)
+    h.agents.delete(one.sessionId)
+    expect(slots.turn(one.ticket.id)).toBe(false)
+    expect(slots.launches()).toBeGreaterThan(0)
+    expect(h.agents.get(two.sessionId)).toBeUndefined()
+  })
+  it('releases a worker\'s slot as soon as DSH disposes its Session', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const slots = table() as unknown as { holds: Map<string, unknown>; turns: Set<string> }
+    expect(slots.turns.has(one.ticket.id)).toBe(true)
+    const agent = h.agents.get(one.sessionId)!
+    h.agents.delete(one.sessionId)
+    h.ctx.emit('agent/disposed', { agent } as never)
+    expect([slots.holds.has(one.ticket.id), slots.turns.has(one.ticket.id)]).toEqual([false, false])
+  })
+  it('records a turn a person types into a full Session without giving it a slot', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    const three = await h.acceptedTicket(feishu('9', '@bot 修三')); await turnEnds(three.sessionId, three.ticket.id)
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    person('20', 'om_1'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    expect([table().slotOf(one.ticket.id), table().slotOf(two.ticket.id)]).toEqual(['extra', 'normal'])
+    typed(three.sessionId)
+    expect([table().turn(three.ticket.id), table().slotOf(three.ticket.id), h.runtime.executor.activeCount()]).toEqual([true, undefined, 3])
+  })
+  it('keeps a CI note queued beside a person\'s message out of the person\'s extra slot', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    await h.runtime.settings.pause(true, 'panel')
+    h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.')
+    person('20', 'om_1', '进展?')
+    h.deliveries.mockClear()
+    await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    await pause(40)
+    expect(table().extraOnly(one.ticket.id)).toBe(true)
+    expect(deliveries(one.sessionId).filter(call => call.text.includes('CI passed'))).toHaveLength(0)
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
+  })
+  it('releases a person\'s extra slot when a host restart interrupts its turn', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    await h.acceptedTicket(feishu('5', '@bot 修二'))
+    person('20', 'om_1'); await h.runtime.idle()
+    await vi.waitFor(() => expect(h.agents.get(one.sessionId)?.status).toBe('running'))
+    expect(table().extraOnly(one.ticket.id)).toBe(true)
+    h.runtime.executor.resume()
+    const internal = table() as unknown as { holds: Map<string, { slot: string }>; turns: Set<string> }
+    expect([internal.holds.get(one.ticket.id)?.slot ?? null, internal.turns.has(one.ticket.id)]).toEqual([null, false])
+    expect(table().extraOnly(one.ticket.id)).toBe(false)
+  })
+  it('does not start a slotless running worker\'s delayed CI turn once it has gone idle with no normal slot', async () => {
+    configure()
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一')); await turnEnds(one.sessionId, one.ticket.id)
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    typed(one.sessionId)
+    expect(h.runtime.executor.activeCount()).toBe(2)
+    const gate = deferred(), entered = deferred()
+    h.controller.resolveAgent.mockImplementationOnce(async id => { entered.resolve(); await gate.promise; return h.resolveDefault(id) })
+    h.runtime.engine.note(one.ticket.id, 'CI after typed'); await entered.promise
+    try {
+      idle(one.sessionId)
+      await waitUntil(() => h.runtime.executor.activeCount() === 1 && h.agents.get(one.sessionId)!.status === 'idle')
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect([h.agents.get(one.sessionId)!.status, h.agents.get(two.sessionId)!.status,
+      deliveries(one.sessionId).filter(call => call.text.includes('CI after typed')).length]).toEqual(['idle', 'running', 0])
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
+    try { h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
+    expect(deliveries(one.sessionId).filter(call => call.text.includes('CI after typed'))).toHaveLength(1)
+  })
+})
 describe('the Executor\'s parts', () => {
   it('holds one worker slot per ticket that runs or starts, and lets launches take the slots no worker or wake holds', () => {
-    const running = ['t1']
-    const slots = new WorkerSlots(() => running, () => 3, () => [])
+    const slots = new WorkerSlots(() => 3)
+    slots.holdTurn('t1')
     slots.reserve('t2', 'launch')
-    slots.reserve('t3', 'wake')
+    const look = slots.reserve('t3', 'wake')
+    const shared = slots.reserve('t3', 'wake')
     expect(slots.used()).toBe(3)
     // launches() excludes 'launch' reservations because the launch queue tracks active launches separately.
     expect(slots.launches()).toBe(1)
     expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
-    expect(() => slots.reserve('t3', 'wake')).not.toThrow()
-    slots.free('t3')
+    slots.release(look)
+    expect(slots.used()).toBe(3)
+    slots.release(shared)
     expect(slots.used()).toBe(2)
     slots.reserve('t4', 'launch')
     expect(slots.used()).toBe(3)
   })
   it('wakes a worker for a person\'s message in the one slot beyond the limit, and ahead of launches once a slot frees up', () => {
-    const running = ['t1', 't2', 't3']
-    const slots = new WorkerSlots(() => running, () => 3, () => [])
+    const slots = new WorkerSlots(() => 3)
+    for (const ticketId of ['t1', 't2', 't3']) slots.holdTurn(ticketId)
     expect(() => slots.reserve('t4', 'launch')).toThrow(Later)
     expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
     slots.reserve('t5', 'person')
     expect(slots.used()).toBe(4)
+    // A person's extra slot is not a normal slot for a writer wake.
+    expect(slots.reservedNormal('t5')).toBe(false)
+    expect(slots.extraOnly('t5')).toBe(true)
+    expect(() => slots.reserve('t5', 'wake')).toThrow(Later)
+    expect(() => slots.reserve('t5', 'launch')).toThrow(Later)
     expect(slots.launches()).toBeLessThanOrEqual(0)
     // No second person's wake fits beyond the limit; once a worker ends, it does, while a launch still waits.
     expect(() => slots.reserve('t6', 'person')).toThrow(Later)
-    running.splice(0, 1)
+    slots.releaseTurn('t1')
     expect(() => slots.reserve('t7', 'launch')).toThrow(Later)
     slots.reserve('t6', 'person')
     expect(slots.used()).toBe(4)
+  })
+  it('releases only the lease its operation owns, so a stale release cannot free another operation\'s reservation', () => {
+    const slots = new WorkerSlots(() => 1)
+    const first = slots.reserve('t1', 'wake')
+    const second = slots.reserve('t1', 'wake')
+    expect(slots.used()).toBe(1)
+    slots.release(first)
+    slots.release(first)
+    expect(slots.used()).toBe(1)
+    slots.release(second)
+    expect(slots.used()).toBe(0)
+    const later = slots.reserve('t2', 'wake')
+    slots.release(first)
+    expect(slots.used()).toBe(1)
+    slots.release(later)
+    expect(slots.used()).toBe(0)
+  })
+  it('keeps a person\'s extra slot from standing in for a normal wake or launch reservation', () => {
+    const slots = new WorkerSlots(() => 1)
+    slots.holdTurn('t1')
+    const extra = slots.reserve('t2', 'person')
+    expect(slots.extraOnly('t2')).toBe(true)
+    expect(() => slots.reserve('t2', 'wake')).toThrow(Later)
+    expect(() => slots.reserve('t2', 'launch')).toThrow(Later)
+    expect(() => slots.share('t2', 'wake')).toThrow(Later)
+    expect(() => slots.share('t2', 'launch')).toThrow(Later)
+    slots.release(extra)
+    expect(slots.used()).toBe(1)
+  })
+  it('records a turn that starts without a normal slot, without giving it one', () => {
+    const slots = new WorkerSlots(() => 1)
+    expect(slots.holdTurn('t1')).toBeDefined()
+    expect(slots.holdTurn('t2')).toBeUndefined()
+    expect([slots.turn('t1'), slots.turn('t2'), slots.slotOf('t2'), slots.used()]).toEqual([true, true, undefined, 1])
+    slots.releaseTurn('t1')
+    expect([slots.turn('t1'), slots.turn('t2'), slots.slotOf('t2')]).toEqual([false, true, undefined])
+    slots.releaseTurn('t2')
+    expect(slots.turn('t2')).toBe(false)
+  })
+  it('moves an extra hold to a normal slot as soon as one is free', () => {
+    const slots = new WorkerSlots(() => 1)
+    slots.holdTurn('t1')
+    slots.reserve('t2', 'person')
+    expect(slots.extraOnly('t2')).toBe(true)
+    slots.releaseTurn('t1')
+    expect(slots.slotOf('t2')).toBe('normal')
+    expect(() => slots.reserve('t2', 'wake')).not.toThrow(Later)
   })
   it('words an assignment, and the limits an inferred mandate sets, from the ticket alone', () => {
     const settings = SettingsSchema.parse({ policy: { rules: [{ id: 'copy', name: 'Copy fixes', enabled: true,
