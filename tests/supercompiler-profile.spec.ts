@@ -71,7 +71,7 @@ it('gives every agent of a Ticket the goal page: the compiler\'s text word for w
     'Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses it and the line goes to the ticket\'s worker',
   ]) expect(goal).toContain(fact)
   expect(createHash('sha256').update(readFileSync(join(dir, 'goal.md'), 'utf8')).digest('hex'))
-    .toBe('d11f6db78fc2a21aa058b42b81fd9afdbed9707b0daa8589b8e43b4b0fafc167')
+    .toBe('f523b10198d52e28a32a5c099b29a921795bf46301b885aeb427faac40ccf3d1')
   expect(goal).toContain('Bookings do not queue for GPUs. Submits can queue. Unattended finals and failed releases can retry.')
   expect(goal).toContain('submit --depth N')
   expect(goal).toContain('submit --confirm TURN')
@@ -80,6 +80,10 @@ it('gives every agent of a Ticket the goal page: the compiler\'s text word for w
   expect(goal).toContain('incorrect result disqualifies')
   expect(goal).toContain('keeps the original depth')
   expect(goal).toContain('Null check cadence is the operator\'s')
+  expect(goal).toContain('--profile')
+  expect(goal).toContain('compiler-bench where-time --turn N')
+  expect(goal).toContain('whole-GPU')
+  expect(goal).toContain('not a speedup')
 })
 
 it('delivers that goal natively to the worker and to each subagent, not as a skill (sonle5/nexus-compiler#874)', () => {
@@ -813,6 +817,26 @@ case "$*" in *" --since 0")
   const next = look(first.cursor, replies(6), { clusters })
   expect(next.changes).toEqual([])
   expect(next.calls).toContain(asked(RIC[2]!, upTo(4, 41)))
+})
+
+it('a counter notice looks up its own cluster even when two clusters report the same turn', () => {
+  const clusters = [RIC[0]!, RIC[2]!]
+  const lookup = 'compiler-bench where-time --turn 31'
+  const made = (reading: string, writer: string) => prints(`${upTo(2)}\n- 09:01 Turn 31: GPU counters: ${reading}; ${lookup} [turns.jsonl] [sender=${writer}]\n`)
+  const first = look('', { 'ric2-rd': made('read 900 GB/s', 'one'), 'ric3-rd': made('no rank opened its count', 'two') }, { clusters })
+  const pods = { 'ric2-rd': prints('rank 0: 900 GB/s\n'), 'ric3-rd': prints('no rank opened its count\n') }
+  for (const [index, cluster] of clusters.entries()) {
+    const line = first.changes.find(change => change.startsWith(`- ${cluster.name}:`))!
+    const command = line.split('; compiler-bench ')[1]!.split(' [turns.jsonl]')[0]!
+    const result = runBench(command.split(' '), { clusters, pods, recorded: null })
+    expect(result.status, result.error).toBe(0)
+    expect(result.output).toBe(index ? 'no rank opened its count\n' : 'rank 0: 900 GB/s\n')
+    expect(result.calls).toHaveLength(1)
+    expect(line.endsWith(`[sender=${index ? 'two' : 'one'}]`)).toBe(true)
+  }
+  const quote = `- 09:01 Description: ${lookup} [turns.jsonl] [sender=one]`
+  expect(look('', { 'ric2-rd': prints(`${upTo(2)}\n${quote}\n`) }, { clusters: [RIC[0]!] }).changes)
+    .toEqual([`- ric2-rd: ${quote.slice(2)}`, PAGE])
 })
 
 it('the wake check keeps an existing cursor through a missing marker', () => {

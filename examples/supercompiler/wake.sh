@@ -35,13 +35,14 @@ done <"$T/index" | jq -rs --argjson since "$SINCE" '
   # A cluster that was not read keeps its last cursor, so its changes come once it answers, and is told once after ten minutes.
   | (map({(.name): null}) | add + $since + $read | with_entries(select(.value))) as $new
   | ([$since[] | at] | max) as $before | ([$read[] | at] | max) as $now
-  | [(.[] | $since[.name] as $last | "- \(.name): " + (
+  | [(.[] | .name as $name | $since[$name] as $last | "- \($name): " + (
         if .cursor | not then select($last and ($last | silent > $before and silent <= $now))
           | "not read since \($last | at | strftime("%H:%M")); `compiler-bench view` says why"
         else (if $before and ($last | not) then "connected since the last look"
               elif $last and ($last | silent) <= $before then "read again" else empty end),
           # On first read recover queued replies, not historical cluster events.
-          (.changes[] | select($last or test(" \\[sender=[A-Za-z0-9_.:@-]+\\]$")) | ltrimstr("- ")) end)),
+          (.changes[] | select($last or test(" \\[sender=[A-Za-z0-9_.:@-]+\\]$")) | ltrimstr("- ")
+            | sub("; compiler-bench (?=where-time --turn [0-9]+ \\[turns\\.jsonl\\]( \\[sender=[A-Za-z0-9_.:@-]+\\])?$)"; "; compiler-bench --cluster \($name) ")) end)),
      # The marks of the budget that several clusters passed together; one alone tells its own.
      (([$new[] | split("/")[1] | select(.) | tonumber] | unique) as $budget | ($new | hours) as $spent
         | select(($budget | length) == 1 and ($spent | map(select(. > 0)) | length) > 1)

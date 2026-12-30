@@ -30,5 +30,6 @@ Make the served model as fast as possible on this session's traffic and hardware
 
 ## What you have
 - **The live page**, `compiler-bench view`: the GPUs of every connected cluster, the budget, the best so far, the candidates, the kernel profiles, and what runs and what waits.
+- **GPU counters.** Optional fast-tier `--profile` costs GPU time on a separate engine. `compiler-bench where-time --turn N` shows whole-GPU memory and compute rates by rank, not a speedup or a cost per kernel. `compiler-bench doc counters` explains coverage.
 - **The reference**, `compiler-bench doc <topic>`: facts and costs by topic.
 - **Each other.** Several agents can work at the same time, each on its own candidates. Engines, fast-tier jobs and slow-tier jobs run side by side.
