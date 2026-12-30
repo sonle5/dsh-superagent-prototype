@@ -334,7 +334,8 @@ it('signs only an owner’s current, explicit cadence edit for the native contro
   const native = { 'x-dsh-superagent-native': session.body.nativeToken as string }
   const browser = { cookie: session.setCookie!.split(';')[0]! }
   const get = async (headers: Record<string, string>) => (await gateway.call('GET', `${path}/live-page`, undefined, headers)).body
-  const save = (body: object) => gateway.call('PUT', `${path}/null-check-cadence`, body, native)
+  const confirm = { ticket, fast: policy.fast, slow: policy.slow }
+  const save = (body: object) => gateway.call('PUT', `${path}/null-check-cadence`, { confirm, ...body }, native)
   expect((await get(native)).canEditCadence).not.toBe(true)
   expect((await save(edit)).status).toBe(403)
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
@@ -348,7 +349,11 @@ it('signs only an owner’s current, explicit cadence edit for the native contro
     { 'x-dsh-superagent-native': visitor.body.nativeToken as string })).status).toBe(404)
   expect((await get(browser)).canEditCadence).not.toBe(true)
   expect((await get(native)).canEditCadence).toBe(true)
-  expect((await gateway.call('PUT', `${path}/null-check-cadence`, edit, browser)).status).toBe(403)
+  expect((await gateway.call('PUT', `${path}/null-check-cadence`, { ...edit, confirm }, browser)).status).toBe(403)
+  expect((await gateway.call('PUT', `${path}/null-check-cadence`, edit, native)).status).toBe(400)
+  for (const changed of [{ fast: 4 }, { slow: 2 }, { ticket: 'c'.repeat(32) }]) {
+    expect((await save({ ...edit, confirm: { ...confirm, ...changed } })).status).toBe(409)
+  }
   expect((await gateway.call('PUT', `${path.replace('sglang', 'missing')}/null-check-cadence`, edit, native)).status).toBe(404)
   for (const change of [{ actor: 'member' }, { fast: true }, { slow: 9 }, { revision: -1 }, { cluster: 'a;b' },
     { session: 'other' }, { root: 'another' }, { signature: 'mine' }]) expect((await save({ ...edit, ...change })).status).toBe(400)

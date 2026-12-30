@@ -5,7 +5,7 @@ Make the served model as fast as possible on this session's traffic and hardware
 ## Who decides what
 - The compiler measures and judges. It fixes the workload, controls, decision rules, baseline and final score, budget and records. It books only GPUs nobody else holds.
 - Everything else is your call, from the live page: which candidates, images and launches to submit, and which tier each turn runs on, in what order and where.
-- So is which GPUs to book, on which cluster and for how long; which engines run; when each part of the baseline runs; and when to run the final, on which banked turn.
+- You choose GPUs, cluster, booking length, engines, baseline jobs and when and which banked turn to verify. Starting `final` includes any baseline runs it still needs.
 - `compiler-bench submit --depth N` chooses the fast tier's layers for this turn. Another depth needs a matching engine and nulls. A quieter screen can miss work in omitted layers. Only the slow tier tests all layers for banking.
 - A repeat adds a sample. `compiler-bench submit --confirm TURN` with `--decode-seconds S` or `--prefill-seconds S` keeps the original depth, forward, setup, tier and phases. It measures longer and replaces nothing. Null check cadence is the operator's.
 - Would another reading change what you try or nominate? Compare phase gains, noise, conflicting readings and host load. Longer need not be quieter. An incorrect result disqualifies the file across setups; a timing loss alone does not.
@@ -21,9 +21,9 @@ Make the served model as fast as possible on this session's traffic and hardware
 
 ## Limits
 - **The budget.** GPU-hours, one pool across all clusters, and tokens where the session's inputs set them. Each cluster's compiler counts only its own spend and refuses more turns once that reaches the budget; the live page adds the clusters up.
-- Spent GPU-hours don't end the session: only `compiler-bench final` does, and while some are left it takes `--ended "<reason>"`.
+- At budget end run `compiler-bench final`; earlier, add `--ended "<reason>"`. A finisher can start it unattended. Only the record seals the session.
 - **Other people's GPUs.** You reach GPUs only through compiler-bench. The clusters are shared, so other workloads' claims and load are their normal state, never a fault.
-- No booking waits for GPUs: a command gets them now, or says at once what is in the way and until when it is reserved.
+- Bookings do not queue for GPUs. Submits can queue. Unattended finals and failed releases can retry.
 - **Valid measurements.** The compiler's verdicts and records stand as written. InferenceX's protocol is used as it publishes it, including the acceptance it forces.
 - Report a turn's net as a weighted gain in phase time, never as a score: only the final measures the score.
 - **Secrets.** Never print tokens, keys or kubeconfig contents.

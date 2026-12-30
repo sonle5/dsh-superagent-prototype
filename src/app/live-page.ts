@@ -36,6 +36,8 @@ const fast = z.number().refine(n => [1, 2, 4, 9].includes(n)), slow = z.number()
 const policy = z.object({ session: identity, revision: z.number().int().nonnegative(), fast, slow })
 export const CadenceEdit = policy.extend({ cluster: z.string().regex(/^[a-z0-9-]{1,32}$/) }).strict()
 export type CadenceEdit = z.infer<typeof CadenceEdit>
+export const ConfirmedCadence = CadenceEdit.extend({ confirm: z.strictObject({ ticket: identity, fast, slow }) })
+export type ConfirmedCadence = z.infer<typeof ConfirmedCadence>
 export const SignedCadence = z.strictObject({ payload: z.base64().min(1).max(2048), signature: z.string().regex(/^[0-9a-f]{128}$/) })
 const change = CadenceEdit.extend({ purpose: z.literal('null-check-cadence/v1'), actor: z.string().regex(/^[A-Za-z0-9-]+$/),
   ticket: identity, issued: z.number().int() })
@@ -55,7 +57,7 @@ export function freshPage(view: unknown): boolean {
 }
 
 /** The gateway before signing and the deployment before relaying both bind an edit to a fresh, unambiguous reading. */
-export function currentCadence(view: unknown, edit: CadenceEdit): boolean {
+export function currentCadence(view: unknown, edit: CadenceEdit, confirm?: ConfirmedCadence['confirm']): boolean {
   if (!freshPage(view)) return false
   const data = z.object({ page: z.object({ data: z.object({ clusters: z.array(z.looseObject({ name: z.string() })) }) }) }).safeParse(view)
   if (!data.success) return false
@@ -63,6 +65,7 @@ export function currentCadence(view: unknown, edit: CadenceEdit): boolean {
   const cluster = clusterPolicy.safeParse(matches[0])
   if (matches.length !== 1 || !cluster.success) return false
   const current = cluster.data.facts.null_cadence
+  if (confirm && (confirm.fast !== current.fast || confirm.slow !== current.slow)) return false
   return current.session === edit.session && current.revision === edit.revision && (current.fast !== edit.fast || current.slow !== edit.slow)
     && current.choices.fast.includes(edit.fast) && current.choices.slow.includes(edit.slow)
 }

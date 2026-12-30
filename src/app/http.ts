@@ -36,7 +36,7 @@ import { ProviderControlError, addProxyProvider, providerControl, resetProvider,
 import { LIMITS } from '../limits.ts'
 import type { LimitHolds } from './limit-holds.ts'
 import { MeterAnswer, type TicketMeters } from './ticket-meter.ts'
-import { CadenceConflict, SignedCadence, type LivePages } from './live-page.ts'
+import { CadenceConflict, ConfirmedCadence, SignedCadence, type LivePages } from './live-page.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -463,10 +463,16 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
       if (error instanceof FleetControlError) throw new RouteError(error.status, error.message)
       throw error
     }
-    if (cadence && !target.remote) throw new RouteError(404, 'Unknown operation')
-    const raw = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0)
-      : await readBodyBytes(req, 4 * LIMITS.promptMaxChars.max + 4096)
-    const payload = raw.toString('utf8')
+    let payload = ''
+    if (cadence) {
+      // Only a remote gateway holds an owner signing key, never a local deployment.
+      if (!target.remote) throw new RouteError(404, 'Unknown operation')
+      const edit = ConfirmedCadence.parse(await readBody(req, 4096))
+      if (edit.confirm.ticket !== suffix.split('/')[1]) throw new CadenceConflict('Refresh the live page before saving')
+      payload = JSON.stringify(edit)
+    } else if (method !== 'GET' && method !== 'HEAD') {
+      payload = (await readBodyBytes(req, 4 * LIMITS.promptMaxChars.max + 4096)).toString('utf8')
+    }
     const targetUrl = new URL(managementApi(target, suffix), target.url)
     targetUrl.search = url.search
     let response: Response

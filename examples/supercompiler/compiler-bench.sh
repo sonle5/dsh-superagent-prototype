@@ -12,7 +12,9 @@ COMMAND=$1; shift
 case $COMMAND in
   null-check-cadence) fail 'only a person can change Null check cadence on the live page';;
   view|page|status|snapshot|where-time|follow|lock|changes|test|capacity) ;;
-  *) for arg; do case ${arg%%=*} in --r|--ro|--roo|--root) fail 'use this Ticket for changes';; esac; done;;
+  *) for arg; do case ${arg%%=*} in --r|--ro|--roo|--root)
+       [ "$COMMAND" != resolve ] || fail 'resolve runs a setup image; use this Ticket'
+       fail 'use this Ticket for changes';; esac; done;;
 esac
 
 if [ "$COMMAND" = view ] && [ -z "$NAME" ]; then

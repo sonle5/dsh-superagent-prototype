@@ -10,7 +10,7 @@ NL='
 '
 END=$(($(date +%s) + 345600))
 again() { sleep 60; [ "$(date +%s)" -lt "$END" ] || { echo "finish: given up after 4 days" >&2; exit 1; }; }
-LIMIT='$t = shift; $p = fork // die; exec @ARGV unless $p; $SIG{ALRM} = sub { kill KILL => $p }; alarm $t; waitpid $p, 0; exit($? != 0)'
+LIMIT='$t=shift; $p=fork // die; exec @ARGV unless $p; $SIG{ALRM}=sub { kill KILL => $p }; alarm $t; waitpid $p,0; exit($?!=0)'
 pod() {
   t=$1 s=$2; shift 2
   out=$(perl -e "$LIMIT" "$t" kubectl exec --context "$CTX" -n "$NS" nexus-compiler -- \
@@ -50,11 +50,11 @@ comment() { until printf '%s\n' "$1" | gh issue comment "$N" -R "$R" --body-file
 looks=0 known='[]'
 while :; do
   looks=$((looks+1))
-  all=$(jq -r '.[]|[.name,.context,.namespace]|@tsv' "$INDEX" | while read -r name CTX NS; do
+  all=$(jq -r '.[]|[.name,.context,.namespace,.state]|@tsv' "$INDEX" | while read -r name CTX NS link; do
     missing=missing
     probe || target=$missing
-    export name CTX NS target
-    printf %s "$out" | jq -Rnc '($ENV|{name,CTX,NS,state:.target})+
+    export name CTX NS link target
+    printf %s "$out" | jq -Rnc '($ENV|{name,CTX,NS,link,state:.target})+
       (first(inputs|fromjson?|objects|{turn0,net:.final_target.net_gain_pct})//{})'
   done)
   rows() { printf %s "$all" | jq -rs "$@"; }
@@ -64,7 +64,7 @@ while :; do
     (all(.state!="missing") or ($n>=10 and $s!=[]))' >/dev/null; then break; fi
   again
 done
-rows '.[]|select(.state=="missing")|"\(.name): not read"' >&2
+rows '.[]|select(.state=="missing")|"\(.name): not read (\(.link))"' >&2
 pick=$(rows -e 'map(select(.state!="absent" and .state!="missing")) |
   map(select(.state!="active")) as $p |
   if length==0 then "MODE=none" elif ($p|length)>1 then "NAME= MODE=conflict"

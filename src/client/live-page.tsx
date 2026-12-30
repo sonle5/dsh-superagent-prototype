@@ -141,13 +141,17 @@ function CadenceEditor({ t, call, ticket, rule, stale, close, saved }: {
   t: T; call: Call; ticket: string; rule: Cadence; stale: boolean; close: () => void; saved: (next: Cadence) => void
 }) {
   const [draft, setDraft] = useState(rule)
+  const [review, setReview] = useState(false)
   const [saving, setSaving] = useState(false), [failed, setFailed] = useState(false)
   const unchanged = draft.fast === rule.fast && draft.slow === rule.slow
+  const interval = (tier: 'fast' | 'slow', n: number) => n === 1 ? t('cadenceEvery')
+    : t(tier === 'fast' ? 'cadencePeriod' : 'cadenceGroup', { n: String(n) })
   async function apply() {
-    if (saving || stale || unchanged) return
+    if (!review || saving || stale || failed || unchanged) return
     setSaving(true)
     try {
-      const receipt = await call('PUT tickets/:id/null-check-cadence', { id: ticket, body: draft })
+      const confirm = { ticket, fast: rule.fast, slow: rule.slow }
+      const receipt = await call('PUT tickets/:id/null-check-cadence', { id: ticket, body: { ...draft, confirm } })
       if (receipt.session !== rule.session || receipt.cluster !== rule.cluster || receipt.revision !== rule.revision + 1
           || receipt.fast !== draft.fast || receipt.slow !== draft.slow) throw new Error(t('cadenceFailed'))
       saved({ ...draft, revision: receipt.revision })
@@ -155,18 +159,21 @@ function CadenceEditor({ t, call, ticket, rule, stale, close, saved }: {
   }
   return <Modal open className="dt-cadence" title={t('cadenceChange')} closeLabel={t('close')} onClose={() => { if (!saving) close() }}
     description={t('cadenceScope', { cluster: rule.cluster })} footer={<>
+      {review && <Button variant="primary" disabled={stale || saving || failed} onClick={() => void apply()}>
+        {saving ? t('loading') : t('confirm')}
+      </Button>}
       <Button disabled={saving} onClick={close}>{t('cancel')}</Button>
-      <Button variant="primary" disabled={stale || saving || unchanged} onClick={() => void apply()}>{saving ? t('loading') : t('cadenceApply')}</Button>
+      {!review && <Button variant="primary" disabled={stale || unchanged} onClick={() => setReview(true)}>{t('cadenceApply')}</Button>}
     </>}>
     {(['fast', 'slow'] as const).map(tier => {
       const title = t(tier === 'fast' ? 'cadenceFast' : 'cadenceSlow')
-      return <label key={tier}>{title}<select aria-label={title} className="dt-select" disabled={saving || stale} value={draft[tier]}
+      return <label key={tier}>{title}<select aria-label={title} className="dt-select" disabled={review || stale} value={draft[tier]}
         onChange={event => setDraft({ ...draft, [tier]: Number(event.target.value) })}>
-        {choices[tier].map(n => <option value={n} key={n}>{n === 1 ? t('cadenceEvery')
-          : t(tier === 'fast' ? 'cadencePeriod' : 'cadenceGroup', { n: String(n) })}</option>)}
-      </select></label>
+        {choices[tier].map(n => <option value={n} key={n}>{interval(tier, n)}</option>)}
+      </select>{review && rule[tier] !== draft[tier] && <span>{t('cadencePrevious', { value: interval(tier, rule[tier]) })}</span>}</label>
     })}
     <p>{t('cadenceExplain')}</p>
+    {review && <p role="status">{t('cadenceSteering')}</p>}
     {(stale || failed) && <p role="alert">{t(stale ? 'cadenceStale' : 'cadenceFailed')}</p>}
   </Modal>
 }

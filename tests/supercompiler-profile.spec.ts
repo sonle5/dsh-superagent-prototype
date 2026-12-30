@@ -71,7 +71,8 @@ it('gives every agent of a Ticket the goal page: the compiler\'s text word for w
     'Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses it and the line goes to the ticket\'s worker',
   ]) expect(goal).toContain(fact)
   expect(createHash('sha256').update(readFileSync(join(dir, 'goal.md'), 'utf8')).digest('hex'))
-    .toBe('983f4b657a2de4b6fd59c3704b2e4a8bbe13503b0498519a1c1063267f1cbd81')
+    .toBe('d11f6db78fc2a21aa058b42b81fd9afdbed9707b0daa8589b8e43b4b0fafc167')
+  expect(goal).toContain('Bookings do not queue for GPUs. Submits can queue. Unattended finals and failed releases can retry.')
   expect(goal).toContain('submit --depth N')
   expect(goal).toContain('submit --confirm TURN')
   expect(goal).toContain('matching stock jobs')
@@ -245,6 +246,7 @@ const MARKER = JSON.stringify({ root: '/data/sc-run/supercompiler/tune-1', issue
 
 /** One cluster's session as the stand-in compiler of `runFinish` answers for it. */
 interface Finishing {
+  connection?: string
   /** What `snapshot` says: no session without `phase`, none that recorded its inputs without a budget; `nets`, the banked turns' net gains. */
   phase?: 'starting' | 'active'; budget?: null; nets?: number[]
   /** `status.final_target` still considers turns older than `snapshot`'s last 100. */
@@ -359,7 +361,7 @@ function runFinish(pods: Record<string, Finishing>, { marker = true, sessionRoot
   const markerText = JSON.stringify({ ...JSON.parse(MARKER), root: sessionRoot, ...recorded ? { cluster: recorded.name, context: recorded.context, namespace: recorded.namespace } : {} })
   const files: Record<string, string | undefined> = { comments, refused: String(refused), hold: hold ? '' : undefined, days: days ? '' : undefined, log: '',
     'work/tune-1/.compiler-bench.json': marker ? markerText : undefined,
-    'clusters.json': JSON.stringify(Object.keys(pods).map(name => cluster(name, [], 'connected', 'sc'))) }
+    'clusters.json': JSON.stringify(Object.entries(pods).map(([name, pod]) => cluster(name, [], pod.connection, 'sc'))) }
   for (const [name, { phase, budget = 74, nets = [], olderNets = [], baseline, afterFinal, record, agent, writes, zero, bookings = [], busy = 0, runningFinal = false,
     unfinished = false, accepted = false, startsDuringProbe = false, lostWhileFollowing, ineligible, losesContact, priorFinal, noFinalForm = 'long', wrong = {} }] of Object.entries(pods)) {
     mkdirSync(join(root, name, 'session'), { recursive: true })
@@ -749,6 +751,9 @@ it('compiler-bench limits changes to its own Ticket even with an explicit cluste
   }
   expect(runBench(['submit'], { sessionRoot: other })).toMatchObject({ status: 2, calls: [] })
   expect(runBench(['status', '--root', other]).calls).toHaveLength(1)
+  expect(runBench(['resolve', '--root', other])).toMatchObject({ status: 2, calls: [], error: expect.stringContaining('runs a setup image') })
+  expect(runBench(['resolve'], { pods: { 'ric1-rd': 'exit 0' } }).calls).toEqual([
+    expect.stringContaining('compiler-bench resolve --root /data/sc-run/supercompiler/tune-1')])
 })
 
 it('compiler-bench submit gives the pod the calling agent id and returns when its run starts (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
@@ -1237,10 +1242,11 @@ it('finish posts again what GitHub did not take, and gives back the GPUs meanwhi
 
 it('finish goes on after ten looks and cleans up missing clusters when they answer, including an early baseline and a root with no session', { timeout: 30_000 }, () => {
   const without = runFinish({ one: { phase: 'active', writes: RECORD },
-    two: { afterFinal: 'one', phase: 'starting', baseline: { 'repeat-1': { state: 'running', job: '111-1' } }, bookings: ['2,3'], wrong: { 'fault booking': 1 } },
+    two: { connection: 'tunnel-down', afterFinal: 'one', phase: 'starting', baseline: { 'repeat-1': { state: 'running', job: '111-1' } }, bookings: ['2,3'], wrong: { 'fault booking': 1 } },
     three: { afterFinal: 'one' }, four: { phase: 'active', nets: [2], bookings: ['4,5'], wrong: { 'down stop': 10 } } })
   expect(without.comment()).toBe(posted('one', RECORD))
   expect(without.calls().filter(call => call === 'one: stop zero')).toHaveLength(10)
+  expect(without.waiter()).toContain('two: not read (tunnel-down)')
   expect(without.asked('two')).toEqual(['two: stop repeat-1', 'two: booking', 'two: booking --release 2,3', 'two: booking'])
   expect(without.calls()).toContain('three: snapshot')
   expect(without.asked('three')).toEqual([])

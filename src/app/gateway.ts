@@ -16,7 +16,7 @@ import { LIMITS } from '../limits.ts'
 import { SUBSCRIPTION_LOGINS, SubscriptionAccount, redactSensitive, type FleetNativeTarget } from './fleet.ts'
 import { setTicketProvider, syncProxyProviders, unsetTicketProvider, type ProxyFleet } from './providers.ts'
 import { MeterWant, TicketUsage, type MeterAnswer } from './ticket-meter.ts'
-import { CadenceEdit, currentCadence, freshPage } from './live-page.ts'
+import { CadenceEdit, ConfirmedCadence, currentCadence, freshPage } from './live-page.ts'
 
 const PREFIX = '/gateway/api'
 const COOKIE = 'dsh-superagent-gateway'
@@ -892,11 +892,11 @@ function cadenceKey(stateDir: string, actor: string, deployment: DeploymentConfi
 
 async function saveCadence(req: IncomingMessage, deployment: DeploymentConfig, ticket: string, actor: string, key: KeyObject) {
   if (!/^[a-f0-9]{32}$/.test(ticket)) throw new GatewayError(400, 'Invalid Ticket')
-  const edit = CadenceEdit.parse(await jsonBody(req))
+  const { confirm, ...edit } = ConfirmedCadence.parse(await jsonBody(req))
   const init = { redirect: 'error', signal: AbortSignal.timeout(12_000) } as const
   try {
     const page = await deploymentJson(deployment, `tickets/${ticket}/live-page`, init)
-    if (!currentCadence(page, edit)) throw new GatewayError(409, 'Refresh the live page before saving')
+    if (confirm.ticket !== ticket || !currentCadence(page, edit, confirm)) throw new GatewayError(409, 'Refresh the live page before saving')
     const { cluster, session, revision, fast, slow } = edit
     const raw = Buffer.from(JSON.stringify({ purpose: 'null-check-cadence/v1', actor, cluster, session, ticket,
       revision, fast, slow, issued: Math.floor(Date.now() / 1000) }))
