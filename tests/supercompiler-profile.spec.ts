@@ -71,7 +71,7 @@ it('gives every agent of a Ticket the goal page: the compiler\'s text word for w
     'Resuming a finished subagent takes one of the 8 active subagent slots; when all 8 are in use, DSH refuses it and the line goes to the ticket\'s worker',
   ]) expect(goal).toContain(fact)
   expect(createHash('sha256').update(readFileSync(join(dir, 'goal.md'), 'utf8')).digest('hex'))
-    .toBe('f523b10198d52e28a32a5c099b29a921795bf46301b885aeb427faac40ccf3d1')
+    .toBe('f71fdd9af15f6eefb403c796dac6e75fa118bb03fe1d5873550b8c578a53e00b')
   expect(goal).toContain('Bookings do not queue for GPUs. Submits can queue. Unattended finals and failed releases can retry.')
   expect(goal).toContain('submit --depth N')
   expect(goal).toContain('submit --confirm TURN')
@@ -89,8 +89,19 @@ it('gives every agent of a Ticket the goal page: the compiler\'s text word for w
 it('delivers that goal natively to the worker and to each subagent, not as a skill (sonle5/nexus-compiler#874)', () => {
   const config = PromptConfigSchema.parse(json('prompts.json'))
   const { goal } = config
-  expect(composePrompt(config, 'worker')).toContain(`## Goal\n${goal}`)
-  expect(teamSection(config, 'goal')).toBe(`## Goal\n${goal}`)
+  const worker = composePrompt(config, 'worker')
+  const child = teamSection(config, 'goal')
+  expect(worker).toContain(`## Goal\n${goal}`)
+  expect(child).toBe(`## Goal\n${goal}`)
+  for (const prompt of [worker, child]) {
+    for (const fact of ['A bank is an option for the final, not the goal', 'With no bank after the baseline checks, the final records a failed verdict',
+      'remaining budget and, when available, the estimated final cost', 'The lead can work alone or with parallel writers',
+      'same goal and budget', 'decide how to coordinate', 'can exchange messages while measurements run',
+      'The lead chooses GPUs', 'Only the lead starts `compiler-bench final`']) {
+      expect(prompt).toContain(fact)
+    }
+    expect(prompt).not.toMatch(/Keep searching while|why further search|no assigned strategies|Use the host's own messages|Search in parallel while measurements run/i)
+  }
   expect(composePrompt(config, 'orchestrator')).not.toContain('## Goal')
 })
 
