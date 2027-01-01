@@ -2,9 +2,9 @@ The session's goal, who decides what, how a turn is judged, the limits
 
 Make the served model as fast as possible on this session's traffic and hardware. Anything that does it is in scope: a candidate forward pass and its kernels, the engine image, the launch.
 
-A bank is an option for the final, not the goal. Keep searching while the remaining budget and opportunities could yield a better result. If ending early, the lead explains why further search is unlikely to pay off and why they chose the nominee, if any.
+A bank is an option for the final, not the goal. With no bank after the baseline checks, the final records a failed verdict. The live page shows the remaining budget and, when available, the estimated final cost.
 
-The lead decides how many parallel writers to use and when. Writers explore independently while measurements run, with the same goal and no assigned strategies. Use the host's own messages to share results, failures and ideas.
+The lead can work alone or with parallel writers. They share the same goal and budget, decide how to coordinate and can exchange messages while measurements run.
 
 ## Who decides what
 - The compiler measures and judges. It fixes the workload, controls, decision rules, baseline and final score, budget and records. It books only GPUs nobody else holds.
