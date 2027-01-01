@@ -46,8 +46,8 @@ export function DeploymentPage({ setup, form, accounts: showAccounts,
       return { revision: revision + 1, restarting: false }
     } })
   const accounts = setup.accounts
-  // Remote browsers (`memory` mode) are read-only; `unavailable` indicates `dsh-superagent` is still starting.
-  const readOnlyHint = managed ? t('deploymentManagedProfile') : !form ? t('deploymentNoForms') : snapshot?.mode === 'memory' ? t('deploymentReadOnly')
+  // `unavailable` indicates `dsh-superagent` is still starting or the namespace is not exposed.
+  const readOnlyHint = managed ? t('deploymentManagedProfile') : !form ? t('deploymentNoForms')
     : snapshot?.status === 'loading' ? t('loading') : snapshot?.status === 'unavailable' ? t('deploymentUnavailable')
     : !editable ? t('deploymentReadOnly') : undefined
   const limit = (key: typeof MACHINE_LIMITS[number], label: string) => <Field label={label}>

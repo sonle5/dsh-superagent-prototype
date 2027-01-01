@@ -6,7 +6,7 @@ import { z } from 'zod'
 import { DEPLOYMENT_ROUTES, INTERNAL_ROUTES, SUBSCRIPTION_PROVIDERS, THREAD_FILTERS, TICKET_FILTERS, matchesRoute, type Api,
   type ApiResponse, type RouteParams, type SubscriptionProvider } from './api.ts'
 import { sourceSkills } from './context.ts'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
@@ -505,7 +505,8 @@ function registerManagement(ctx: Context, stateDir: string, runtime?: HttpHost, 
     handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      const port = ctx.webServer.port
+      if (port === undefined || !sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       if (!matchesNativeToken(stateDir, req.headers[INTERNAL_HEADER])) {
         const rejection = legacyRequestRejection(ctx.connection, req)
         if (rejection !== undefined) {

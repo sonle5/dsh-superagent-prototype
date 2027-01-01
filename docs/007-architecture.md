@@ -344,6 +344,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/ticket-meter.ts` | `TicketMeters`: each metered Ticket's key, spend so far and spend as the deployment asks the gateway for them, the route its worker takes, and `readBudget` |
 | `src/app/live-page.ts` | `LivePages`: what the page command prints for the people who look at a Ticket, one read for all of them, and the last page in the store |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and applies the current role model to a Session's next request |
+| `src/app/model-catalog.ts` | `hostModelCatalog`: the deployment model catalog from DSH 0.4's model controller, or from the Session controller on earlier DSH versions |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |

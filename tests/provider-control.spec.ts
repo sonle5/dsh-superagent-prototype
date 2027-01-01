@@ -84,6 +84,7 @@ beforeEach(() => {
     if (method === 'llm/listConfigurableProviders') return [{
       provider: 'one-nexus', displayName: 'One Nexus', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'one-nexus'],
     }]
+    if (method === 'models/catalog') return structuredClone(catalog)
     if (method === 'session/modelCatalog') return structuredClone(catalog)
     if (method === 'credentials/describe') {
       return Object.fromEntries((args.refs as string[]).map(ref => [ref, { configured: true, source: 'user', writable: true }]))
