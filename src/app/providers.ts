@@ -12,7 +12,7 @@ export type ProxyFleet = Pick<Fleet, 'managementTarget' | 'modelProxyStatus' | '
   | 'revokeModelProxyKey' | 'finalizeModelProxyKey'> & { view(): Promise<{ deployments: { id: string }[] }> }
 import { SUBSCRIPTION_PROVIDERS, accountProviderId, type ModelProxyView, type SubscriptionAccountView,
   type SubscriptionModelView, type SubscriptionProvider } from './api.ts'
-import { NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
+import { NativePeerHttpError, NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
 import { ticketProvider, ticketProviderId } from './ticket-meter.ts'
 
 const Namespace = z.object({
@@ -173,13 +173,13 @@ async function settings(target: FleetNativeTarget): Promise<z.infer<typeof Descr
   return Describe.parse(await rpc(target, 'settings/describe', {}))
 }
 
-/** DSH 0.4 serves the model catalog from the models namespace; earlier deployments serve it from the session namespace. */
+/** DSH 0.3 and 0.4 serve the model catalog from the models namespace; 0.2.x serves it from the session namespace and answers 404 for unknown endpoints. */
 async function modelCatalog(target: FleetNativeTarget): Promise<unknown> {
   try {
     return await rpc(target, 'models/catalog', {})
   } catch (error) {
-    try { return await rpc(target, 'session/modelCatalog', {}) }
-    catch { throw error }
+    if (!(error instanceof NativePeerHttpError) || error.status !== 404) throw error
+    return rpc(target, 'session/modelCatalog', {})
   }
 }
 

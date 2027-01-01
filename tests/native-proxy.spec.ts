@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { afterEach, expect, it, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
-import { nativePeerRpc, registerNativeTransport } from '../src/app/native-transport.ts'
+import { NativePeerHttpError, nativePeerRpc, registerNativeTransport } from '../src/app/native-transport.ts'
 import { nativeEventId, nativeSessionId, nativeWorkspaceId } from '../src/app/native-aggregate.ts'
 import { nativeToken } from '../src/app/native-auth.ts'
 
@@ -368,6 +368,22 @@ it('accepts a successful unary RPC that has no value', async () => {
     ref: 'EXAMPLE_API_KEY',
     value: 'not-returned',
   })).resolves.toBeUndefined()
+})
+
+it('reports a peer HTTP failure status as NativePeerHttpError', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'dsh-native-http-'))
+  cleanup.push(() => rmSync(state, { recursive: true, force: true }))
+  const server = createServer((_request, response) => { response.writeHead(404, { 'content-type': 'text/plain' }).end('not found') })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  cleanup.push(() => new Promise<void>(resolve => server.close(() => resolve())))
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const target = {
+    id: 'sglang', remote: false, repository: 'onenexus-team/sglang', url, nativeUrl: url, profile: 'superagent-sglang',
+    stateDir: state, workspace: '/tmp/sglang', token: nativeToken(state)!,
+  }
+  const error = await nativePeerRpc(target, 'models/catalog', {}).catch((caught: unknown) => caught)
+  expect(error).toBeInstanceOf(NativePeerHttpError)
+  expect(error).toMatchObject({ status: 404, message: '404 from onenexus-team/sglang' })
 })
 
 function socketOpen(socket: WebSocket): Promise<void> {

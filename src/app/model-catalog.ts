@@ -17,7 +17,7 @@ function legacyCatalog(service: object): (() => Promise<ModelCatalog>) | undefin
  */
 export function hostModelCatalog(ctx: Context): Promise<ModelCatalog> {
   const controller = ctx.get('modelController')
-  if (controller !== undefined) return controller.catalog()
+  if (controller !== undefined && typeof controller.catalog === 'function') return controller.catalog()
   const sessionController = ctx.get('sessionController')
   const legacy = sessionController === undefined ? undefined : legacyCatalog(sessionController)
   if (legacy !== undefined) return legacy()

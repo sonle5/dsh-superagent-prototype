@@ -452,6 +452,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/model-catalog.spec.ts` | The Host model catalog from DSH 0.3 and 0.4's model controller, with the 0.2.x Session controller fallback |
 | `tests/limit-holds.spec.ts` | Holds on model routes and GitHub tokens, their probes, a settings switch, Resume now, and a GitHub budget down to its reserve |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/gateway.spec.ts` | The public gateway: GitHub device and organization sign-in, session-cookie and native-token issuance, per-person registry isolation, self-service onboarding, agent- and model-credential provisioning, Ticket meter keys, spends so far and spends, trusted-controller enforcement, same-origin admission, and deployment management/native HTTP/WebSocket forwarding |

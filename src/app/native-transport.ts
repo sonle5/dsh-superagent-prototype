@@ -36,10 +36,11 @@ function webPort(ctx: Context): number {
 
 /** Launch URL from a Host before the entry-url event; DSH 0.4 removes this Connection member. */
 function connectionAuthenticatedUrl(ctx: Context, base: string): string {
-  const connection: object = ctx.connection
-  const authenticate = (connection as { readonly authenticatedUrl?: (baseUrl: string) => string }).authenticatedUrl
-  if (typeof authenticate !== 'function') throw new Error('This DSH Host publishes no authenticated Web launch URL')
-  return authenticate.call(connection, base)
+  const connection = ctx.connection
+  if ('authenticatedUrl' in connection && typeof connection.authenticatedUrl === 'function') {
+    return connection.authenticatedUrl(base)
+  }
+  throw new Error('This DSH Host publishes no authenticated Web launch URL')
 }
 
 /** Newer DSH releases publish launch URLs through an event that older peer types omits. */
@@ -360,6 +361,11 @@ export class NativePeerRpcError extends Error {
   constructor(readonly code: string, message: string, readonly details: object) { super(message) }
 }
 
+/** A peer answered a Remote call with an HTTP error status instead of a server envelope. */
+export class NativePeerHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
 interface NativeControllerState {
   /** Controller event-stream client ids mapped to each peer's local generation. */
   readonly eventClients: Map<string, Map<string, string>>
@@ -511,7 +517,7 @@ async function callPeer(
     redirect: 'error',
     signal: peerSignal(signal),
   })
-  if (!response.ok) throw new Error(`${response.status} from ${peerLabel(target)}`)
+  if (!response.ok) throw new NativePeerHttpError(response.status, `${response.status} from ${peerLabel(target)}`)
   const parsed = serverEnvelope(await response.json() as unknown, envelope.rpcId)
   if (parsed === undefined) throw new Error(`Invalid native response from ${peerLabel(target)}`)
   return parsed

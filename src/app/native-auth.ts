@@ -1,4 +1,5 @@
 /** Shared loopback capability used between the Desktop controller and one deployment. */
+import type { ConnectionTrustRequest, HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -40,8 +41,12 @@ export function nativeToken(stateDir: string, create = true): string | undefined
  * @param request - Request headers to check.
  * @returns 401 or 403 when a legacy host refuses the request, otherwise undefined.
  */
-export function legacyRequestRejection<R>(connection: object, request: R): 401 | 403 | undefined {
-  const reject = (connection as { readonly requestRejection?: (request: R) => 401 | 403 | undefined }).requestRejection
+export function legacyRequestRejection(
+  connection: HostConnectionHandle,
+  request: ConnectionTrustRequest,
+): 401 | 403 | undefined {
+  if (!('requestRejection' in connection)) return undefined
+  const reject = connection.requestRejection
   return typeof reject === 'function' ? reject.call(connection, request) : undefined
 }
 
