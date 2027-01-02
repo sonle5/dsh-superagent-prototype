@@ -100,7 +100,7 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   const children = new Map<string, Child>()
   const messages: { sender: string; target: string; text: string }[] = []
   const closed = new Set<string>()
-  const childAgent = (id: string, child: Child) => ({ id, status: 'running', session: { id, header: { id, parentSession: child.parent },
+  const childAgent = (id: string, child: Child) => ({ id, status: 'running', session: { id, header: { id, parentSession: child.parent, origin: 'subagent' },
     snapshotEvents: () => [...child.history], append: vi.fn((event: { type: string; data?: unknown }) => { child.history.push(event); return event }) } }) as never
   const settle = (id: string, wake = true) => {
     const child = children.get(id)

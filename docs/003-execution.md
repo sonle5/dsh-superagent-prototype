@@ -46,7 +46,7 @@ A person can also start a turn by writing directly in the Executor Session. It i
 
 ### Telling a worker what changed
 
-Two settings, both off by default, tell the Executor of an open Ticket what changed around its work. When either is set, each launch and each waiting Report arms a wake for the Ticket. It is kept in the effect queue, so a restart keeps it, and it looks every two minutes until the Ticket ends.
+Two settings, both off by default, tell the Executor of an open Ticket what changed around its work. When either is set, each launch and each waiting Report arms a wake for the Ticket. It is kept in the effect queue, so a restart keeps it, and it looks every two minutes until the Ticket ends. A Supercompiler writer whose shell reports a detached `compiler-bench submit` brings the same check forward. While a reply is outstanding it checks again after ten seconds, for up to two minutes per submit. Only the wake command's output is routed.
 
 - **The wake check (`executor.wake`):** a command run with `sh` in the execution root and the execution variables, as the finish command runs, for at most two minutes. The first line of its output is `cursor: <text>`, the point it read up to, and each line after it is a change. `DSH_SUPERAGENT_WAKE_SINCE` gives it the cursor of its last look that routed its lines, empty at the first, so it prints what changed since. With no change it prints its cursor alone, and nothing is sent.
 - **The wake timer (`executor.wakeMinutes`):** once that many minutes passed since a waiting Report, with no turn, subagent or shell job of the Executor's running.
@@ -77,7 +77,7 @@ With `executor.tokenBudget` set to a path inside the Ticket directory, every Tic
 
 The meter refuses a call once the Ticket's spend reaches either limit; a Ticket with no limit is never refused, and its spend is still recorded. That refusal ends the Ticket as `dropped`; it is no shared limit to hold the route for. When a metered Ticket ends, the gateway revokes its key, then reads its spend and removes its profile. The finish command receives the spend, `{ticket, state, inputTokens, outputTokens, requests, models, limit, asOf}` with `asOf` the UTC time of the read and `models` the same spend per model with each model's first and last call, as `DSH_SUPERAGENT_TOKEN_SPEND`, left unset when the meter knew no key for the Ticket. A Ticket started again gets a new key with the limits its file then states, and its earlier spend still counts.
 
-While the Ticket runs, each look of its wake check (`executor.wake`, above) has the gateway read the spend so far, which keeps the key, and gets it in `DSH_SUPERAGENT_TOKEN_SPEND` too, so a profile can write it where the Ticket's worker and its records read it. A look whose spend the gateway does not read within 20 seconds runs without it.
+While the Ticket runs, each regular look of its wake check (`executor.wake`, above) has the gateway read the spend so far, which keeps the key, and gets it in `DSH_SUPERAGENT_TOKEN_SPEND` too, so a profile can write it where the Ticket's worker and its records read it. A look whose spend the gateway does not read within 20 seconds runs without it.
 
 ### Concurrency
 

@@ -47,6 +47,8 @@ const METER_TIMEOUT_MS = 2 * 60_000
  * and the timer's wake comes at the first look past its minutes.
  */
 const WAKE_CHECK_MS = 2 * 60_000
+/** While a detached writer awaits a reply, for at most one ordinary check interval per submit. */
+const WAKE_WRITER_MS = 10_000
 /** Maximum runtime for the wake command. */
 const WAKE_TIMEOUT_MS = 2 * 60_000
 /**
@@ -63,6 +65,9 @@ const WAKE_CHARS = 8000
 const WAKE_PAGE = 'The page as it is now: `compiler-bench view`'
 /** The marker the compiler ends a change line with, naming the agent that sent it. */
 const WAKE_SENDER = / \[sender=([A-Za-z0-9_.:@-]+)\]$/
+const DETACHED_SUBMIT = /\bsubmit (\d{1,10}-\d{1,20}) runs detached\b/g
+/** Limit stored hints from shell output; the ordinary cursor still covers every submission. */
+const WAKE_SUBMIT_HINTS = 256
 /** The newest lines one look tells the worker within `WAKE_CHARS`, the footer, and how many older lines it left out. */
 type WakeFit = { lines: string[]; older: number; footer?: string }
 /** Says how many older change lines a wake left out, as the compiler's `changes` command does. */
@@ -288,13 +293,13 @@ export interface ExecutorHost {
     | 'assignmentInterrupted' | 'steered' | 'note'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'keys' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
-  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'pending'>
+  readonly effects: Pick<Effects, 'enqueue' | 'expedite' | 'handle' | 'pending'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'notify' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'notify' | 'holds' | 'parentTicketId'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -1315,9 +1320,32 @@ export class DshExecutor implements Executor {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
-  /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions. Call once at startup. */
+  /** Subscribes to worker session events and subagent tool results. Call once at startup. */
   install(): void {
     const ctx = this.host.context
+    this.disposers.push(ctx.on('tools/result', ({ agent, name, arguments: args }, result) => {
+      if (!agent || agent.session.header.origin !== 'subagent' || name !== 'bash' || result.isError || this.host.closing()) return
+      if (!record(args) || typeof args.command !== 'string' || !/\bcompiler-bench\s+(?:--cluster\s+\S+\s+)?submit\b/.test(args.command)) return
+      const ticketId = this.host.sessions.parentTicketId(agent)
+      if (!ticketId) return
+      const { store, effects } = this.host, ticket = store.tickets.get(ticketId), { wake, commands } = store.settings().executor
+      if (!ticket || !liveTicket(ticket) || !runningAssignment(ticket) || handedOff(ticket) || !wake.trim() || !commands['compiler-bench']
+        || !effects.pending('wake', ticketId)) return
+      // The acknowledgement only brings a journal read forward. It never names a recipient or enters the message.
+      const key = KV.executor.wakeSubmits(ticketId), pending = store.get(key) ?? [], count = pending.length
+      for (const block of result.content) if (block.type === 'text') {
+        for (const [, run] of block.text.matchAll(DETACHED_SUBMIT)) {
+          if (pending.length >= WAKE_SUBMIT_HINTS) break
+          if (run && !pending.some(item => item.sender === agent.id && item.run === run)) {
+            pending.push({ sender: agent.id, run, until: Date.now() + WAKE_CHECK_MS })
+          }
+        }
+      }
+      if (pending.length > count) store.atomic(() => {
+        store.set(key, pending)
+        if (!this.wakeWaiting.has(ticketId)) effects.expedite('wake', ticketId)
+      })
+    }))
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       const ticketId = ticketOfSession(agent.id)
       // A turn that starts ends the look at its worker's background work and holds its worker's slot until that turn ends;
@@ -1723,7 +1751,7 @@ export class DshExecutor implements Executor {
     if (wake.trim() || wakeMinutes) this.host.effects.enqueue('wake', ticketId, { ticketId })
   }
   /**
-   * One look of an open ticket's wake, which looks again every `WAKE_CHECK_MS` until the ticket ends: it runs the `executor.wake`
+   * One look of an open ticket's wake, at `WAKE_CHECK_MS` and sooner for outstanding writer submits: it runs the `executor.wake`
    * command and routes what the command says changed since the last look that routed it (`readWake`). A line ending with
    * ` [sender=<id>]` whose sender it can reach goes to that subagent through DSH, resuming it with its history; the rest is an
    * Input of the worker, which reaches a worker at work at its next step and opens a turn for an idle one, also while its
@@ -1740,12 +1768,12 @@ export class DshExecutor implements Executor {
    * it failed for `WAKE_FAILED_MS`. A look whose cursor cannot be stored after telling a writer remembers those lines, so its
    * retry does not tell them again.
    */
-  private async wakeQueued({ ticketId }: EffectPayloads['wake']): Promise<void> {
-    const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId)
+  private async wakeQueued({ ticketId, regularAt = 0, catchUp }: EffectPayloads['wake']): Promise<void> {
+    const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId), submits = KV.executor.wakeSubmits(ticketId)
     const { wake: command, wakeMinutes } = this.host.store.settings().executor
     const open = this.host.store.tickets.get(ticketId)
     if (!open || !liveTicket(open) || (!command.trim() && !wakeMinutes)) {
-      this.host.store.delete(cursor); this.host.store.delete(heldKey); this.wakeFails.delete(ticketId)
+      this.host.store.delete(cursor); this.host.store.delete(heldKey); this.host.store.delete(submits); this.wakeFails.delete(ticketId)
       this.wakeWaiting.delete(ticketId); this.clearTold(ticketId)
       return
     }
@@ -1755,10 +1783,16 @@ export class DshExecutor implements Executor {
       const blocked = !!ticket.undelivered.length || this.resuming.has(assignment.id) || this.cooling.has(assignment.id)
       return { ticket, assignment, blocked }
     }
-    const first = hearing()
-    const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '').catch((error: unknown) =>
+    const first = hearing(), started = Date.now(), regular = started >= regularAt, before = this.host.store.get(submits) ?? []
+    // A submit that raced the last read is owed one journal check even if its hint expires before dispatch.
+    if (!regular && !catchUp && !before.some(item => item.until > started)) {
+      this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt }, regularAt - started)
+      return
+    }
+    const read = command.trim() ? await this.readWake(first.ticket, command, this.host.store.get(cursor) ?? '', regular).catch((error: unknown) =>
       ({ error: (error instanceof Error ? error.message : String(error)).slice(0, 300) })) : undefined
     const { ticket, assignment, blocked } = hearing()
+    if (assignment.id !== first.assignment.id) throw new Later('Another Assignment took over the ticket')
     const changes = read && 'changes' in read ? read.changes : undefined
     const senderLines = !!changes && changes.split('\n').some(line => WAKE_SENDER.test(line))
     let lease: SlotLease | undefined
@@ -1816,7 +1850,7 @@ export class DshExecutor implements Executor {
       } else if (!blocked && fails && !fails.told && past(fails.since, WAKE_FAILED_MS)) {
         fails.told = true
         text = `The deployment's wake check (executor.wake) has failed since ${fails.since}, so nothing tells you what changed: ${failure}`
-      } else if (!blocked && wakeMinutes) {
+      } else if (regular && !blocked && wakeMinutes) {
         const current = this.host.store.tickets.get(ticketId)
         const waiting = current ? await this.waitingSince(current) : undefined
         alive()
@@ -1833,7 +1867,24 @@ export class DshExecutor implements Executor {
           ...(fit.footer ? { footer: fit.footer } : {}) })
         else this.host.store.delete(heldKey)
         if (text) this.host.engine.note(ticketId, text, 'wake')
-        if (!fails) this.host.effects.enqueue('wake', ticketId, { ticketId }, WAKE_CHECK_MS)
+        if (!fails) {
+          const now = Date.now(), next = regular ? now + WAKE_CHECK_MS : regularAt
+          // Only acknowledgements visible before this read can be answered by it. A new submit may race a slow read or a cold resume.
+          const arrived = this.host.store.get(submits)?.slice(before.length) ?? []
+          if (before.length && changes) for (const line of changes.split('\n')) {
+            // A turn's separate counter notice reaches its author too, but isn't another submit's reply.
+            if (/; compiler-bench (?:--cluster \S+ )?where-time --turn \d+ \[turns\.jsonl\] \[sender=/.test(line)) continue
+            const sender = WAKE_SENDER.exec(line)?.[1]
+            const index = before.findIndex(item => item.sender === sender)
+            if (index !== -1) before.splice(index, 1)
+          }
+          const pending = command.trim() ? [...before, ...arrived].filter(item => item.until > now) : []
+          if (pending.length) this.host.store.set(submits, pending)
+          else this.host.store.delete(submits)
+          if (arrived.length) this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt: next, catchUp: true }, 0)
+          else this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt: next },
+            Math.max(0, Math.min(pending.length ? WAKE_WRITER_MS : WAKE_CHECK_MS, next - now)))
+        }
       })
       if (read && 'cursor' in read) this.wakeTold.delete(ticketId)
       this.wakeWaiting.delete(ticketId)
@@ -1919,15 +1970,17 @@ export class DshExecutor implements Executor {
   /**
    * One run of the wake command for `ticket`, as the finish command runs, for at most `WAKE_TIMEOUT_MS`, with `since`, the cursor
    * its last look that delivered its lines printed, in `DSH_SUPERAGENT_WAKE_SINCE` (empty at the first): its first line gives the
-   * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. A metered ticket's spend so far, which the
+   * cursor it read up to (`WAKE_CURSOR`), and the lines after it what changed since. On regular looks the ticket's spend, which the
    * gateway reads while the key stays, is in `DSH_SUPERAGENT_TOKEN_SPEND`, as the finish command gets the ticket's whole spend; one
    * the gateway cannot read within `WAKE_SPEND_MS` is left unset, as what changed matters without it.
    * @throws Error when the command fails, or its first line gives no cursor.
    */
-  private async readWake(ticket: Ticket, command: string, since: string): Promise<{ cursor: string; changes: string }> {
+  private async readWake(ticket: Ticket, command: string, since: string, regular: boolean): Promise<{ cursor: string; changes: string }> {
     const env: Record<string, string> = { ...Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value])), DSH_SUPERAGENT_WAKE_SINCE: since }
-    const spend = await this.host.meters.read(ticket.id, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(WAKE_SPEND_MS)])).catch(() => undefined)
-    if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
+    if (regular) {
+      const spend = await this.host.meters.read(ticket.id, AbortSignal.any([this.host.lifetime, AbortSignal.timeout(WAKE_SPEND_MS)])).catch(() => undefined)
+      if (spend && spend.state !== 'unknown') env.DSH_SUPERAGENT_TOKEN_SPEND = JSON.stringify(spend)
+    }
     const output = await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], this.root(), AbortSignal.any([this.host.lifetime,
       AbortSignal.timeout(WAKE_TIMEOUT_MS)]), { env, label: `the wake command for ${ticket.execution?.directory ?? ticket.id}`, timeoutMs: WAKE_TIMEOUT_MS })
     const [first = '', ...changes] = output.trim().split('\n')
