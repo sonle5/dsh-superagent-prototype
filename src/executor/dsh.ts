@@ -1768,7 +1768,7 @@ export class DshExecutor implements Executor {
    * it failed for `WAKE_FAILED_MS`. A look whose cursor cannot be stored after telling a writer remembers those lines, so its
    * retry does not tell them again.
    */
-  private async wakeQueued({ ticketId, regularAt = 0 }: EffectPayloads['wake']): Promise<void> {
+  private async wakeQueued({ ticketId, regularAt = 0, catchUp }: EffectPayloads['wake']): Promise<void> {
     const cursor = KV.executor.wakeCursor(ticketId), heldKey = KV.executor.wakeHeld(ticketId), submits = KV.executor.wakeSubmits(ticketId)
     const { wake: command, wakeMinutes } = this.host.store.settings().executor
     const open = this.host.store.tickets.get(ticketId)
@@ -1784,7 +1784,8 @@ export class DshExecutor implements Executor {
       return { ticket, assignment, blocked }
     }
     const first = hearing(), started = Date.now(), regular = started >= regularAt, before = this.host.store.get(submits) ?? []
-    if (!regular && !before.some(item => item.until > started)) {
+    // A submit that raced the last read is owed one journal check even if its hint expires before dispatch.
+    if (!regular && !catchUp && !before.some(item => item.until > started)) {
       this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt }, regularAt - started)
       return
     }
@@ -1880,8 +1881,9 @@ export class DshExecutor implements Executor {
           const pending = command.trim() ? [...before, ...arrived].filter(item => item.until > now) : []
           if (pending.length) this.host.store.set(submits, pending)
           else this.host.store.delete(submits)
-          const delay = arrived.length ? 0 : pending.length ? WAKE_WRITER_MS : WAKE_CHECK_MS
-          this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt: next }, Math.max(0, Math.min(delay, next - now)))
+          if (arrived.length) this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt: next, catchUp: true }, 0)
+          else this.host.effects.enqueue('wake', ticketId, { ticketId, regularAt: next },
+            Math.max(0, Math.min(pending.length ? WAKE_WRITER_MS : WAKE_CHECK_MS, next - now)))
         }
       })
       if (read && 'cursor' in read) this.wakeTold.delete(ticketId)

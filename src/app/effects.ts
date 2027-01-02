@@ -16,7 +16,7 @@ export interface EffectPayloads {
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
   /** Look for what changed for an open ticket's worker, over and over until the ticket ends (`DshExecutor.wakeQueued`); the key is the Ticket ID. */
-  wake: { ticketId: string; regularAt?: number }
+  wake: { ticketId: string; regularAt?: number; catchUp?: true }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string; result?: ResultSettlement }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */

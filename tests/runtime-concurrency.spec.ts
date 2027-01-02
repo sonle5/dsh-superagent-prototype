@@ -1359,6 +1359,116 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     await at(minute(4))
     expect(check.since).toEqual([''])
   })
+  const wakeDue = (ticketId: string) => h.runtime.store.db.prepare(
+    "SELECT due, attempts, value ->> '$.regularAt' AS regularAt FROM effect WHERE kind = 'wake' AND key = ?").get(ticketId)
+  it('retains the regular deadline and each writer’s own window across a slow follow-up', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1, commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const start = Date.now(), tick = (ms: number) => at(new Date(start + ms).toISOString())
+    const due = () => wakeDue(one.ticket.id)
+    const first = h.subagents.spawn(one.sessionId, 'first'), later = h.subagents.spawn(one.sessionId, 'later')
+    const meter = vi.spyOn(h.runtime.meters, 'read')
+    // A newly armed wake has no regularAt yet, even if a writer acknowledges before it runs.
+    h.runtime.effects.enqueue('wake', one.ticket.id, { ticketId: one.ticket.id })
+    detached(first, 1); h.subagents.settle(first, false)
+    expect(due()).toEqual({ due: start, regularAt: null, attempts: 0 })
+    await h.runtime.idle()
+    expect(meter).toHaveBeenCalledOnce()
+    expect(due()).toMatchObject({ due: start + 10_000, regularAt: start + 120_000 })
+    await tick(9_999)
+    expect(check.since).toEqual(['', '0'])
+    const gate = deferred()
+    check.gate = gate.promise
+    vi.setSystemTime(start + 10_000); h.runtime.effects.kick()
+    try {
+      await waitUntil(() => check.since.length === 3)
+      vi.setSystemTime(start + 15_000)
+      detached(later, 2); h.subagents.settle(later, false)
+      check.log.push(result(first, 1))
+      vi.setSystemTime(start + 20_000)
+    } finally { gate.resolve() }
+    await h.runtime.idle()
+    expect(check.since).toEqual(['', '0', '0', '0'])
+    expect(h.subagents.messages.map(message => message.target)).toEqual([first])
+    for (let ms = 30_000; ms <= 100_000; ms += 10_000) {
+      expect(due()).toMatchObject({ due: start + ms, regularAt: start + 120_000 })
+      await tick(ms)
+    }
+    const slow = deferred(), reads = check.since.length
+    check.gate = slow.promise
+    vi.setSystemTime(start + 110_000); h.runtime.effects.kick()
+    try {
+      await waitUntil(() => check.since.length === reads + 1)
+      vi.setSystemTime(start + 122_000)
+    } finally { slow.resolve() }
+    await h.runtime.idle()
+    expect(check.since).toHaveLength(reads + 2)
+    expect(meter).toHaveBeenCalledTimes(2)
+    expect(due()).toMatchObject({ due: start + 132_000, regularAt: start + 242_000 })
+    check.log.push(result(later, 2))
+    await tick(131_999)
+    expect(h.subagents.messages).toHaveLength(1)
+    await tick(132_000)
+    expect(h.subagents.messages.map(message => message.target)).toEqual([first, later])
+    expect(due()).toMatchObject({ due: start + 242_000, regularAt: start + 242_000 })
+  })
+  it('keeps the normal slot retry when another submit arrives after a deferred writer look', async () => {
+    wakeOn(WAKE, 0, { maxWorkers: 1, commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const first = h.subagents.spawn(one.sessionId, 'first')
+    detached(first, 1); h.subagents.settle(first, false)
+    await h.runtime.idle()
+    await turnEnds(one.sessionId, one.ticket.id, minute(0))
+    const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
+    const due = Number(wakeDue(one.ticket.id)?.due), tick = (ms: number) => at(new Date(due + ms).toISOString())
+    check.log.push(result(first, 1))
+    await tick(0)
+    expect(wakeDue(one.ticket.id)).toMatchObject({ due: due + 120_000, attempts: 0 })
+    const later = h.subagents.spawn(one.sessionId, 'later')
+    detached(later, 2); h.subagents.settle(later, false)
+    check.log.push(result(later, 2))
+    h.runtime.engine.stopTicket(two.ticket.id); await h.runtime.idle()
+    await tick(119_999)
+    expect([h.subagents.messages, h.runtime.store.get(`wake-cursor:${one.ticket.id}`)]).toEqual([[], '0'])
+    await tick(120_000)
+    expect(h.subagents.messages.map(message => message.target)).toEqual([first, later])
+    expect(h.runtime.executor.activeCount()).toBe(1)
+  })
+  for (const reply of [false, true]) it.each([240_999, 242_000])(`catches up once across expiry, queued at %i ms; reply: ${reply}`, async finish => {
+    wakeOn(WAKE, 0, { maxWorkers: 1, commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const first = cold(one.sessionId), later = h.subagents.spawn(one.sessionId, 'later')
+    const start = Date.now(), gate = deferred(), entered = deferred(), release = deferred()
+    const send = h.subagents.service.sendMessage.getMockImplementation()!
+    h.subagents.service.sendMessage.mockImplementationOnce(async (...args) => {
+      entered.resolve(); await release.promise; return send(...args)
+    })
+    check.log.push(result(first, 1)); check.gate = gate.promise
+    vi.setSystemTime(start + 120_000); h.runtime.effects.kick()
+    try {
+      await waitUntil(() => check.since.length === 2)
+      vi.setSystemTime(start + 121_000)
+      detached(later, 2); h.subagents.settle(later, false)
+      vi.setSystemTime(start + 179_000); gate.resolve()
+      await entered.promise
+      if (reply) { vi.setSystemTime(start + 185_000); check.log.push(result(later, 2)) }
+      vi.setSystemTime(start + finish)
+      if (finish === 240_999) {
+        const enqueue = h.runtime.effects.enqueue.bind(h.runtime.effects)
+        vi.spyOn(h.runtime.effects, 'enqueue').mockImplementationOnce((...args) => {
+          enqueue(...args)
+          if (args[0] === 'wake' && args[3] === 0) vi.setSystemTime(start + 241_000)
+        })
+      }
+    } finally { gate.resolve(); release.resolve() }
+    await h.runtime.idle()
+    expect(Date.now()).toBe(start + Math.max(finish, 241_000))
+    expect(check.since).toEqual(['', '0', '1'])
+    expect(h.subagents.messages.map(message => message.target)).toEqual(reply ? [first, later] : [first])
+    expect(h.runtime.store.get(`wake-cursor:${one.ticket.id}`)).toBe(reply ? '2' : '1')
+    const next = start + finish + 120_000
+    expect(wakeDue(one.ticket.id)).toMatchObject({ due: next, regularAt: next })
+  })
   it('does not overwrite an acknowledgement that arrived during a slow wake read', async () => {
     wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
