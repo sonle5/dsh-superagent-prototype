@@ -97,7 +97,10 @@ it('delivers that goal natively to the worker and to each subagent, not as a ski
     for (const fact of ['A bank is an option for the final, not the goal', 'With no bank after the baseline checks, the final records a failed verdict',
       'remaining budget and, when available, the estimated final cost', 'The lead can work alone or with parallel writers',
       'same goal and budget', 'decide how to coordinate', 'can exchange messages while measurements run',
-      'The lead chooses GPUs', 'Only the lead starts `compiler-bench final`']) {
+      'The lead chooses GPUs', 'Only the lead starts `compiler-bench final`',
+      'The lead starts parallel writers with `subagent`', 'Writers own experiments across turns',
+      'Each writer chooses, implements and submits its own candidates', 'separate candidate paths',
+      'decides what to try next from its own measurements, failures and refusals', '`send_message`']) {
       expect(prompt).toContain(fact)
     }
     expect(prompt).not.toMatch(/Keep searching while|why further search|no assigned strategies|Use the host's own messages|Search in parallel while measurements run/i)
@@ -776,12 +779,21 @@ it('compiler-bench submit gives the pod the calling agent id and returns when it
   mkdirSync(bin)
   writeFileSync(join(bin, 'python3'), `#!/bin/sh\nprintf '%s|%s|%s\\n' "\${NEXUS_COMPILER_SENDER-<unset>}" "\${NEXUS_COMPILER_NO_FOLLOW-}" "$*" >> "${root}/asked"\ncat\n`, { mode: 0o755 })
   const pod = `while [ "$1" != -- ]; do shift; done; shift; PATH="${bin}:$PATH" exec "$@"`
-  const run = runBench(['submit', '--on', 'node-a/0', '--forward', '-', '--description', 'two words'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': pod }, input: 'def forward', sessionId: 'session-7f' })
-  expect(run).toMatchObject({ status: 0, error: '', output: 'def forward' })
+  const { goal } = PromptConfigSchema.parse(json('prompts.json'))
+  expect(goal).toContain('`--forward -` reads stdin')
+  const setup = ['--digest', `image@sha256:${'1'.repeat(64)}`, '--launch', '["serve"]']
+  const submit = ['--cluster', 'ric2-rd', 'submit', ...setup, '--on', 'node-a/0', '--forward', '-', '--description', 'two words']
+  for (const [sessionId, input] of [['writer-a', 'first'], ['writer-b', 'second'], ['writer-a', 'revision']] as const) {
+    const run = runBench(submit, { clusters: RIC, recorded: null, pods: { 'ric2-rd': pod }, input, sessionId })
+    expect(run).toMatchObject({ status: 0, error: '', output: input })
+  }
   const anonymous = runBench(['submit'], { clusters: RIC, recorded: RIC[0]!, pods: { 'ric2-rd': pod }, sessionId: '' })
   expect(anonymous).toMatchObject({ status: 0, error: '', output: '' })
-  expect(readFileSync(join(root, 'asked'), 'utf8')).toBe('session-7f|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1 --on node-a/0 --forward - --description two words\n'
-    + '<unset>|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1\n')
+  const command = '|1|-m nexus_compiler compiler-bench submit --root /data/sc-run/supercompiler/tune-1'
+  const candidate = `${command} ${setup.join(' ')} --on node-a/0 --forward - --description two words`
+  expect(readFileSync(join(root, 'asked'), 'utf8').trimEnd().split('\n')).toEqual([
+    `writer-a${candidate}`, `writer-b${candidate}`, `writer-a${candidate}`, `<unset>${command}`,
+  ])
 })
 
 it('compiler-bench says what it needs, and calls no pod, when no cluster is recorded, the name is unknown or the shell is no Ticket\'s (sonle5/nexus-compiler#869)', { timeout: 30_000 }, () => {
