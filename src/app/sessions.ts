@@ -563,7 +563,7 @@ export class Sessions {
     if (route && route.provider !== own?.provider) await applyAgentRoleModel(this.ctx, agent, route)
   }
   /** The ticket of the Executor Session that `agent` is a subagent of, directly or through up to 8 further subagents. */
-  private parentTicketId(agent: Agent): string | undefined {
+  parentTicketId(agent: Agent): string | undefined {
     let parent = agent.session.header.parentSession
     // Up the subagents' parents to the worker, which are loaded while their subagents run.
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {

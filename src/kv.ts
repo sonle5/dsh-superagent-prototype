@@ -47,12 +47,13 @@ export const KV = {
   /**
    * Executor: what a host stop ended of each ticket's worker (#249), from that stop until the next launch resumes its subagents;
    * the cursor of each open ticket's wake command, up to which its lines were routed or kept; the newest lines for the worker
-   * a look kept while the worker could not hear them yet, with how many older lines were left out and the page footer; and
-   * the sender lines a look already told while its cursor could not be stored, by text and occurrence count.
+   * a look kept while the worker could not hear them yet, with how many older lines were left out and the page footer;
+   * lines already told while the cursor could not be stored, and outstanding writer acknowledgements with their deadlines.
    */
   executor: { stopped: family<StoppedWork, [ticket: string]>('stopped-work:'), wakeCursor: family<string, [ticket: string]>('wake-cursor:'),
     wakeHeld: family<{ lines: string[]; older?: number; footer?: string }, [ticket: string]>('wake-held:'),
-    wakeTold: family<[string, number][], [ticket: string]>('wake-told:') },
+    wakeTold: family<[string, number][], [ticket: string]>('wake-told:'),
+    wakeSubmits: family<{ sender: string; run: string; until: number }[], [ticket: string]>('wake-submits:') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

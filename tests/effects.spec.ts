@@ -119,6 +119,23 @@ it('starts nothing once drained, keeps what waits and what shutdown cut short, a
   expect(run.mock.calls.map(([, key]) => key)).toEqual(['cut', 'later'])
 })
 
+it('brings a waiting look forward without replacing a running one or bypassing its failure backoff', async () => {
+  const hold = deferred(), entered = deferred()
+  const look = vi.fn(async () => { entered.resolve(); await hold.promise; throw new Error('unavailable') })
+  effects.handle('wake', look)
+  effects.enqueue('wake', 'a', { ticketId: 'a' }, 120_000)
+  await effects.idle()
+  expect(look).not.toHaveBeenCalled()
+  effects.expedite('wake', 'a')
+  await entered.promise
+  effects.expedite('wake', 'a')
+  hold.resolve(); await effects.idle()
+  effects.expedite('wake', 'a'); await effects.idle()
+  expect(look).toHaveBeenCalledOnce()
+  clock += 2000; await effects.idle()
+  expect(look).toHaveBeenCalledTimes(2)
+})
+
 it('lets a handler defer an effect without a failure, until a later dispatch after its first delay', async () => {
   let later = true
   const run = vi.fn(async () => { if (later) throw new Later('paused') })

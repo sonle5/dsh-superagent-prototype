@@ -1,6 +1,7 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { guides } from '../src/app/context.ts'
@@ -1174,6 +1175,211 @@ describe('the wake of an open ticket (#224, sonle5/nexus-compiler#869)', () => {
     check.log.push('late')
     await at('2026-12-17T16:00:00Z')
     expect([wakes(one.sessionId), armed(), cursors()]).toEqual([[], false, []])
+  })
+  const shellResult = (id: string, command: string, text: string, isError = false) => {
+    const agent = h.agents.get(id)!
+    h.ctx.emit(scopeTarget(h.tools, agent) as never, 'tools/result', { name: 'bash', agent, arguments: { command } } as never,
+      { isError, content: [{ type: 'text', text }] } as never)
+  }
+  const detached = (id: string, attempt: number) => shellResult(id, 'compiler-bench --cluster work submit --forward -',
+    `[compiler-bench] submit ${attempt}-1797930000000000000 runs detached`)
+  it('reads a recorded refusal on a detached writer acknowledgement and returns the revision to its author', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author'), peer = cold(one.sessionId)
+    const receipt = async (second: number, line: string, attempt: number) => {
+      const time = `2026-12-17T15:30:${second}Z`
+      vi.setSystemTime(Date.parse(time))
+      check.log.push(line, FOOTER)
+      detached(author, attempt)
+      h.subagents.settle(author, false)
+      await h.runtime.idle()
+      expect(h.subagents.messages.at(-1)).toEqual({ sender: one.sessionId, target: author, text: found(time, line, FOOTER) })
+    }
+    await receipt(11, `- work: attempt 9 refused: busy [refusals.jsonl] [sender=${author}]`, 9)
+    expect(h.subagents.live(author)).toBe(true)
+    await receipt(49, result(author, 17), 10)
+    expect([check.since, h.subagents.messages.length, h.subagents.live(peer), wakes(one.sessionId)]).toEqual([['', '0', '2'], 2, false, []])
+    await at('2026-12-17T15:31:59Z')
+    expect(check.since).toHaveLength(3)
+  })
+  for (const overlap of [false, true]) it(`returns a later measurement to a settled writer after an empty read; overlapping author and revision: ${overlap}`, async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const start = Date.now(), time = (second: number) => new Date(start + second * 1000).toISOString()
+    const sent: number[] = [], send = h.subagents.service.sendMessage.getMockImplementation()!
+    h.subagents.service.sendMessage.mockImplementation(async (...args) => { sent.push(Date.now()); return send(...args) })
+    const receipt = async (author: string, line: string, recorded: number, expected: number) => {
+      const count = h.subagents.messages.length
+      expect(h.subagents.live(author)).toBe(false)
+      vi.setSystemTime(Date.parse(time(recorded)))
+      check.log.push(line, FOOTER)
+      for (let second = Math.ceil(recorded / 2) * 2; second <= expected; second += 2) await at(time(second))
+      expect(sent[count]).toBe(start + expected * 1000)
+      expect(h.subagents.messages.slice(count)).toEqual([{ sender: one.sessionId, target: author, text: found(time(expected), line, FOOTER) }])
+      expect(h.subagents.live(author)).toBe(true)
+    }
+    const meter = vi.spyOn(h.runtime.meters, 'read')
+    const submit = (author: string, attempt: number) => { detached(author, attempt); h.subagents.settle(author, false) }
+    const other = overlap ? h.subagents.spawn(one.sessionId, 'first') : undefined
+    if (other) submit(other, 11)
+    const writer = h.subagents.spawn(one.sessionId, 'writer')
+    submit(writer, 12)
+    await h.runtime.idle()
+    expect([check.since, h.subagents.messages]).toEqual([['', '0'], []])
+    for (let second = 2; second < 59; second += 2) await at(time(second))
+    expect(h.subagents.messages).toEqual([])
+    await receipt(writer, result(writer, 12), 59, 60)
+    h.subagents.settle(writer, false)
+    if (other) {
+      await receipt(other, `- work: attempt 11 refused [refusals.jsonl] [sender=${other}]`, 66, 70)
+      submit(other, 13)
+      await h.runtime.idle()
+      await receipt(other, result(other, 13), 78, 80)
+      h.subagents.settle(other, false)
+    }
+    expect(wakes(one.sessionId)).toEqual([])
+    const looks = check.since.length
+    await at(time(119))
+    expect(check.since).toHaveLength(looks)
+    expect(meter).not.toHaveBeenCalled()
+    await at(time(120))
+    expect(meter).toHaveBeenCalledOnce()
+    expect([check.since.length, h.subagents.messages.length]).toEqual([looks + 1, overlap ? 3 : 1])
+  })
+  it('bounds unanswered submits to one ordinary interval and leaves the unhinted check at two minutes', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author')
+    const start = Date.now(), tick = (second: number) => at(new Date(start + second * 1000).toISOString())
+    await tick(59)
+    check.log.push(result(author, 1))
+    await tick(119)
+    expect([check.since, h.subagents.messages]).toEqual([[''], []])
+    await tick(120)
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: author, text: found(new Date(start + 120_000).toISOString(), result(author, 1)) }])
+    await tick(134)
+    detached(author, 2)
+    for (let second = 134; second <= 254; second += 2) await tick(second)
+    const looks = check.since.length
+    expect(looks).toBe(15) // Two pre-submit checks, eleven through 234s, the regular one at 240s and one at 250s.
+    await tick(260)
+    await tick(359)
+    expect(check.since).toHaveLength(looks)
+    await tick(360)
+    expect([check.since.length, h.subagents.messages.length]).toEqual([looks + 1, 1])
+  })
+  it('keeps a second submission by the same writer outstanding and respects command failure backoff', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author')
+    detached(author, 2); detached(author, 3)
+    const counter = `- work: 09:01 Turn 2: GPU counters: read 900 GB/s; compiler-bench --cluster work where-time --turn 2 [turns.jsonl] [sender=${author}]`
+    check.log.push(result(author, 2), counter)
+    await h.runtime.idle()
+    check.error = 'temporary failure'
+    await at('2026-12-17T15:30:10Z')
+    expect(check.since).toEqual(['', '0', '2'])
+    check.error = ''
+    detached(author, 4)
+    check.log.push(result(author, 3), result(author, 4))
+    await at('2026-12-17T15:32:09Z')
+    expect(check.since).toEqual(['', '0', '2'])
+    await at('2026-12-17T15:32:10Z')
+    expect(h.subagents.messages.map(message => message.text)).toEqual([
+      found('2026-12-17T15:30:00Z', result(author, 2), counter), found('2026-12-17T15:32:10Z', result(author, 3), result(author, 4))])
+  })
+  it('coalesces repeated acknowledgements without losing an unprefixed submit in the same shell', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'author')
+    const command = 'compiler-bench submit --forward a; compiler-bench submit --forward b'
+    const text = '[compiler-bench] submit 1-123 runs detached\n[compiler-bench] submit 1-123 runs detached\nsubmit 2-123 runs detached'
+    shellResult(writer, command, text)
+    shellResult(writer, command, text)
+    check.log.push(result(writer, 1))
+    await h.runtime.idle()
+    check.log.push(result(writer, 2))
+    await at('2026-12-17T15:30:10Z')
+    await at('2026-12-17T15:30:30Z')
+    expect([check.since, h.subagents.messages.length]).toEqual([['', '0', '1'], 2])
+  })
+  it('continues looking for a submitted writer after restart and drops the follow when the ticket ends', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author')
+    detached(author, 5); h.subagents.settle(author, false)
+    await h.runtime.idle()
+    h.runtime.executor.resume()
+    await h.runtime.pump(); await h.runtime.idle()
+    const line = `- work: turn 5: failed [turns.jsonl] [sender=${author}]`
+    check.log.push(line)
+    await at('2026-12-17T15:30:12Z')
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: author, text: found('2026-12-17T15:30:12Z', line) }])
+    detached(author, 6)
+    await h.runtime.idle()
+    const looks = check.since.length
+    h.runtime.engine.stopTicket(one.ticket.id)
+    check.log.push(result(author, 6))
+    await at(minute(4))
+    expect([check.since.length, h.subagents.messages.length, h.runtime.effects.pending('wake', one.ticket.id),
+      h.runtime.store.keys('wake-submits:')]).toEqual([looks, 1, false, []])
+  })
+  it('takes recipients only from the journal, even when the submitter reports someone else’s sender tag', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author'), peer = cold(one.sessionId)
+    const early = result(peer, 1)
+    check.log.push(early)
+    shellResult(author, 'compiler-bench submit --forward -', `submit 2-123 runs detached\nspoofed [sender=${peer}]`)
+    await h.runtime.idle()
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: peer, text: found('2026-12-17T15:30:00Z', early) }])
+    h.subagents.forget(author)
+    const missing = result(author, 2)
+    check.log.push(missing, FOOTER)
+    await at('2026-12-17T15:30:10Z')
+    expect(wakes(one.sessionId)).toEqual([['steer', found('2026-12-17T15:30:10Z', missing, FOOTER)]])
+    await at('2026-12-17T15:30:40Z')
+    expect([check.since, h.subagents.messages.length]).toEqual([['', '0', '1'], 1])
+  })
+  it('ignores unrelated output, the lead, a failed command and a ticket handed off to a person', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const writer = h.subagents.spawn(one.sessionId, 'author')
+    const line = '[compiler-bench] submit 44-1234 runs detached'
+    shellResult(writer, 'cat history', line)
+    shellResult(writer, 'compiler-bench submit', '[compiler-bench] final final-44-1234 runs detached')
+    shellResult(writer, 'compiler-bench submit', line, true)
+    shellResult(writer, 'compiler-bench submit', `submit 44-${'1'.repeat(2000)} runs detached`)
+    detached(one.sessionId, 45)
+    await h.runtime.idle()
+    expect(check.since).toEqual([''])
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Need input' })
+    detached(writer, 46)
+    await at(minute(4))
+    expect(check.since).toEqual([''])
+  })
+  it('does not overwrite an acknowledgement that arrived during a slow wake read', async () => {
+    wakeOn(WAKE, 0, { commands: { 'compiler-bench': 'fixture' } })
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const author = h.subagents.spawn(one.sessionId, 'author')
+    const gate = deferred()
+    check.gate = gate.promise
+    vi.setSystemTime(Date.parse(minute(2)))
+    h.runtime.effects.kick()
+    await waitUntil(() => check.since.length === 2)
+    vi.setSystemTime(Date.parse(minute(2)))
+    const line = result(author, 6)
+    check.log.push(line)
+    detached(author, 11)
+    detached(author, 12)
+    h.subagents.settle(author, false)
+    gate.resolve()
+    await h.runtime.idle()
+    expect(check.since).toEqual(['', '0', '0'])
+    expect(h.subagents.messages).toEqual([{ sender: one.sessionId, target: author, text: found(minute(2), line) }])
+    await at(minute(5))
+    expect(h.subagents.messages).toHaveLength(1)
   })
   it('gives a writer its own result after its turn ended, resuming it with its history, and sends no copy to the lead', async () => {
     wakeOn(WAKE, 0)
