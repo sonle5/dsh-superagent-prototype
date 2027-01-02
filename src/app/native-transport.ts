@@ -27,6 +27,22 @@ import {
 } from './native-aggregate.ts'
 import { legacyRequestRejection, matchesNativeToken, nativeToken } from './native-auth.ts'
 
+/** The bound loopback port; the Web server binds before any of these routes is called. */
+function webPort(ctx: Context): number {
+  const port = ctx.webServer.port
+  if (port === undefined) throw new Error('The DSH Web server has not bound a port')
+  return port
+}
+
+/** Launch URL from a Host before the entry-url event; DSH 0.4 removes this Connection member. */
+function connectionAuthenticatedUrl(ctx: Context, base: string): string {
+  const connection = ctx.connection
+  if ('authenticatedUrl' in connection && typeof connection.authenticatedUrl === 'function') {
+    return connection.authenticatedUrl(base)
+  }
+  throw new Error('This DSH Host publishes no authenticated Web launch URL')
+}
+
 /** Newer DSH releases publish launch URLs through an event that older peer types omits. */
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -88,8 +104,8 @@ function localTarget(ctx: Context, stateDir: string): FleetNativeTarget {
   return {
     id: LOCAL_TARGET_ID,
     remote: false,
-    url: `http://127.0.0.1:${ctx.webServer.port}/`,
-    nativeUrl: `http://127.0.0.1:${ctx.webServer.port}/`,
+    url: `http://127.0.0.1:${webPort(ctx)}/`,
+    nativeUrl: `http://127.0.0.1:${webPort(ctx)}/`,
     repository: '',
     profile: '',
     stateDir,
@@ -345,6 +361,11 @@ export class NativePeerRpcError extends Error {
   constructor(readonly code: string, message: string, readonly details: object) { super(message) }
 }
 
+/** A peer answered a Remote call with an HTTP error status instead of a server envelope. */
+export class NativePeerHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
 interface NativeControllerState {
   /** Controller event-stream client ids mapped to each peer's local generation. */
   readonly eventClients: Map<string, Map<string, string>>
@@ -496,7 +517,7 @@ async function callPeer(
     redirect: 'error',
     signal: peerSignal(signal),
   })
-  if (!response.ok) throw new Error(`${response.status} from ${peerLabel(target)}`)
+  if (!response.ok) throw new NativePeerHttpError(response.status, `${response.status} from ${peerLabel(target)}`)
   const parsed = serverEnvelope(await response.json() as unknown, envelope.rpcId)
   if (parsed === undefined) throw new Error(`Invalid native response from ${peerLabel(target)}`)
   return parsed
@@ -1558,12 +1579,12 @@ function controllerUpgrade(ctx: Context, stateDir: string, server: WebSocketServ
 
 function repositoryAuth(ctx: Context) {
   const mint = async (interactions: 'none' | 'answer'): Promise<string> => {
-    const base = `http://127.0.0.1:${ctx.webServer.port}`
+    const base = `http://127.0.0.1:${webPort(ctx)}`
     const entries: { label: string; url: string; open?: boolean }[] = []
     ctx.emit('webserver/entry-url', `${base}/`, entries)
     const entry = entries.find(candidate => candidate.url.startsWith(`${base}/`))
     // Published DSH versions before entry-url expose the same launch URL on Connection.
-    const login = new URL(entry?.url ?? ctx.connection.authenticatedUrl(base))
+    const login = new URL(entry?.url ?? connectionAuthenticatedUrl(ctx, base))
     login.pathname = '/connect'
     const operatorPeers = typeof (ctx.connection as { admit?: unknown }).admit === 'function'
     if (operatorPeers) {
@@ -1615,7 +1636,7 @@ function repositoryUpgrade(
   eventCookies: EventCookies,
 ) {
   return (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
-    if (!internalRequest(request, ctx.webServer.port, stateDir)) {
+    if (!internalRequest(request, webPort(ctx), stateDir)) {
       socket.destroy()
       return
     }
@@ -1624,7 +1645,7 @@ function repositoryUpgrade(
       const hold = (data: RawData, binary: boolean): void => { early.push({ data, binary }) }
       client.on('message', hold)
       void auth.mux().then(value => {
-        const base = `http://127.0.0.1:${ctx.webServer.port}`
+        const base = `http://127.0.0.1:${webPort(ctx)}`
         const upstream = new WebSocket(webSocketUrl(base, '/api/remote.mux'), {
           headers: { cookie: value, origin: base, 'sec-fetch-site': 'same-origin' },
         })
@@ -1657,19 +1678,19 @@ function repositoryHttp(
   local: Record<string, string> = {},
 ) {
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    if (!internalRequest(request, ctx.webServer.port, stateDir)) {
+    if (!internalRequest(request, webPort(ctx), stateDir)) {
       response.writeHead(403)
       response.end()
       return
     }
     const source = new URL(request.url ?? '/', 'http://dsh.internal')
     const suffix = source.pathname.slice(NATIVE_API.length)
-    const base = `http://127.0.0.1:${ctx.webServer.port}`
+    const base = `http://127.0.0.1:${webPort(ctx)}`
     const target = new URL(`/api${suffix}`, base)
     target.search = source.search
     try {
       const headers = {
-        host: `127.0.0.1:${ctx.webServer.port}`,
+        host: `127.0.0.1:${webPort(ctx)}`,
         origin: base,
         cookie: await auth.http(),
         'sec-fetch-site': 'same-origin',
@@ -1924,15 +1945,15 @@ export function registerNativeTransport(ctx: Context, stateDir: string, role: Na
     const apiRoute: AuthenticatedWebRoute = {
       kind: 'prefix',
       path: NATIVE_API,
-      auth: request => nativeApiAuthorization(request, ctx.webServer.port, stateDir),
+      auth: request => nativeApiAuthorization(request, webPort(ctx), stateDir),
       handler: repositoryHttp(ctx, stateDir, auth, eventCookies, { [LOCAL_HEADER]: localNonce }),
     }
     disposers.push(ctx.webServer.register(apiRoute))
     const muxRoute: AuthenticatedWebUpgradeRoute = {
       path: NATIVE_MUX,
-      auth: request => nativeMuxAuthorization(request, ctx.webServer.port, stateDir),
+      auth: request => nativeMuxAuthorization(request, webPort(ctx), stateDir),
       handler: (request, socket, head) => {
-        if (internalRequest(request, ctx.webServer.port, stateDir)) local(request, socket, head)
+        if (internalRequest(request, webPort(ctx), stateDir)) local(request, socket, head)
         else control(request, socket, head)
       },
     }
@@ -1942,13 +1963,13 @@ export function registerNativeTransport(ctx: Context, stateDir: string, role: Na
     const apiRoute: AuthenticatedWebRoute = {
       kind: 'prefix',
       path: NATIVE_API,
-      auth: request => nativeApiAuthorization(request, ctx.webServer.port, stateDir),
+      auth: request => nativeApiAuthorization(request, webPort(ctx), stateDir),
       handler: repositoryHttp(ctx, stateDir, auth, eventCookies),
     }
     disposers.push(ctx.webServer.register(apiRoute))
     const muxRoute: AuthenticatedWebUpgradeRoute = {
       path: NATIVE_MUX,
-      auth: request => nativeApiAuthorization(request, ctx.webServer.port, stateDir),
+      auth: request => nativeApiAuthorization(request, webPort(ctx), stateDir),
       handler: repositoryUpgrade(ctx, stateDir, server, auth, eventCookies),
     }
     disposers.push(ctx.webServer.registerUpgrade(muxRoute))

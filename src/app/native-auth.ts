@@ -1,4 +1,5 @@
 /** Shared loopback capability used between the Desktop controller and one deployment. */
+import type { ConnectionTrustRequest, HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -34,16 +35,19 @@ export function nativeToken(stateDir: string, create = true): string | undefined
 
 /**
  * Sign-in rejection for a browser request on DSH hosts that predate route `auth`. Hosts without
- * `Connection.requestRejection` enforce the route rule before calling the handler, so this returns undefined there.
+ * `Connection.requestRejection` (including DSH 0.4) enforce the route rule before calling the handler, so this returns
+ * undefined there.
  * @param connection - The host Connection service.
  * @param request - Request headers to check.
  * @returns 401 or 403 when a legacy host refuses the request, otherwise undefined.
  */
-export function legacyRequestRejection<R>(
-  connection: { readonly requestRejection?: (request: R) => 401 | 403 | undefined },
-  request: R,
+export function legacyRequestRejection(
+  connection: HostConnectionHandle,
+  request: ConnectionTrustRequest,
 ): 401 | 403 | undefined {
-  return typeof connection.requestRejection === 'function' ? connection.requestRejection(request) : undefined
+  if (!('requestRejection' in connection)) return undefined
+  const reject = connection.requestRejection
+  return typeof reject === 'function' ? reject.call(connection, request) : undefined
 }
 
 /** Compare one presented controller capability without exposing token contents. */

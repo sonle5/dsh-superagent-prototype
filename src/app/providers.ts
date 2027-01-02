@@ -1,7 +1,7 @@
 /** Deployment-scoped provider, credential, and model-catalog control over DSH's native settings APIs. */
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import { redactSensitive, type Fleet, type FleetNativeTarget } from './fleet.ts'
 
 /**
@@ -12,7 +12,7 @@ export type ProxyFleet = Pick<Fleet, 'managementTarget' | 'modelProxyStatus' | '
   | 'revokeModelProxyKey' | 'finalizeModelProxyKey'> & { view(): Promise<{ deployments: { id: string }[] }> }
 import { SUBSCRIPTION_PROVIDERS, accountProviderId, type ModelProxyView, type SubscriptionAccountView,
   type SubscriptionModelView, type SubscriptionProvider } from './api.ts'
-import { NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
+import { NativePeerHttpError, NativePeerRpcError, nativePeerRpc } from './native-transport.ts'
 import { ticketProvider, ticketProviderId } from './ticket-meter.ts'
 
 const Namespace = z.object({
@@ -173,6 +173,16 @@ async function settings(target: FleetNativeTarget): Promise<z.infer<typeof Descr
   return Describe.parse(await rpc(target, 'settings/describe', {}))
 }
 
+/** DSH 0.3 and 0.4 serve the model catalog from the models namespace; 0.2.x serves it from the session namespace and answers 404 for unknown endpoints. */
+async function modelCatalog(target: FleetNativeTarget): Promise<unknown> {
+  try {
+    return await rpc(target, 'models/catalog', {})
+  } catch (error) {
+    if (!(error instanceof NativePeerHttpError) || error.status !== 404) throw error
+    return rpc(target, 'session/modelCatalog', {})
+  }
+}
+
 function reasoningEfforts(): Record<string, string | null> {
   return { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }
 }
@@ -235,7 +245,7 @@ async function readView(target: FleetNativeTarget): Promise<ProviderControlView>
     settings(target),
     rpc(target, 'llm/listProviders', {}),
     rpc(target, 'llm/listConfigurableProviders', {}),
-    rpc(target, 'session/modelCatalog', {}),
+    modelCatalog(target),
   ])
   const registered = z.array(RegisteredProvider).parse(registeredRaw)
   const configurable = z.array(ConfigurableProvider).parse(configurableRaw)

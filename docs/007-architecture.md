@@ -344,6 +344,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/ticket-meter.ts` | `TicketMeters`: each metered Ticket's key, spend so far and spend as the deployment asks the gateway for them, the route its worker takes, and `readBudget` |
 | `src/app/live-page.ts` | `LivePages`: what the page command prints for the people who look at a Ticket, one read for all of them, and the last page in the store |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and applies the current role model to a Session's next request |
+| `src/app/model-catalog.ts` | `hostModelCatalog`: the deployment model catalog from DSH 0.4's model controller, or from the Session controller on earlier DSH versions |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
@@ -451,6 +452,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/model-catalog.spec.ts` | The Host model catalog from DSH 0.3 and 0.4's model controller, with the 0.2.x Session controller fallback |
 | `tests/limit-holds.spec.ts` | Holds on model routes and GitHub tokens, their probes, a settings switch, Resume now, and a GitHub budget down to its reserve |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/gateway.spec.ts` | The public gateway: GitHub device and organization sign-in, session-cookie and native-token issuance, per-person registry isolation, self-service onboarding, agent- and model-credential provisioning, Ticket meter keys, spends so far and spends, trusted-controller enforcement, same-origin admission, and deployment management/native HTTP/WebSocket forwarding |

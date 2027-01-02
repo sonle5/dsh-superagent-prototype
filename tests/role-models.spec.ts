@@ -1,32 +1,71 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { agentEvents, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { applyRoleModel } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
+
+type FakeEvent = { type: string; data: Record<string, unknown> }
+type FakeSession = {
+  append(type: string, data: Record<string, unknown>): FakeEvent
+  snapshotEvents(): readonly FakeEvent[]
+  requestHeader(): { config: ModelSelection } | undefined
+}
+function fakeSession(): FakeSession {
+  const events: FakeEvent[] = []
+  return {
+    append(type, data) { const event = { type, data }; events.push(event); return event },
+    snapshotEvents: () => events.slice(),
+    requestHeader: () => events.filter(event => event.type === 'request/header').at(-1)?.data.header as { config: ModelSelection } | undefined,
+  }
+}
+
+interface LegacyModelSelectionRef { current: ModelSelection | undefined; assembled?: ModelSelection }
+/** The pre-0.2.2 DSH model-selection contract the legacy path in applyRoleModel supports. */
+function installLegacyModelSelection(ctx: Context, selection: LegacyModelSelectionRef): void {
+  ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+    const selected = selection.current
+    const result = await next()
+    selection.assembled = selected
+    return selected === undefined ? result : { ...result, variables: { ...result.variables, provider: selected.provider, model: selected.model } }
+  })
+  ctx.on('agent/request', async (_payload, next) => {
+    const result = await next()
+    const selected = selection.assembled
+    if (selected === undefined) return result
+    const { reasoningEffort: _inherited, ...rest } = result
+    return { ...rest, ...selected }
+  })
+}
+
 async function fixture() {
-  const ctx = new Context(); contexts.push(ctx); await ctx.plugin(SystemPrompt)
+  const ctx = new Context(); contexts.push(ctx)
+  ctx.reflect.provide('sessionProjections', { register: () => ({ stateOf: () => undefined }) })
+  await ctx.plugin(SystemPrompt)
   const resolve = vi.fn(async value => value)
   const flush = vi.fn(async () => {})
   ctx.reflect.provide('llm', { resolveCallConfig: resolve })
   ctx.reflect.provide('sessionPersistence', { flush })
-  const session = Session.create(SessionId('role-model'))
-  const agent = { ctx, session } as Agent
+  const session = fakeSession()
+  const agent = { ctx, session } as unknown as Agent
   let picked: ModelSelection | undefined
-  const host: ModelSelectionRef = {
+  const host: LegacyModelSelectionRef = {
     get current() { return picked ?? session.requestHeader()?.config ?? { provider: 'host', model: 'default', reasoningEffort: ReasoningEffortId('high') } },
     set current(value) { picked = value },
     assembled: undefined,
   }
-  installModelSelection(ctx, host)
+  installLegacyModelSelection(ctx, host)
   ctx.reflect.provide('agentDefaultModel', {
     currentSelection: () => ({ provider: 'host', model: 'default', reasoningEffort: ReasoningEffortId('high') }),
   })
   const request = () => agentEvents(ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ provider: 'seed', model: 'seed' }))
-  const record = (selection: ModelSelection) => { const event = session.append('request/header', { header: { config: selection }, reason: 'initial' }); ctx.emit('session/event', session, event) }
+  const record = (selection: ModelSelection) => {
+    const event = session.append('request/header', { header: { config: selection }, reason: 'initial' })
+    ctx.emit('session/event', session as unknown as Session, event as unknown as SessionEvent)
+  }
   return { ctx, agent, host, resolve, flush, request, record }
 }
 it('keeps prompt variables and initial routing on the role model without saving the host default', async () => {

@@ -7,7 +7,12 @@ const native = vi.hoisted(() => {
       super(message)
     }
   }
-  return { NativePeerRpcError, nativePeerRpc: vi.fn() }
+  class NativePeerHttpError extends Error {
+    constructor(readonly status: number, message: string) {
+      super(message)
+    }
+  }
+  return { NativePeerRpcError, NativePeerHttpError, nativePeerRpc: vi.fn() }
 })
 vi.mock('../src/app/native-transport.ts', () => native)
 
@@ -84,7 +89,7 @@ beforeEach(() => {
     if (method === 'llm/listConfigurableProviders') return [{
       provider: 'one-nexus', displayName: 'One Nexus', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'one-nexus'],
     }]
-    if (method === 'session/modelCatalog') return structuredClone(catalog)
+    if (method === 'models/catalog') return structuredClone(catalog)
     if (method === 'credentials/describe') {
       return Object.fromEntries((args.refs as string[]).map(ref => [ref, { configured: true, source: 'user', writable: true }]))
     }
@@ -130,6 +135,42 @@ it('reads one deployment provider view with credential presence but no secret ma
     }],
   })
   expect(JSON.stringify(view)).not.toMatch(/apiKey(?:[^E]|$)/)
+  expect(view.catalog).toEqual(catalog)
+  expect(native.nativePeerRpc.mock.calls.map(([, method]) => method)).not.toContain('session/modelCatalog')
+})
+
+it('falls back to session/modelCatalog only when a 0.2.x deployment answers 404 for models/catalog', async () => {
+  const defaultImplementation = native.nativePeerRpc.getMockImplementation()!
+  native.nativePeerRpc.mockImplementation(async (target, method, args) => {
+    if (method === 'models/catalog') throw new native.NativePeerHttpError(404, '404 from inference-support-loop')
+    if (method === 'session/modelCatalog') return structuredClone(catalog)
+    return defaultImplementation(target, method, args)
+  })
+  const view = await providerControl(fleet, 'inference-support-loop')
+  expect(view.catalog).toEqual(catalog)
+  expect(native.nativePeerRpc.mock.calls.map(([, method]) => method)).toContain('session/modelCatalog')
+})
+
+it('surfaces a session/modelCatalog error instead of masking it with the 404 for models/catalog', async () => {
+  const defaultImplementation = native.nativePeerRpc.getMockImplementation()!
+  native.nativePeerRpc.mockImplementation(async (target, method, args) => {
+    if (method === 'models/catalog') throw new native.NativePeerHttpError(404, '404 from inference-support-loop')
+    if (method === 'session/modelCatalog') throw new native.NativePeerRpcError('session/agent-busy', 'session is owned by subagent routing')
+    return defaultImplementation(target, method, args)
+  })
+  await expect(providerControl(fleet, 'inference-support-loop')).rejects.toThrow('session is owned by subagent routing')
+})
+
+it('reports a models/catalog failure without calling the removed session endpoint', async () => {
+  const defaultImplementation = native.nativePeerRpc.getMockImplementation()!
+  native.nativePeerRpc.mockImplementation(async (target, method, args) => {
+    if (method === 'models/catalog') {
+      throw new native.NativePeerRpcError('models/provider-credentials-unavailable', 'provider credentials are unavailable')
+    }
+    return defaultImplementation(target, method, args)
+  })
+  await expect(providerControl(fleet, 'inference-support-loop')).rejects.toThrow('provider credentials are unavailable')
+  expect(native.nativePeerRpc.mock.calls.map(([, method]) => method)).not.toContain('session/modelCatalog')
 })
 
 it('creates or replaces a provider and stores its key only through the credential RPC', async () => {
